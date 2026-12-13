@@ -444,7 +444,7 @@ def main() -> None:
         "max_length": args.max_seq_length,
         "per_device_train_batch_size": batch_size,
         "gradient_accumulation_steps": grad_accum,
-        "warmup_ratio": 0.05,
+        "warmup_steps": 50,
         "learning_rate": args.lr,
         "logging_steps": 25,
         "save_strategy": "steps",
