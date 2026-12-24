@@ -181,7 +181,7 @@ impl NotchUi {
             0.06,
         );
 
-        let toggles: [(&str, bool); 7] = [
+        let toggles: [(&str, bool); 8] = [
             ("\"JARVIS\" Wake Word", self.prefs.general.wake_word),
             ("Live App Notifications", self.prefs.general.live_notifs),
             ("Auto-Duck Music", self.prefs.general.duck_audio),
@@ -189,9 +189,10 @@ impl NotchUi {
             ("Start on Windows Boot", self.prefs.general.startup_boot),
             ("Streaming Agent & Stop", self.prefs.general.streaming_agent),
             ("Permission Gate (Safety)", self.prefs.general.permission_gate),
+            ("Neural Wake Word (ONNX)", self.prefs.general.neural_wake_word),
         ];
         for (i, (lbl, on)) in toggles.into_iter().enumerate() {
-            let rr = Rect::new(rcard.x + 12.0, rcard.y + 32.0 + i as f32 * 35.0, rcard.w - 24.0, 30.0);
+            let rr = Rect::new(rcard.x + 12.0, rcard.y + 30.0 + i as f32 * 32.0, rcard.w - 24.0, 27.0);
             let hv = rr.contains(mx, my);
             gfx.draw_rounded_rect(rr, 10.0, al(if hv { row_hv } else { row_bg }), 0, 0.0);
             gfx.draw_text(

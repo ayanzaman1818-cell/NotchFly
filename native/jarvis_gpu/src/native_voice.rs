@@ -383,22 +383,27 @@ fn record_pcm_multi_mic(stop: &AtomicBool, use_vad: bool) -> Vec<u8> {
 
 /// Always-on offline "JARVIS" / "Hey JARVIS" wake-word listener that streams the loudest active
 /// real hardware microphone (works across Brio / USB / headset mics even during Discord voice chat!)
-/// into Windows System.Speech SAPI over stdin.
+/// into either:
+///   - Workstream B: openWakeWord `hey_jarvis` + Silero VAD ONNX (`services/neural_wake.py`, gated by flag)
+///   - Legacy fallback: Windows System.Speech SAPI over stdin (`JarvisPcmStream`)
 pub struct NativeWakeListener {
     enabled: Arc<AtomicBool>,
+    neural_mode: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
     triggered: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
 }
 
 impl NativeWakeListener {
-    pub fn start(initial_enabled: bool) -> Self {
+    pub fn start(initial_enabled: bool, initial_neural: bool, threshold: f32, patience: u32) -> Self {
         let enabled = Arc::new(AtomicBool::new(initial_enabled));
+        let neural_mode = Arc::new(AtomicBool::new(initial_neural));
         let paused = Arc::new(AtomicBool::new(false));
         let triggered = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
 
         let en_bg = Arc::clone(&enabled);
+        let nm_bg = Arc::clone(&neural_mode);
         let pa_bg = Arc::clone(&paused);
         let tr_bg = Arc::clone(&triggered);
         let st_bg = Arc::clone(&stop);
@@ -478,22 +483,58 @@ while ($true) {
     }
 }
 "#;
+            let mut neural_fallback_sapi = false;
             while !st_bg.load(Ordering::Relaxed) {
                 if !en_bg.load(Ordering::Relaxed) {
                     thread::sleep(Duration::from_millis(400));
                     continue;
                 }
 
-                let Ok(mut child) = Command::new("powershell")
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", ps_script])
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::null())
-                    .spawn()
-                else {
-                    thread::sleep(Duration::from_secs(3));
-                    continue;
+                let want_neural = nm_bg.load(Ordering::Relaxed) && !neural_fallback_sapi;
+                let spawned = if want_neural {
+                    let script_path = find_neural_wake_script();
+                    if let Some(sp) = script_path {
+                        let th_s = format!("{:.2}", threshold.clamp(0.20, 0.90));
+                        let pat_s = patience.clamp(1, 5).to_string();
+                        Command::new("python")
+                            .creation_flags(CREATE_NO_WINDOW)
+                            .args([
+                                "-u",
+                                &sp.to_string_lossy(),
+                                "--threshold",
+                                &th_s,
+                                "--patience",
+                                &pat_s,
+                            ])
+                            .stdin(Stdio::piped())
+                            .stdout(Stdio::piped())
+                            .stderr(Stdio::null())
+                            .spawn()
+                            .ok()
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                let used_neural = spawned.is_some();
+                let mut child = match spawned {
+                    Some(c) => c,
+                    None => {
+                        let Ok(c) = Command::new("powershell")
+                            .creation_flags(CREATE_NO_WINDOW)
+                            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", ps_script])
+                            .stdin(Stdio::piped())
+                            .stdout(Stdio::piped())
+                            .stderr(Stdio::null())
+                            .spawn()
+                        else {
+                            thread::sleep(Duration::from_secs(3));
+                            continue;
+                        };
+                        c
+                    }
                 };
 
                 let Some(mut stdin) = child.stdin.take() else {
@@ -508,7 +549,9 @@ while ($true) {
                 };
 
                 let child_alive = Arc::new(AtomicBool::new(true));
+                let neural_failed = Arc::new(AtomicBool::new(false));
                 let alive_r = Arc::clone(&child_alive);
+                let nf_r = Arc::clone(&neural_failed);
                 let en_r = Arc::clone(&en_bg);
                 let pa_r = Arc::clone(&pa_bg);
                 let tr_r = Arc::clone(&tr_bg);
@@ -516,39 +559,64 @@ while ($true) {
                 // Stdout reader thread
                 let reader_jh = thread::spawn(move || {
                     let mut last_wake = Instant::now() - Duration::from_secs(5);
+                    let mut saw_ready = false;
                     let reader = BufReader::new(stdout);
                     for line in reader.lines().map_while(Result::ok) {
                         let s = line.trim();
-                        if s == "NO_SAPI" {
+                        if s == "WAKE_READY" {
+                            saw_ready = true;
+                            continue;
+                        }
+                        if s == "NO_SAPI" || s.starts_with("NO_NEURAL") {
+                            if s.starts_with("NO_NEURAL") {
+                                nf_r.store(true, Ordering::SeqCst);
+                            }
                             break;
                         }
                         if s.starts_with("WAKE|")
                             && en_r.load(Ordering::Relaxed)
                             && !pa_r.load(Ordering::Relaxed)
-                            && last_wake.elapsed() >= Duration::from_millis(2600)
+                            && last_wake.elapsed() >= Duration::from_millis(2400)
                         {
                             last_wake = Instant::now();
                             tr_r.store(true, Ordering::SeqCst);
                         }
                     }
+                    if used_neural && !saw_ready {
+                        nf_r.store(true, Ordering::SeqCst);
+                    }
                     alive_r.store(false, Ordering::SeqCst);
                 });
 
-                // Stream loudest real hardware mic PCM (16kHz mono) into SAPI stdin!
-                stream_multi_mic_to_sapi(&mut stdin, &st_bg, &en_bg, &pa_bg, &child_alive);
+                // Stream loudest real hardware mic PCM (16kHz mono) into wake worker stdin!
+                stream_multi_mic_to_sapi(
+                    &mut stdin,
+                    &st_bg,
+                    &en_bg,
+                    &nm_bg,
+                    used_neural,
+                    &pa_bg,
+                    &child_alive,
+                );
 
                 drop(stdin);
                 let _ = child.kill();
                 let _ = child.wait();
                 let _ = reader_jh.join();
+                if used_neural && neural_failed.load(Ordering::SeqCst) {
+                    neural_fallback_sapi = true;
+                } else if !nm_bg.load(Ordering::Relaxed) {
+                    neural_fallback_sapi = false;
+                }
                 if !st_bg.load(Ordering::Relaxed) {
-                    thread::sleep(Duration::from_millis(800));
+                    thread::sleep(Duration::from_millis(500));
                 }
             }
         });
 
         Self {
             enabled,
+            neural_mode,
             paused,
             triggered,
             stop,
@@ -557,6 +625,10 @@ while ($true) {
 
     pub fn set_enabled(&self, en: bool) {
         self.enabled.store(en, Ordering::Relaxed);
+    }
+
+    pub fn set_neural_mode(&self, neural: bool) {
+        self.neural_mode.store(neural, Ordering::Relaxed);
     }
 
     pub fn set_paused(&self, p: bool) {
@@ -574,10 +646,33 @@ impl Drop for NativeWakeListener {
     }
 }
 
+fn find_neural_wake_script() -> Option<std::path::PathBuf> {
+    if let Ok(exe) = std::env::current_exe() {
+        let mut cur = exe.parent().map(|p| p.to_path_buf());
+        for _ in 0..6 {
+            if let Some(dir) = cur {
+                let p = dir.join("services").join("neural_wake.py");
+                if p.is_file() {
+                    return Some(p);
+                }
+                cur = dir.parent().map(|p| p.to_path_buf());
+            }
+        }
+    }
+    let fallback = std::path::PathBuf::from(r"g:\jarvis\services\neural_wake.py");
+    if fallback.is_file() {
+        Some(fallback)
+    } else {
+        None
+    }
+}
+
 fn stream_multi_mic_to_sapi(
     stdin: &mut impl Write,
     stop: &AtomicBool,
     enabled: &AtomicBool,
+    neural_mode: &AtomicBool,
+    used_neural: bool,
     paused: &AtomicBool,
     child_alive: &AtomicBool,
 ) {
@@ -664,6 +759,7 @@ fn stream_multi_mic_to_sapi(
         while !stop.load(Ordering::Relaxed)
             && enabled.load(Ordering::Relaxed)
             && child_alive.load(Ordering::Relaxed)
+            && neural_mode.load(Ordering::Relaxed) == used_neural
         {
             // Drain all completed hardware mic buffers without writing immediately
             // (writing on every mic completion would double-speed the stream when 2+ mics exist!).
