@@ -329,16 +329,46 @@ def _queue_action(
 )
 async def gmail_search(ctx: ToolContext, query: str, max_results: int = 10) -> str:
     max_results = max(1, min(int(max_results), 20))
-    return await execute(
+    q_clean = (query or "").strip()
+    if q_clean.lower() in {"", "all", "inbox", "recent", "latest", "emails", "mail", "my gmail", "my emails", "*"}:
+        q_clean = "in:inbox"
+    raw = await execute(
         "gmail",
         "GMAIL_FETCH_EMAILS",
         {
-            "query": query,
+            "query": q_clean,
             "max_results": max_results,
             "verbose": False,
             "include_payload": False,
         },
     )
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict) and not parsed.get("error"):
+            msgs = (parsed.get("data") or {}).get("messages")
+            if isinstance(msgs, list):
+                if not msgs:
+                    return f"No Gmail messages matched query '{q_clean}'."
+                lines: list[str] = []
+                for idx, m in enumerate(msgs[:max_results], 1):
+                    if not isinstance(m, dict):
+                        continue
+                    sender = str(m.get("sender") or "Unknown").strip()
+                    subj = str(m.get("subject") or "(no subject)").strip()
+                    ts = str(m.get("messageTimestamp") or "")[:16].replace("T", " ")
+                    labels = m.get("labelIds") or []
+                    unread = "[UNREAD] " if "UNREAD" in labels else ""
+                    prev_obj = m.get("preview")
+                    snippet = ""
+                    if isinstance(prev_obj, dict):
+                        snippet = str(prev_obj.get("body") or "").strip().replace("\n", " ")[:120]
+                    mid = str(m.get("messageId") or "")
+                    lines.append(f"{idx}. {unread}{subj} — From: {sender} ({ts}) | id={mid}\n   {snippet}")
+                if lines:
+                    return "\n".join(lines)[:4000]
+    except Exception:
+        pass
+    return raw
 
 
 @tool(

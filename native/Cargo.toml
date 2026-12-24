@@ -1,5 +1,5 @@
 [workspace]
-members = ["jarvis_core", "jarvis_ffi", "jarvis_notch"]
+members = ["jarvis_core", "jarvis_ffi", "jarvis_notch", "jarvis_gpu"]
 resolver = "2"
 
 [profile.release]

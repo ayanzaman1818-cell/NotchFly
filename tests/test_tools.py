@@ -395,7 +395,6 @@ class ToolValidationTests(unittest.IsolatedAsyncioTestCase):
         from unittest.mock import AsyncMock, MagicMock, patch
         import config
         from brain.history import history_to_gemini
-        from services.notch_api import _RustNotchRuntime
         from tools import desktop, registry
 
         # Verify tools/registry.py exposes all computer-use tools
@@ -483,21 +482,6 @@ class ToolValidationTests(unittest.IsolatedAsyncioTestCase):
                 self.ctx, "desktop_hotkey", {"keys": ["win", "r"]}
             )
             self.assertIn("Confirmation required", hk_confirm)
-
-            # 5. Rust Notch local bridge shares brain.agent.respond() and OWNER_ID
-            runtime = _RustNotchRuntime(owner_id=self.ctx.user_id)
-            state_snap = runtime.build_state_payload()
-            self.assertIn("model_label", state_snap)
-            self.assertIn("weather", state_snap)
-            with patch(
-                "brain.agent.respond", new=AsyncMock(return_value="Overlay reply OK")
-            ) as mock_resp:
-                reply = await runtime.run_chat_async("What is on my screen?", with_screen=True)
-                self.assertEqual(reply, "Overlay reply OK")
-                self.assertEqual(mock_resp.await_count, 1)
-                _, kwargs = mock_resp.call_args
-                self.assertEqual(kwargs["mime_type"], "image/jpeg")
-                self.assertIsNotNone(kwargs["media_bytes"])
 
     async def test_twilio_two_way_voice_call_webhook(self):
         from unittest.mock import AsyncMock, patch

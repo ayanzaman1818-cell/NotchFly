@@ -93,13 +93,6 @@ def _start_hot_reload_watcher() -> None:
             log.info("🔄 Code change detected in [%s] — hot-restarting JARVIS now...", rel_names)
             _HOT_RELOAD_TRIGGERED = True
 
-            try:
-                from services.notch_api import stop_rust_notch
-
-                stop_rust_notch()
-            except Exception:
-                pass
-
             env = os.environ.copy()
             env["JARVIS_HOT_RELOAD"] = "1"
             subprocess.Popen(
@@ -115,22 +108,38 @@ def _start_hot_reload_watcher() -> None:
     log.info("Live Hot-Reload Watcher active (any .py / .env edit will automatically restart JARVIS)")
 
 
+def _launch_native_gpu_notch() -> bool:
+    """Launch the standalone pure Rust + C++20 GPU Notch (`jarvis-gpu.exe`) detached."""
+    if os.name != "nt":
+        return False
+    exe = config.BASE_DIR / "native" / "target" / "release" / "jarvis-gpu.exe"
+    if not exe.is_file():
+        return False
+    try:
+        flags = (
+            getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+            | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        )
+        subprocess.Popen(
+            [str(exe)],
+            cwd=str(config.BASE_DIR),
+            creationflags=flags,
+            close_fds=True,
+        )
+        log.info("Launched native Rust + C++20 GPU Notch (%s)", exe.name)
+        return True
+    except Exception:
+        log.warning("Could not launch native jarvis-gpu.exe", exc_info=True)
+        return False
+
+
 async def post_init(app: Application) -> None:
-    """Initialize database schema, launch desktop overlay immediately, register bot commands, and notify owner."""
+    """Initialize database schema, launch native GPU Notch, register bot commands, and notify owner."""
     db.init()
     db.audit("startup", "Jarvis started")
     if config.DESKTOP_OVERLAY_ENABLED:
-        try:
-            from services.notch_api import start_rust_notch
-
-            start_rust_notch(
-                owner_id=config.OWNER_ID,
-                bot=app.bot,
-                job_queue=getattr(app, "job_queue", None),
-                async_loop=asyncio.get_running_loop(),
-            )
-        except Exception:
-            log.warning("Could not start Native Rust Notch", exc_info=True)
+        _launch_native_gpu_notch()
 
     try:
         from services.telegram import TelegramService
@@ -189,12 +198,6 @@ async def post_shutdown(app: Application) -> None:
         await stop_twilio_webhook_server()
     except Exception:
         log.debug("Error stopping Twilio webhook server", exc_info=True)
-    try:
-        from services.notch_api import stop_rust_notch
-
-        stop_rust_notch()
-    except Exception:
-        log.debug("Error stopping Native Rust Notch", exc_info=True)
     try:
         from tools.browser import close_browser
 
@@ -295,71 +298,35 @@ def _terminate_stale_jarvis_instances() -> None:
 
 
 def _run_desktop_only_mode() -> None:
-    """Run The J.A.R.V.I.S Notch standalone without requiring a Telegram bot token or cloud API keys."""
-    from services.notch_api import start_rust_notch, stop_rust_notch
-
-    async def _runner() -> None:
-        loop = asyncio.get_running_loop()
-        db.audit("startup", "Jarvis Desktop Notch started (standalone mode)")
-        ok = start_rust_notch(
-            owner_id=config.OWNER_ID or 1,
-            bot=None,
-            job_queue=None,
-            async_loop=loop,
-        )
-        if not ok:
-            log.warning("Could not start Native Rust Notch.")
-        log.info(
-            "J.A.R.V.I.S Desktop Notch is live! (Standalone desktop mode — add TELEGRAM_BOT_TOKEN in .env anytime for mobile control)"
-        )
-        stop_ev = asyncio.Event()
-        try:
-            await stop_ev.wait()
-        except (asyncio.CancelledError, KeyboardInterrupt):
-            pass
-
-    try:
-        asyncio.run(_runner())
-    except KeyboardInterrupt:
-        log.info("Ctrl+C received, shutting down JARVIS...")
-    finally:
-        try:
-            stop_rust_notch()
-        except Exception:
-            pass
-        db.audit("shutdown", "Jarvis stopped")
-        logging.shutdown()
-        os._exit(0)
+    """Launch the standalone native Rust + C++20 GPU Notch without requiring a Telegram bot token."""
+    db.audit("startup", "Jarvis Native GPU Notch started (standalone mode)")
+    if _launch_native_gpu_notch():
+        log.info("J.A.R.V.I.S Native GPU Notch (`jarvis-gpu.exe`) launched standalone.")
+    else:
+        log.warning("jarvis-gpu.exe not found — build it with: cargo +stable-x86_64-pc-windows-msvc build --release --manifest-path native/Cargo.toml -p jarvis_gpu")
+    db.audit("shutdown", "Jarvis launcher exiting")
+    logging.shutdown()
+    os._exit(0)
 
 
 def main() -> None:
     _terminate_stale_jarvis_instances()
     db.init()
+    if config.DESKTOP_OVERLAY_ENABLED:
+        _launch_native_gpu_notch()
     _start_hot_reload_watcher()
     try:
-        from services.updater import start_auto_updater
+        from services.agent_bridge import start_agent_bridge
 
-        start_auto_updater()
+        start_agent_bridge()
     except Exception:
-        log.debug("Could not start background auto-updater", exc_info=True)
+        log.warning("Could not start local Agent Bridge", exc_info=True)
     try:
         from services.updater import start_auto_updater
 
         start_auto_updater()
     except Exception:
         log.debug("Could not start background auto-updater", exc_info=True)
-    try:
-        from services.updater import start_auto_updater
-
-        start_auto_updater()
-    except Exception:
-        log.debug("Auto-updater could not start", exc_info=True)
-    try:
-        from services.auto_updater import start_auto_updater
-
-        start_auto_updater()
-    except Exception:
-        pass
 
     desktop_only = ("--desktop-only" in sys.argv) or (not config.TELEGRAM_TOKEN)
     if not desktop_only:
@@ -390,12 +357,6 @@ def main() -> None:
         log.exception("Fatal error in JARVIS Telegram polling loop")
         raise
     finally:
-        try:
-            from services.notch_api import stop_rust_notch
-
-            stop_rust_notch()
-        except Exception:
-            pass
         logging.shutdown()
         os._exit(0)
 

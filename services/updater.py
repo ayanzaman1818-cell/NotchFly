@@ -110,7 +110,7 @@ def _latest_release_tag(timeout: float = 10.0) -> str:
 
 
 def _update_rust_binary(root: Path) -> bool:
-    """Download newer prebuilt jarvis-notch.exe from GitHub Releases if available."""
+    """Download newer prebuilt jarvis-gpu.exe from GitHub Releases if available."""
     if os.name != "nt":
         return False
     cache_dir = root / ".cache"
@@ -122,12 +122,12 @@ def _update_rust_binary(root: Path) -> bool:
     if not latest_tag or latest_tag == cur_tag:
         return False
 
-    exe_url = f"https://github.com/{REPO_OWNER}/{REPO_NAME}/releases/download/{latest_tag}/jarvis-notch.exe"
-    target = root / "native" / "target" / "release" / "jarvis-notch.exe"
-    log.info("Auto-updater: downloading jarvis-notch.exe (%s)...", latest_tag)
+    exe_url = f"https://github.com/{REPO_OWNER}/{REPO_NAME}/releases/download/{latest_tag}/jarvis-gpu.exe"
+    target = root / "native" / "target" / "release" / "jarvis-gpu.exe"
+    log.info("Auto-updater: downloading jarvis-gpu.exe (%s)...", latest_tag)
     if _http_download(exe_url, target, timeout=45.0):
         tag_file.write_text(latest_tag, encoding="utf-8")
-        log.info("Auto-updater: updated jarvis-notch.exe to %s (hot-reloading Notch!)", latest_tag)
+        log.info("Auto-updater: updated jarvis-gpu.exe to %s!", latest_tag)
         return True
     return False
 
@@ -138,7 +138,7 @@ _LAST_ZIP_CHECK = 0.0
 def _update_python_source(root: Path) -> bool:
     """Pull latest Python/UI updates from origin/main (git pull or ZIP archive for non-git installs)."""
     global _LAST_ZIP_CHECK
-    req_file = root / "requirements-notch.txt"
+    req_file = root / "requirements.txt"
     req_before = req_file.read_bytes() if req_file.is_file() else b""
 
     if (root / ".git").exists():
@@ -276,7 +276,7 @@ def get_update_status(*, force_refresh: bool = False, root: Path | None = None) 
                 remote["release_url"] = str(top.get("html_url") or _LATEST_RELEASE_WEB).strip()
                 remote["published_at"] = str(top.get("published_at") or "").strip()
                 for asset in top.get("assets") or []:
-                    if str(asset.get("name") or "").lower() == "jarvis-notch.exe":
+                    if str(asset.get("name") or "").lower() == "jarvis-gpu.exe":
                         remote["has_windows_binary"] = True
                         remote["binary_size_kb"] = int(round(int(asset.get("size") or 0) / 1024))
                         break
@@ -351,17 +351,7 @@ def start_auto_updater(*, initial_delay_sec: float = 2.0, interval_sec: float = 
     def _loop() -> None:
         time.sleep(initial_delay_sec)
         while True:
-            sleep_sec = interval_sec
-            try:
-                from services.notch_pro import load_notch_preferences
-
-                pref_iv = int(load_notch_preferences().get("update_interval_sec", interval_sec))
-                if pref_iv <= 0:
-                    time.sleep(30.0)
-                    continue
-                sleep_sec = max(15.0, float(pref_iv))
-            except Exception:
-                pass
+            sleep_sec = float(interval_sec)
             try:
                 if getattr(config, "AUTO_UPDATE_ENABLED", True):
                     check_and_apply_updates_once()
