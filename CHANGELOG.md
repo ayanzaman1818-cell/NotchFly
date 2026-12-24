@@ -1,5 +1,15 @@
 # J.A.R.V.I.S. — Update Log & Release Notes
 
+## v3.4.0-dev (Workstream B) — Neural Wake-Word Engine (`openWakeWord` + Silero VAD ONNX) (2026-12-24)
+
+### Low-CPU ONNX Wake Detector & TTS Self-Trigger Suppression (`services/neural_wake.py`, `services/agent_bridge.py`, `native/jarvis_gpu/src/*`)
+- **Feature Flag:** Gated behind **Settings → General → Neural Wake Word (ONNX)** (`general.neural_wake_word`, default `false` — Windows SAPI stays active as default & automatic fallback). Configurable `wake_threshold` (`0.45`) and `wake_patience` (`2` consecutive 80 ms frames) in `prefs.json`.
+- **Zero-Heavy-Dep ONNX Pipeline (`services/neural_wake.py`):** Runs the 4 official open-source ONNX models (`silero_vad.onnx` MIT + `melspectrogram.onnx`, `embedding_model.onnx`, `hey_jarvis_v0.1.onnx` Apache-2.0 — 5.3 MB total) directly via single-threaded `onnxruntime` + `numpy`. Silero VAD gates mel/embedding/wake inference so non-speech frames skip wake compute completely.
+- **Shared Multi-Mic Capture & TTS Suppression:** Keeps Rust's existing shared multi-mic `waveIn` 16 kHz capture (no second exclusive capture; works during Discord/game voice chats) and pauses wake triggers while `voice_engine.is_recording()` or `agent_bridge` reports `tts_speaking: true`.
+- **Benchmarks & Tests (`tests/test_neural_wake.py`):** Verified **20/20** `"Hey JARVIS"` attempts (**0** false rejects, `3.39 ms` avg / `4.33 ms` max frame inference, `~163 ms` total latency), **0** false accepts over 10 minutes (7,500 frames) of music + decoy speech, TTS suppression, and subprocess stdin/stdout protocol.
+
+---
+
 ## v3.3.0-dev (Workstream H) — Fullscreen, Z-Order, Multi-Monitor Polish, Compact Hands-Free Pill & Local `pc_lock` Routing Fix (2026-12-24)
 
 ### Fullscreen Classifier, WinEventHook Z-Order & Mixed-DPI Polish (`native/jarvis_core/src/lib.rs`, `native/jarvis_gpu/src/main.rs`, `native/jarvis_gpu/cpp/renderer.cpp`, `native/jarvis_gpu/src/prefs.rs`, `native/jarvis_gpu/src/ui.rs`, `native/jarvis_gpu/src/ui_settings.rs`)

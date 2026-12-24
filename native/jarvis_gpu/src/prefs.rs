@@ -447,6 +447,9 @@ pub struct GeneralPrefs {
     pub startup_boot: bool,
     pub streaming_agent: bool,
     pub permission_gate: bool,
+    pub neural_wake_word: bool,
+    pub wake_threshold: f32,
+    pub wake_patience: u32,
 }
 
 impl Default for GeneralPrefs {
@@ -463,6 +466,9 @@ impl Default for GeneralPrefs {
             startup_boot: false,
             streaming_agent: false,
             permission_gate: false,
+            neural_wake_word: false,
+            wake_threshold: 0.45,
+            wake_patience: 2,
         }
     }
 }
