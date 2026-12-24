@@ -22,6 +22,7 @@ mod native_media;
 mod native_voice;
 mod native_weather;
 mod notifications;
+mod orb;
 mod prefs;
 mod spring;
 mod tray;
@@ -45,7 +46,7 @@ use jarvis_core::sysinfo::{detect_call_app, play_wav_async, SystemMetrics, Syste
 use jarvis_core::{
     get_battery_info, get_lock_keys_mask, get_network_info, is_fullscreen_with_policy,
     is_primary_monitor_fullscreen, is_windows_dnd_active, list_connected_bluetooth_devices,
-    trim_process_working_set, BatteryInfo, FullscreenPolicy,
+    trim_process_working_set, windows_animations_enabled, BatteryInfo, FullscreenPolicy,
 };
 use windows_sys::Win32::Foundation::{BOOL, HGLOBAL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{
@@ -1019,6 +1020,8 @@ fn main() {
     let mut last_allow_act = false;
     let mut last_pure_dcomp = ui.prefs.customization.win_event_fullscreen;
     let mut barge_speech_since: Option<Instant> = None;
+    let mut cached_win_anims = windows_animations_enabled();
+    let mut last_win_anims_poll = Instant::now();
 
     let mut msg: MSG = unsafe { zeroed() };
     let mut running = true;
@@ -1572,6 +1575,12 @@ fn main() {
         lyrics_watcher.update_track(&hw_frame.media.song, &hw_frame.media.artist);
         hw_frame.lyrics = lyrics_watcher.snapshot();
         hw_frame.voice_recording = voice_engine.is_recording();
+        hw_frame.mic_rms = voice_engine.live_mic_rms();
+        if last_win_anims_poll.elapsed() >= Duration::from_secs(5) {
+            cached_win_anims = windows_animations_enabled();
+            last_win_anims_poll = Instant::now();
+        }
+        hw_frame.windows_animations = cached_win_anims;
         hw_frame.dnd_active = is_windows_dnd_active();
         hw_frame.activities = activities_server.snapshot();
 

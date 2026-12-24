@@ -1630,6 +1630,229 @@ void jgpu_draw_voice_orb(
     }
 }
 
+static D2D1_COLOR_F hue_rotate_rgb(D2D1_COLOR_F c, float deg) {
+    if (std::fabs(deg) < 0.01f) return c;
+    float rad = deg * (PI_F / 180.0f);
+    float cos_a = std::cos(rad);
+    float sin_a = std::sin(rad);
+    constexpr float k = 1.0f / 3.0f;
+    constexpr float sq = 0.577350269f; // 1 / sqrt(3)
+    float m00 = cos_a + (1.0f - cos_a) * k;
+    float m01 = k * (1.0f - cos_a) - sq * sin_a;
+    float m02 = k * (1.0f - cos_a) + sq * sin_a;
+    float m10 = k * (1.0f - cos_a) + sq * sin_a;
+    float m11 = cos_a + k * (1.0f - cos_a);
+    float m12 = k * (1.0f - cos_a) - sq * sin_a;
+    float m20 = k * (1.0f - cos_a) - sq * sin_a;
+    float m21 = k * (1.0f - cos_a) + sq * sin_a;
+    float m22 = cos_a + k * (1.0f - cos_a);
+    return D2D1::ColorF(
+        std::clamp(c.r * m00 + c.g * m01 + c.b * m02, 0.0f, 1.0f),
+        std::clamp(c.r * m10 + c.g * m11 + c.b * m12, 0.0f, 1.0f),
+        std::clamp(c.r * m20 + c.g * m21 + c.b * m22, 0.0f, 1.0f),
+        c.a
+    );
+}
+
+void jgpu_draw_voice_orb_v2(
+    JarvisGpuRenderer* ctx,
+    float cx,
+    float cy,
+    float radius,
+    float phase,
+    float radius_scale,
+    float glow,
+    float turbulence,
+    float hue_shift_deg,
+    float orbital_pulse,
+    uint32_t color_a,
+    uint32_t color_b,
+    float alpha,
+    int32_t reduced_motion
+) {
+    if (!ctx || !ctx->in_frame || radius < 2.0f || alpha <= 0.01f) return;
+
+    float g = std::clamp(glow, 0.0f, 1.0f);
+    float turb = std::clamp(turbulence, 0.0f, 1.0f);
+    float op = std::clamp(orbital_pulse, 0.0f, 1.0f);
+    float breathe = reduced_motion ? 0.0f : (std::sin(phase * 0.72f) * (0.014f + turb * 0.018f));
+    float r = radius * std::clamp(radius_scale, 0.90f, 1.22f) * (1.0f + breathe);
+
+    D2D1_COLOR_F ca = hue_rotate_rgb(unpack_rgba(color_a), hue_shift_deg);
+    D2D1_COLOR_F cb = hue_rotate_rgb(unpack_rgba(color_b), hue_shift_deg);
+    D2D1_COLOR_F cc = hue_rotate_rgb(D2D1::ColorF(0.30f, 0.84f, 1.0f, 1.0f), hue_shift_deg * 0.7f);
+    D2D1_COLOR_F cd = hue_rotate_rgb(D2D1::ColorF(0.76f, 0.48f, 0.98f, 1.0f), hue_shift_deg * 0.5f);
+
+    auto draw_radial_ell = [&](float ox, float oy, float rx, float ry, D2D1_COLOR_F col, float a_peak) {
+        float pk = std::clamp(a_peak * alpha, 0.0f, 1.0f);
+        if (pk <= 0.002f) return;
+        D2D1_GRADIENT_STOP st[3] = {
+            { 0.0f, D2D1::ColorF(col.r, col.g, col.b, pk) },
+            { 0.48f, D2D1::ColorF(col.r, col.g, col.b, pk * 0.36f) },
+            { 1.0f, D2D1::ColorF(col.r, col.g, col.b, 0.0f) }
+        };
+        ComPtr<ID2D1GradientStopCollection> gsc;
+        if (FAILED(ctx->d2d_ctx->CreateGradientStopCollection(st, 3, &gsc))) return;
+        ComPtr<ID2D1RadialGradientBrush> br;
+        D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES rp = D2D1::RadialGradientBrushProperties(
+            D2D1::Point2F(ox, oy), D2D1::Point2F(0.0f, 0.0f), rx, ry
+        );
+        if (SUCCEEDED(ctx->d2d_ctx->CreateRadialGradientBrush(rp, gsc.Get(), &br))) {
+            ctx->d2d_ctx->FillEllipse(D2D1::Ellipse(D2D1::Point2F(ox, oy), rx, ry), br.Get());
+        }
+    };
+
+    // 1. Restrained obsidian atmospheric outer halo (zero neon glare)
+    float halo_drift = reduced_motion ? 0.0f : (r * (0.06f + turb * 0.08f));
+    draw_radial_ell(
+        cx + std::cos(phase * 0.48f) * halo_drift,
+        cy + std::sin(phase * 0.56f) * halo_drift,
+        r * (1.46f + g * 0.24f),
+        r * (1.46f + g * 0.24f),
+        ca,
+        0.14f + g * 0.20f
+    );
+    draw_radial_ell(
+        cx - std::cos(phase * 0.41f) * halo_drift,
+        cy - std::sin(phase * 0.46f) * halo_drift,
+        r * (1.32f + g * 0.16f),
+        r * (1.32f + g * 0.16f),
+        cb,
+        0.10f + g * 0.14f
+    );
+
+    // 2. Acoustic envelope ripple (Listening / Speaking only, disabled in reduced motion)
+    if (!reduced_motion && g > 0.46f && op < 0.5f) {
+        float wave_t = std::fmod(phase * 0.28f, 1.0f);
+        float wr = r * (1.03f + wave_t * (0.28f + turb * 0.16f));
+        float wa = (1.0f - wave_t) * (1.0f - wave_t) * ((g - 0.40f) * 0.34f) * (1.0f - op) * alpha;
+        if (wa > 0.004f) {
+            ctx->solid_brush->SetColor(D2D1::ColorF(cc.r, cc.g, cc.b, wa));
+            ctx->d2d_ctx->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), wr, wr), ctx->solid_brush.Get(), 1.1f);
+        }
+    }
+
+    // 3. Clipped obsidian liquid-glass sphere
+    ComPtr<ID2D1EllipseGeometry> sphere;
+    if (SUCCEEDED(ctx->d2d_factory->CreateEllipseGeometry(D2D1::Ellipse(D2D1::Point2F(cx, cy), r, r), &sphere))) {
+        D2D1_LAYER_PARAMETERS1 lp = D2D1::LayerParameters1(
+            D2D1::RectF(cx - r - 2.0f, cy - r - 2.0f, cx + r + 2.0f, cy + r + 2.0f),
+            sphere.Get(),
+            D2D1_ANTIALIAS_MODE_PER_PRIMITIVE
+        );
+        ctx->d2d_ctx->PushLayer(lp, nullptr);
+
+        // Deep obsidian-sapphire base (#070912)
+        ctx->solid_brush->SetColor(D2D1::ColorF(0.027f, 0.035f, 0.072f, 0.98f * alpha));
+        ctx->d2d_ctx->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), r, r), ctx->solid_brush.Get());
+
+        // Continuous Lissajous plasma lobes driven smoothly by turbulence & glow
+        float orbit = reduced_motion ? (r * 0.16f) : (r * (0.20f + turb * 0.16f));
+        float p = reduced_motion ? 0.45f : phase;
+        draw_radial_ell(
+            cx + std::cos(p * 0.78f) * orbit,
+            cy + std::sin(p * 0.96f) * orbit,
+            r * (0.86f + turb * 0.12f), r * (0.78f + turb * 0.10f), ca, 0.56f + g * 0.30f
+        );
+        draw_radial_ell(
+            cx + std::cos(-p * 0.62f + 2.15f) * orbit,
+            cy + std::sin(-p * 0.84f + 1.40f) * orbit,
+            r * (0.82f + turb * 0.10f), r * (0.88f + turb * 0.10f), cb, 0.50f + g * 0.28f
+        );
+        draw_radial_ell(
+            cx + std::cos(p * 0.94f + 4.10f) * (orbit * 0.82f),
+            cy + std::sin(p * 0.72f + 3.55f) * (orbit * 0.82f),
+            r * (0.68f + turb * 0.14f), r * (0.64f + turb * 0.14f), cc, 0.44f + g * 0.34f
+        );
+        draw_radial_ell(
+            cx + std::cos(-p * 0.50f + 5.20f) * (orbit * 0.70f),
+            cy + std::sin(p * 0.80f + 0.70f) * (orbit * 0.70f),
+            r * 0.58f, r * 0.58f, cd, 0.22f + turb * 0.24f
+        );
+
+        // Soft fluid ribbon arcs (subtle in Idle, expressive in Listening/Speaking, hidden in reduced motion)
+        if (!reduced_motion) {
+            D2D1_MATRIX_3X2_F prev_xf;
+            ctx->d2d_ctx->GetTransform(&prev_xf);
+            auto draw_ribbon = [&](float deg, float squash, D2D1_COLOR_F col, float sw, float a_ring) {
+                if (a_ring <= 0.01f) return;
+                ctx->d2d_ctx->SetTransform(
+                    D2D1::Matrix3x2F::Rotation(deg, D2D1::Point2F(cx, cy)) * prev_xf
+                );
+                ctx->solid_brush->SetColor(D2D1::ColorF(col.r, col.g, col.b, a_ring * alpha));
+                ctx->d2d_ctx->DrawEllipse(
+                    D2D1::Ellipse(D2D1::Point2F(cx, cy), r * 0.80f, r * squash),
+                    ctx->solid_brush.Get(),
+                    sw
+                );
+            };
+            float rib_vis = 0.18f + turb * 0.36f;
+            draw_ribbon(phase * 22.0f, 0.34f + 0.06f * std::sin(phase * 0.8f), cc, 1.25f, rib_vis);
+            draw_ribbon(-phase * 16.0f + 62.0f, 0.40f + 0.06f * std::cos(phase * 0.65f), cd, 1.10f, rib_vis * 0.78f);
+            ctx->d2d_ctx->SetTransform(prev_xf);
+        }
+
+        // Luminous acoustic core (reacts smoothly to mic RMS & TTS envelope)
+        draw_radial_ell(
+            cx + (reduced_motion ? 0.0f : std::cos(phase * 0.55f) * (r * 0.06f)),
+            cy + (reduced_motion ? 0.0f : std::sin(phase * 0.70f) * (r * 0.06f)),
+            r * (0.34f + g * 0.18f), r * (0.34f + g * 0.18f),
+            D2D1::ColorF(0.90f, 0.97f, 1.0f, 1.0f),
+            0.28f + g * 0.46f
+        );
+
+        // Restrained Apple curved upper-left dome specular
+        draw_radial_ell(
+            cx - r * 0.26f,
+            cy - r * 0.42f,
+            r * 0.54f, r * 0.28f,
+            D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f),
+            0.24f
+        );
+
+        ctx->d2d_ctx->PopLayer();
+
+        // 4. Thinking / Tool-Running Orbital Pulse Ring (fades in smoothly via `orbital_pulse`)
+        if (!reduced_motion && op > 0.02f) {
+            float orbit_r = r + 3.2f;
+            float pulse_mod = 0.70f + 0.30f * std::sin(phase * 2.1f);
+            auto draw_arc = [&](float start_rad, float sweep_rad, D2D1_COLOR_F col, float sw, float a_arc) {
+                float end_rad = start_rad + sweep_rad;
+                D2D1_POINT_2F p0 = D2D1::Point2F(cx + orbit_r * std::cos(start_rad), cy + orbit_r * std::sin(start_rad));
+                D2D1_POINT_2F p1 = D2D1::Point2F(cx + orbit_r * std::cos(end_rad), cy + orbit_r * std::sin(end_rad));
+                ComPtr<ID2D1PathGeometry> arc;
+                if (FAILED(ctx->d2d_factory->CreatePathGeometry(&arc))) return;
+                ComPtr<ID2D1GeometrySink> sink;
+                if (FAILED(arc->Open(&sink))) return;
+                sink->BeginFigure(p0, D2D1_FIGURE_BEGIN_HOLLOW);
+                sink->AddArc(D2D1::ArcSegment(
+                    p1,
+                    D2D1::SizeF(orbit_r, orbit_r),
+                    0.0f,
+                    D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                    (sweep_rad > PI_F) ? D2D1_ARC_SIZE_LARGE : D2D1_ARC_SIZE_SMALL
+                ));
+                sink->EndFigure(D2D1_FIGURE_END_OPEN);
+                sink->Close();
+                ctx->solid_brush->SetColor(D2D1::ColorF(col.r, col.g, col.b, a_arc * alpha));
+                ctx->d2d_ctx->DrawGeometry(arc.Get(), ctx->solid_brush.Get(), sw, ctx->round_stroke.Get());
+            };
+            float a1 = phase * 1.65f;
+            draw_arc(a1, 1.35f, cc, 1.75f, 0.72f * op * pulse_mod);
+            draw_arc(a1 + PI_F, 0.95f, cd, 1.35f, 0.52f * op * pulse_mod);
+            // Leading orbital telemetry bead
+            float bx = cx + orbit_r * std::cos(a1 + 1.35f);
+            float by = cy + orbit_r * std::sin(a1 + 1.35f);
+            ctx->solid_brush->SetColor(D2D1::ColorF(0.92f, 0.98f, 1.0f, 0.85f * op * alpha));
+            ctx->d2d_ctx->FillEllipse(D2D1::Ellipse(D2D1::Point2F(bx, by), 2.1f, 2.1f), ctx->solid_brush.Get());
+        }
+
+        // 5. Crisp 1px obsidian glass specular rim
+        ctx->solid_brush->SetColor(D2D1::ColorF(0.82f, 0.92f, 1.0f, (0.16f + g * 0.14f) * alpha));
+        ctx->d2d_ctx->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), r - 0.5f, r - 0.5f), ctx->solid_brush.Get(), 0.95f);
+    }
+}
+
 void jgpu_draw_waveform(
     JarvisGpuRenderer* ctx,
     float x,

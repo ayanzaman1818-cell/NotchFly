@@ -334,7 +334,7 @@ impl NotchUi {
 
         let gap = 10.0;
         let top_h = 252.0;
-        let bot_h = 176.0;
+        let bot_h = 210.0;
         let bottom_pad = 18.0;
         let total_content_h = top_h + gap + bot_h + bottom_pad;
         let max_scroll = (total_content_h - body.h).max(0.0);
@@ -529,7 +529,7 @@ impl NotchUi {
         }
 
         let c = &self.prefs.customization;
-        let ctogs: [(&str, bool); 8] = [
+        let ctogs: [(&str, bool); 9] = [
             ("24-Hour Clock", c.clock_24h),
             ("Show Weather in HUD", c.show_weather),
             ("Ambient Pill Clock", c.show_ambient_clock),
@@ -538,6 +538,7 @@ impl NotchUi {
             ("Auto-Tuck When Idle", c.auto_hide_idle),
             ("Sound Effects & Chimes", c.sound_effects),
             ("Event Fullscreen & Z-Order", c.win_event_fullscreen),
+            ("Living Orb v2 (Spring States)", c.orb_v2),
         ];
         let tw = (bot_card.w - 32.0) * 0.5;
         for (i, (lbl, on)) in ctogs.into_iter().enumerate() {

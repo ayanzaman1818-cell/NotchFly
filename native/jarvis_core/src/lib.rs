@@ -35,8 +35,9 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetClassNameW, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible, GWL_EXSTYLE, GWL_STYLE, WS_CAPTION,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_MAXIMIZE, WS_THICKFRAME,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, SystemParametersInfoW, GWL_EXSTYLE,
+    GWL_STYLE, SPI_GETCLIENTAREAANIMATION, WS_CAPTION, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TRANSPARENT, WS_MAXIMIZE, WS_THICKFRAME,
 };
 
 #[repr(C)]
@@ -422,6 +423,25 @@ pub fn trim_process_working_set() -> bool {
     unsafe {
         let h = GetCurrentProcess();
         K32EmptyWorkingSet(h) != 0
+    }
+}
+
+/// Returns true if Windows "Animation effects" are enabled (`SPI_GETCLIENTAREAANIMATION`).
+/// Defaults to `true` if the OS query fails.
+pub fn windows_animations_enabled() -> bool {
+    unsafe {
+        let mut enabled: i32 = 1;
+        let ok = SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            &mut enabled as *mut i32 as *mut std::ffi::c_void,
+            0,
+        );
+        if ok == 0 {
+            true
+        } else {
+            enabled != 0
+        }
     }
 }
 

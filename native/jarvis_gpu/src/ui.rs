@@ -22,6 +22,7 @@ use crate::native_cmds::{try_execute_fast, FastCmdResult, LocalFocusTimer};
 use crate::native_lyrics::SyncedLyrics;
 use crate::native_media::GsmtcSnapshot;
 use crate::native_weather::{WeatherInfo, WeatherKind};
+use crate::orb::{OrbAnimator, OrbFrameParams, OrbState};
 use crate::prefs::{NotchPrefs, TaskItem, ThemePreset};
 use crate::spring::Spring;
 
@@ -251,6 +252,8 @@ pub struct HardwareSnapshot {
     pub net_online: bool,
     pub spk_peak: f32,
     pub mic_peak: f32,
+    pub mic_rms: f32,
+    pub windows_animations: bool,
     pub bands: [f32; 6],
     pub master_vol: f32,
     pub master_muted: bool,
@@ -418,6 +421,8 @@ pub struct NotchUi {
     pub smooth_energy: f32,
     pub orb_energy: f32,
     pub orb_phase: f32,
+    pub orb_anim: OrbAnimator,
+    pub orb_params: OrbFrameParams,
     pub alb_c1: u32,
     pub alb_c2: u32,
     pub has_alb_palette: bool,
@@ -548,6 +553,8 @@ impl NotchUi {
             smooth_energy: 0.14,
             orb_energy: 0.12,
             orb_phase: 0.0,
+            orb_anim: OrbAnimator::new(),
+            orb_params: OrbAnimator::new().current_params(false),
             alb_c1: COL_BLUE,
             alb_c2: COL_VIOLET,
             has_alb_palette: false,
@@ -1143,10 +1150,15 @@ impl NotchUi {
         let media_playing = hw.media.playing || be.media.playing;
         let voice_live = self.voice_listening || hw.voice_recording || be.dictate.active || be.voice.recording;
         let orb_visible = self.mode == PanelMode::Voice && self.voice_tab == 1;
+        let orb_animating = if self.prefs.customization.orb_v2 {
+            self.orb_anim.is_animating(orb_visible, hw.windows_animations)
+        } else {
+            orb_visible
+        };
         settling
             || media_playing
             || voice_live
-            || orb_visible
+            || orb_animating
             || self.done_anim_started.is_some()
             || self.ai_busy
             || self.dragging.is_some()
@@ -1428,20 +1440,45 @@ impl NotchUi {
         let raw_energy = (hw.spk_peak.max(hw.mic_peak) * 1.65).clamp(0.0, 1.0);
         self.smooth_energy += (raw_energy - self.smooth_energy) * (dt * 12.0).min(1.0);
 
-        let orb_target = if self.voice_listening || hw.voice_recording || be.voice.recording {
-            (0.22 + hw.mic_peak * 1.45 + hw.spk_peak * 0.45).clamp(0.18, 1.0)
-        } else if be.tts_speaking {
-            // Driven by live Kokoro / TTS output RMS envelope (Workstream E -> A1 ready!)
-            (0.18 + be.tts_envelope * 0.82).clamp(0.18, 1.0)
-        } else {
-            (0.08 + hw.spk_peak * 0.55).clamp(0.08, 0.65)
-        };
-        let orb_rate = if orb_target > self.orb_energy { 5.2 } else { 2.3 };
-        self.orb_energy += (orb_target - self.orb_energy) * (dt * orb_rate).min(1.0);
-        // Monotonic phase integration — NEVER jumps or reverses when audio spikes!
-        self.orb_phase += dt * (0.95 + self.orb_energy * 1.55);
-        if self.orb_phase > 6283.185 {
-            self.orb_phase -= 6283.185;
+        let orb_visible = self.mode == PanelMode::Voice && self.voice_tab == 1;
+        if self.prefs.customization.orb_v2 {
+            // Workstream A1: Zero CPU/GPU work when hidden; continuous spring-driven living states when visible!
+            if orb_visible {
+                let orb_state = if self.voice_listening || hw.voice_recording || be.voice.recording {
+                    OrbState::Listening
+                } else if be.tts_speaking {
+                    OrbState::Speaking
+                } else if self.ai_busy || self.active_run_id.is_some() {
+                    OrbState::Thinking
+                } else {
+                    OrbState::Idle
+                };
+                let mic_rms = hw.mic_rms.max(hw.mic_peak);
+                self.orb_params = self.orb_anim.step(
+                    dt,
+                    true,
+                    orb_state,
+                    mic_rms,
+                    be.tts_envelope,
+                    hw.windows_animations,
+                );
+            }
+        } else if orb_visible {
+            let orb_target = if self.voice_listening || hw.voice_recording || be.voice.recording {
+                (0.22 + hw.mic_peak * 1.45 + hw.spk_peak * 0.45).clamp(0.18, 1.0)
+            } else if be.tts_speaking {
+                // Driven by live Kokoro / TTS output RMS envelope (Workstream E -> A1 ready!)
+                (0.18 + be.tts_envelope * 0.82).clamp(0.18, 1.0)
+            } else {
+                (0.08 + hw.spk_peak * 0.55).clamp(0.08, 0.65)
+            };
+            let orb_rate = if orb_target > self.orb_energy { 5.2 } else { 2.3 };
+            self.orb_energy += (orb_target - self.orb_energy) * (dt * orb_rate).min(1.0);
+            // Monotonic phase integration — NEVER jumps or reverses when audio spikes!
+            self.orb_phase += dt * (0.95 + self.orb_energy * 1.55);
+            if self.orb_phase > 6283.185 {
+                self.orb_phase -= 6283.185;
+            }
         }
         // True song-faithful 6-band FFT ballistic gravity physics (zero fake sine waves!)
         // Bar 0=Sub-Bass/Kick, 1=Bass, 2=Low-Mid, 3=Vocals/Lead, 4=Snare/Synth, 5=Hi-Hats/Air
@@ -2435,6 +2472,7 @@ impl NotchUi {
                     5 => c.auto_hide_idle = !c.auto_hide_idle,
                     6 => c.sound_effects = !c.sound_effects,
                     7 => c.win_event_fullscreen = !c.win_event_fullscreen,
+                    8 => c.orb_v2 = !c.orb_v2,
                     _ => {}
                 }
                 self.prefs.save();

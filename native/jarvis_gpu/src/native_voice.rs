@@ -9,7 +9,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -88,6 +88,7 @@ pub struct VoiceOutcome {
 pub struct NativeVoiceEngine {
     recording: Arc<AtomicBool>,
     stop_req: Arc<AtomicBool>,
+    live_rms: Arc<AtomicU32>,
     outcomes: Arc<Mutex<Vec<VoiceOutcome>>>,
     pub last_transcript: String,
 }
@@ -97,6 +98,7 @@ impl NativeVoiceEngine {
         Self {
             recording: Arc::new(AtomicBool::new(false)),
             stop_req: Arc::new(AtomicBool::new(false)),
+            live_rms: Arc::new(AtomicU32::new(0)),
             outcomes: Arc::new(Mutex::new(Vec::new())),
             last_transcript: String::new(),
         }
@@ -104,6 +106,10 @@ impl NativeVoiceEngine {
 
     pub fn is_recording(&self) -> bool {
         self.recording.load(Ordering::Relaxed)
+    }
+
+    pub fn live_mic_rms(&self) -> f32 {
+        f32::from_bits(self.live_rms.load(Ordering::Relaxed))
     }
 
     pub fn start_recording(&self, groq_key: String, polish_style: usize, is_dictate: bool) {
@@ -123,10 +129,12 @@ impl NativeVoiceEngine {
 
         let rec = Arc::clone(&self.recording);
         let stop = Arc::clone(&self.stop_req);
+        let live_rms = Arc::clone(&self.live_rms);
         let out_q = Arc::clone(&self.outcomes);
 
         thread::spawn(move || {
-            let pcm = record_pcm_multi_mic(&stop, use_vad);
+            let pcm = record_pcm_multi_mic(&stop, &live_rms, use_vad);
+            live_rms.store(0.0f32.to_bits(), Ordering::Relaxed);
             rec.store(false, Ordering::SeqCst);
 
             if pcm.len() < 3200 {
@@ -241,7 +249,7 @@ fn list_preferred_mic_ids() -> Vec<u32> {
 /// and pick the stream with the highest voice energy — so JARVIS ALWAYS hears you even when
 /// Discord / voice chat is actively using a secondary USB/headset microphone!
 /// When `use_vad` is true, automatically stops 1.15s after speech ends.
-fn record_pcm_multi_mic(stop: &AtomicBool, use_vad: bool) -> Vec<u8> {
+fn record_pcm_multi_mic(stop: &AtomicBool, live_rms: &AtomicU32, use_vad: bool) -> Vec<u8> {
     struct ActiveMic {
         hwi: *mut c_void,
         b0: Box<[u8; 3200]>,
@@ -337,6 +345,9 @@ fn record_pcm_multi_mic(stop: &AtomicBool, use_vad: bool) -> Vec<u8> {
                     m.h1.flags &= !WHDR_DONE;
                     waveInAddBuffer(m.hwi, m.h1.as_mut(), hdr_sz);
                 }
+            }
+            if frame_rms > 0.0 {
+                live_rms.store(frame_rms.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
             }
             if use_vad {
                 if frame_rms > 0.014 {
