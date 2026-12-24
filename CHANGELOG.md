@@ -1,5 +1,17 @@
 # J.A.R.V.I.S. — Update Log & Release Notes
 
+## v3.12.0-dev — Moderate Design Overhaul: Unified Token System, Single-Focus Collapsed Priority, Reorganised HUD & Consistent Screens (2026-12-24)
+
+### Design Refresh (`native/jarvis_gpu/src/theme_tokens.rs`, `ui.rs`, `ui_settings.rs`, `prefs.rs`)
+- **Unified Design System Tokens (`theme_tokens.rs`):** Single source of truth for spacing (`4/8/12/16/20 px`), typography (`10.5–24 px`), concentric corner radii, control heights (`28/32/36 px`), motion speeds (`MotionTokens`), shared buttons (`draw_button`), badges (`draw_badge`), section headers (`draw_section_header`), and unified Empty / Loading / Error states (`draw_state_panel`).
+- **WCAG AA Contrast Verified Across All 4 Themes:** Upgraded muted text token (`57%` white) and added unit tests proving `TEXT_PRIMARY`, `TEXT_SECONDARY`, and `TEXT_MUTED` all pass `>= 4.5:1` contrast on Obsidian, Pitch OLED, Midnight, and Graphite.
+- **In-App Reduced Motion Setting:** Added `customization.reduced_motion` toggle in **Settings → Customize**, honoured across shape springs, morph cross-fades, tab slides, orb physics, and collapsed state glows alongside Windows OS `SPI_GETCLIENTAREAANIMATION`.
+- **Collapsed Notch Refresh:** Enforced a clean single-focus priority stack (`Call > Listening > Acting > Thinking > Timer > Music > Live Activity > Calm Idle`) with subtle semantic rim glows + icons/labels for **Listening** (Blue), **Thinking** (Indigo), and **Acting** (Emerald), replacing the crowded multi-column strip.
+- **Expanded HUD Hierarchy:** Calmer header (Title + Status | Weather · Clock | `More`, `Settings`, `Pin`), tucked **More Tools** drawer (`Quick Chat`, `AI Dropzone`, `File Shelf`, `Synced Lyrics`), generous `16 px` outer padding & `12 px` card gaps (`636 × 288`), and solid primary **Ask J.A.R.V.I.S.** CTA leading secondary tonal pills + quiet **Tuck**.
+- **Settings & AI Dropzone Consistency:** Fixed the Settings → General toggle row overflow with a smooth scrollable viewport (`30 px` rows with centered switches + scroll fades), extended Customize scroll range, and aligned Settings and AI Dropzone onto shared cards, buttons, badges, and Empty / Loading / Error states.
+
+---
+
 ## v3.11.0-dev (Workstream G) — Two-Way Mobile Companion v2 (mDNS + Pinned HTTPS QR + Resumable 100 MB PWA) (2026-12-24)
 
 ### Secure LAN Mobile Companion (`native/jarvis_gpu/src/native_airdrop.rs`, `activities.rs`, `main.rs`, `prefs.rs`, `ui_settings.rs`)

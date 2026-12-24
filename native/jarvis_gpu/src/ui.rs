@@ -351,6 +351,7 @@ pub struct NotchUi {
     pub seek_display_pct: f32,
     last_live_seek: Instant,
     last_live_seek_frac: f32,
+    pub gen_scroll: f32,
     pub cust_scroll: f32,
     pub chat_scroll: f32,
 
@@ -507,6 +508,7 @@ impl NotchUi {
             seek_display_pct: 0.0,
             last_live_seek: Instant::now() - Duration::from_secs(1),
             last_live_seek_frac: -1.0,
+            gen_scroll: 0.0,
             cust_scroll: 0.0,
             chat_scroll: 0.0,
             active_input: ActiveInput::None,
@@ -913,8 +915,11 @@ impl NotchUi {
             self.lyrics_browse_until = Some(Instant::now() + Duration::from_millis(2400));
             return;
         }
+        if self.mode == PanelMode::Settings && self.settings_tab == 0 {
+            self.gen_scroll = (self.gen_scroll + (step as f32) * 30.0).clamp(0.0, 128.0);
+        }
         if self.mode == PanelMode::Settings && self.settings_tab == 1 {
-            self.cust_scroll = (self.cust_scroll + (step as f32) * 28.0).clamp(0.0, 82.0);
+            self.cust_scroll = (self.cust_scroll + (step as f32) * 30.0).clamp(0.0, 210.0);
         }
         if self.mode == PanelMode::Chat {
             self.chat_scroll = (self.chat_scroll + (step as f32) * 28.0).clamp(0.0, 600.0);
@@ -1709,7 +1714,7 @@ impl NotchUi {
                 }
                 (636.0, h)
             }
-            PanelMode::Dropzone => (564.0, 246.0),
+            PanelMode::Dropzone => (592.0, 268.0),
             PanelMode::Permission => {
                 let expanded = self.perm_prompt.as_ref().map(|p| p.details_expanded).unwrap_or(false);
                 (476.0, if expanded { 246.0 } else { 202.0 })
@@ -2249,7 +2254,7 @@ impl NotchUi {
                     my,
                 );
             }
-            PanelMode::Dropzone => self.draw_dropzone(gfx, content_alpha, mx, my),
+            PanelMode::Dropzone => self.draw_dropzone(gfx, content_alpha, t_sec, mx, my),
             PanelMode::Permission => self.draw_permission_gate(gfx, content_alpha, mx, my),
             PanelMode::Settings => self.draw_settings_studio(gfx, content_alpha, mx, my),
             PanelMode::Voice => self.draw_voice_studio(gfx, content_alpha, t_sec, mx, my),
@@ -4576,25 +4581,26 @@ impl NotchUi {
     }
 
     // ==================== INTERACTIVE OVERLAY: AI DROPZONE (564 x 246) ====================
-    fn draw_dropzone(&mut self, gfx: &mut GpuRenderer, a: f32, mx: f32, my: f32) {
+    fn draw_dropzone(&mut self, gfx: &mut GpuRenderer, a: f32, t_sec: f32, mx: f32, my: f32) {
         let cx = self.center_x();
         let w = self.cur_w;
         let h = self.cur_h;
         let left = cx - w * 0.5;
         let right = cx + w * 0.5;
-        let pad = 12.0;
-        let inner_r = (self.prefs.customization.corner_radius - pad).clamp(10.0, 20.0);
+        let pad = theme_tokens::SPACE_LG; // 16px matching Expanded HUD & Settings
+        let inner_r = theme_tokens::concentric_radius(self.prefs.customization.corner_radius, 12.0);
         let card_bg = self.prefs.customization.card_col();
         let top_hl = self.prefs.customization.top_highlight_col();
         let accent = self.prefs.customization.accent_col();
         let al = move |c: u32| with_alpha(c, a);
 
-        // Header: < Home | AI Dropzone [N files] [Selected target] | File Shelf | ×
-        self.draw_home_pill(gfx, left + pad, pad, a, mx, my);
+        // Header: < Home | AI Dropzone [N files] | File Shelf | ×
+        let hdr_y = 14.0;
+        self.draw_home_pill(gfx, left + pad, hdr_y, a, mx, my);
         gfx.draw_text(
-            Rect::new(left + pad + 74.0, pad, 92.0, 26.0),
+            Rect::new(left + pad + 74.0, hdr_y, 96.0, theme_tokens::HEADER_H),
             "AI Dropzone",
-            13.5,
+            theme_tokens::TYPE_TITLE - 1.0,
             700,
             al(COL_PRIMARY),
             AlignH::Left,
@@ -4607,18 +4613,17 @@ impl NotchUi {
             self.drop_files.len(),
             if self.drop_files.len() == 1 { "file" } else { "files" }
         );
-        let cnt_r = Rect::new(left + pad + 164.0, pad + 4.0, 48.0, 18.0);
-        gfx.draw_rounded_rect(cnt_r, 9.0, al(rgba(255, 255, 255, 14)), 0, 0.0);
-        gfx.draw_text(cnt_r, &cnt_txt, 10.0, 500, al(COL_MUTED), AlignH::Center, AlignV::Center, FL_TABULAR, 0.0);
+        let cnt_r = Rect::new(left + pad + 170.0, hdr_y + 5.0, 52.0, 18.0);
+        theme_tokens::draw_badge(gfx, cnt_r, &cnt_txt, None, false, a);
 
         if self.drop_files.len() > 1 {
             if let Some(sel_f) = self.drop_files.get(self.drop_selected) {
                 let targ_x = cnt_r.x + cnt_r.w + 8.0;
-                let targ_w = (right - pad - 108.0 - targ_x).max(40.0);
+                let targ_w = (right - pad - 114.0 - targ_x).max(40.0);
                 gfx.draw_text(
-                    Rect::new(targ_x, pad, targ_w, 26.0),
+                    Rect::new(targ_x, hdr_y, targ_w, theme_tokens::HEADER_H),
                     &format!("Target: {}", sel_f.name),
-                    10.5,
+                    theme_tokens::TYPE_MICRO,
                     500,
                     al(COL_SECONDARY),
                     AlignH::Left,
@@ -4629,112 +4634,162 @@ impl NotchUi {
             }
         }
 
-        let shelf_r = Rect::new(right - pad - 102.0, pad, 70.0, 26.0);
-        gfx.draw_rounded_rect(
+        let shelf_r = Rect::new(right - pad - 108.0, hdr_y, 74.0, theme_tokens::BTN_SM);
+        theme_tokens::draw_button(
+            gfx,
             shelf_r,
-            13.0,
-            al(rgba(255, 255, 255, if shelf_r.contains(mx, my) { 28 } else { 14 })),
-            0,
-            0.0,
+            "File Shelf",
+            None,
+            theme_tokens::ButtonVariant::Tonal,
+            shelf_r.contains(mx, my),
+            false,
+            accent,
+            a,
         );
-        gfx.draw_text(shelf_r, "File Shelf", 11.0, 600, al(COL_SECONDARY), AlignH::Center, AlignV::Center, 0, 0.0);
         self.hits.push(HitZone { rect: shelf_r, kind: HitKind::SwitchMode(PanelMode::Tools) });
-        self.draw_close_circle(gfx, right - pad - 26.0, pad, a, mx, my);
+        self.draw_close_circle(gfx, right - pad - 26.0, hdr_y + 1.0, a, mx, my);
 
-        // Drop Area (tonal elevated card; subtle dashed affordance when empty)
-        let drop_r = Rect::new(left + pad, 48.0, w - pad * 2.0, h - 104.0);
+        // Main Drop Area — shares exact cards & Empty / Loading / Error states from theme_tokens!
+        let drop_r = Rect::new(left + pad, 52.0, w - pad * 2.0, h - 116.0);
+        let drop_err = self.drop_status.starts_with("Error") || self.drop_status.starts_with("Failed");
+        let drop_loading = self.ai_busy && !self.drop_files.is_empty();
+
         if self.qr_card.active && self.qr_card.dim > 0 {
             gfx.draw_elevated_card(drop_r, inner_r, al(card_bg), al(top_hl));
-            let qsz = (drop_r.h - 18.0).clamp(86.0, 124.0);
+            let qsz = (drop_r.h - 20.0).clamp(88.0, 128.0);
             let qx = drop_r.x + 18.0;
             let qy = drop_r.y + (drop_r.h - qsz) * 0.5;
             gfx.draw_qr_matrix(qx, qy, qsz, &self.qr_card.modules, self.qr_card.dim, a);
 
             let tx = qx + qsz + 18.0;
             let tw = drop_r.x + drop_r.w - 16.0 - tx;
-            gfx.draw_text(Rect::new(tx, qy + 6.0, tw, 20.0), &self.qr_card.label, 14.0, 600, al(COL_PRIMARY), AlignH::Left, AlignV::Center, FL_DISPLAY, -0.02);
-            gfx.draw_text(Rect::new(tx, qy + 28.0, tw, 16.0), &self.qr_card.sub, 11.0, 400, al(COL_SECONDARY), AlignH::Left, AlignV::Center, 0, 0.0);
-            gfx.draw_text(Rect::new(tx, qy + 48.0, tw, 16.0), &self.qr_card.url, 10.5, 500, al(accent), AlignH::Left, AlignV::Center, FL_DISPLAY, 0.0);
+            gfx.draw_text(Rect::new(tx, qy + 6.0, tw, 20.0), &self.qr_card.label, theme_tokens::TYPE_SUBHEAD, 600, al(COL_PRIMARY), AlignH::Left, AlignV::Center, FL_DISPLAY, -0.02);
+            gfx.draw_text(Rect::new(tx, qy + 28.0, tw, 16.0), &self.qr_card.sub, theme_tokens::TYPE_CAPTION, 400, al(COL_SECONDARY), AlignH::Left, AlignV::Center, 0, 0.0);
+            gfx.draw_text(Rect::new(tx, qy + 48.0, tw, 16.0), &self.qr_card.url, theme_tokens::TYPE_MICRO, 500, al(accent), AlignH::Left, AlignV::Center, FL_DISPLAY, 0.0);
 
-            let cp = Rect::new(tx, qy + qsz - 28.0, 82.0, 26.0);
-            let dn = Rect::new(tx + 90.0, qy + qsz - 28.0, 64.0, 26.0);
-            gfx.draw_rounded_rect(cp, 9.0, al(if cp.contains(mx, my) { accent } else { with_alpha(accent, 0.88) }), 0, 0.0);
-            gfx.draw_text(cp, "Copy URL", 10.5, 600, al(COL_PRIMARY), AlignH::Center, AlignV::Center, 0, 0.0);
+            let cp = Rect::new(tx, qy + qsz - theme_tokens::BTN_SM, 86.0, theme_tokens::BTN_SM);
+            let dn = Rect::new(tx + 94.0, qy + qsz - theme_tokens::BTN_SM, 66.0, theme_tokens::BTN_SM);
+            theme_tokens::draw_button(gfx, cp, "Copy URL", None, theme_tokens::ButtonVariant::Primary, cp.contains(mx, my), false, accent, a);
             self.hits.push(HitZone { rect: cp, kind: HitKind::CopyQrUrl });
-
-            gfx.draw_rounded_rect(dn, 9.0, al(rgba(255, 255, 255, if dn.contains(mx, my) { 28 } else { 15 })), 0, 0.0);
-            gfx.draw_text(dn, "Done", 10.5, 600, al(COL_SECONDARY), AlignH::Center, AlignV::Center, 0, 0.0);
+            theme_tokens::draw_button(gfx, dn, "Done", None, theme_tokens::ButtonVariant::Tonal, dn.contains(mx, my), false, accent, a);
             self.hits.push(HitZone { rect: dn, kind: HitKind::CloseQrCard });
-        } else if self.drop_files.is_empty() || self.file_drag_hover {
-            let drag_hl = self.file_drag_hover;
-            gfx.draw_dashed_rounded_rect(
+        } else if drop_loading {
+            let sub = if self.drop_status.is_empty() { "Analyzing dropped files with J.A.R.V.I.S..." } else { self.drop_status.as_str() };
+            theme_tokens::draw_state_panel(
+                gfx,
                 drop_r,
                 inner_r,
-                al(if drag_hl { with_alpha(accent, 0.12) } else { card_bg }),
-                al(if drag_hl { accent } else { rgba(255, 255, 255, 26) }),
-                if drag_hl { 1.8 } else { 1.4 },
+                theme_tokens::StatePanelKind::Loading,
+                Icon::Spark4,
+                "Processing files...",
+                sub,
+                None,
+                card_bg,
+                accent,
+                t_sec,
+                mx,
+                my,
+                a,
             );
-            let ico_r = Rect::new(cx - 17.0, drop_r.y + 24.0, 34.0, 34.0);
-            gfx.draw_rounded_rect(ico_r, 11.0, al(with_alpha(accent, if drag_hl { 0.28 } else { 0.16 })), 0, 0.0);
-            gfx.draw_icon(Icon::DropFile, cx, ico_r.y + 17.0, 15.0, al(if drag_hl { COL_PRIMARY } else { accent }));
-            gfx.draw_text(
-                Rect::new(drop_r.x + 12.0, ico_r.y + 40.0, drop_r.w - 24.0, 20.0),
-                if drag_hl {
-                    "Release to drop into J.A.R.V.I.S"
-                } else {
-                    "Drop files, PDFs, or screenshots here"
-                },
-                13.5,
-                600,
-                al(if drag_hl { COL_PRIMARY } else { COL_PRIMARY }),
-                AlignH::Center,
-                AlignV::Center,
-                FL_DISPLAY,
-                -0.02,
-            );
-            gfx.draw_text(
-                Rect::new(drop_r.x + 12.0, ico_r.y + 60.0, drop_r.w - 24.0, 16.0),
-                if drag_hl {
-                    "Drop one or more files to summarize, extract tasks, or AirDrop"
-                } else {
-                    "Or click QR Drop below to AirDrop from your iPad / iPhone"
-                },
-                11.0,
-                400,
-                al(if drag_hl { COL_CYAN } else { COL_SECONDARY }),
-                AlignH::Center,
-                AlignV::Center,
-                0,
-                0.0,
-            );
+        } else if drop_err {
+            if let Some(retry_r) = theme_tokens::draw_state_panel(
+                gfx,
+                drop_r,
+                inner_r,
+                theme_tokens::StatePanelKind::Error,
+                Icon::Shield,
+                "Could not process file",
+                &self.drop_status,
+                Some("Retry"),
+                card_bg,
+                accent,
+                t_sec,
+                mx,
+                my,
+                a,
+            ) {
+                self.hits.push(HitZone { rect: retry_r, kind: HitKind::DropSummarize });
+            }
+        } else if self.drop_files.is_empty() || self.file_drag_hover {
+            let drag_hl = self.file_drag_hover;
+            if drag_hl {
+                gfx.draw_dashed_rounded_rect(
+                    drop_r,
+                    inner_r,
+                    al(with_alpha(accent, 0.12)),
+                    al(accent),
+                    1.8,
+                );
+                let ico_r = Rect::new(cx - 17.0, drop_r.y + 28.0, 34.0, 34.0);
+                gfx.draw_rounded_rect(ico_r, 11.0, al(with_alpha(accent, 0.28)), 0, 0.0);
+                gfx.draw_icon(Icon::DropFile, cx, ico_r.y + 17.0, 15.0, al(COL_PRIMARY));
+                gfx.draw_text(
+                    Rect::new(drop_r.x + 12.0, ico_r.y + 42.0, drop_r.w - 24.0, 20.0),
+                    "Release to drop into J.A.R.V.I.S.",
+                    theme_tokens::TYPE_SUBHEAD,
+                    600,
+                    al(COL_PRIMARY),
+                    AlignH::Center,
+                    AlignV::Center,
+                    FL_DISPLAY,
+                    -0.02,
+                );
+                gfx.draw_text(
+                    Rect::new(drop_r.x + 12.0, ico_r.y + 62.0, drop_r.w - 24.0, 16.0),
+                    "Drop one or more files to summarize, extract tasks, or AirDrop",
+                    theme_tokens::TYPE_CAPTION,
+                    400,
+                    al(COL_CYAN),
+                    AlignH::Center,
+                    AlignV::Center,
+                    0,
+                    0.0,
+                );
+            } else {
+                theme_tokens::draw_state_panel(
+                    gfx,
+                    drop_r,
+                    inner_r,
+                    theme_tokens::StatePanelKind::Empty,
+                    Icon::DropFile,
+                    "Drop files, PDFs, or screenshots here",
+                    "Or tap QR Drop below to AirDrop from your iPhone / Android",
+                    None,
+                    card_bg,
+                    accent,
+                    t_sec,
+                    mx,
+                    my,
+                    a,
+                );
+            }
         } else {
             gfx.draw_elevated_card(drop_r, inner_r, al(card_bg), al(top_hl));
             let files = self.drop_files.clone();
             let multi = files.len() > 1;
             let row_h = 38.0;
-            let total_h = (files.len().min(3) as f32) * row_h + (files.len().min(3).saturating_sub(1) as f32) * 7.0;
-            let start_y = drop_r.y + ((drop_r.h - total_h) * 0.5).max(10.0);
+            let total_h = (files.len().min(3) as f32) * row_h + (files.len().min(3).saturating_sub(1) as f32) * 8.0;
+            let start_y = drop_r.y + ((drop_r.h - total_h) * 0.5).max(12.0);
             for (i, f) in files.iter().take(3).enumerate() {
-                let rr = Rect::new(drop_r.x + 12.0, start_y + i as f32 * (row_h + 7.0), drop_r.w - 24.0, row_h);
-                // Only show explicit selection ring/badge when multiple files are present
+                let rr = Rect::new(drop_r.x + 12.0, start_y + i as f32 * (row_h + 8.0), drop_r.w - 24.0, row_h);
                 let sel = multi && i == self.drop_selected;
                 let hv = rr.contains(mx, my);
                 let (bg, bd, bw) = if sel {
                     (with_alpha(accent, 0.14), with_alpha(accent, 0.56), 1.1)
                 } else {
-                    (rgba(255, 255, 255, if hv { 20 } else { 10 }), 0, 0.0)
+                    (if hv { theme_tokens::FILL_HOVER } else { theme_tokens::FILL_SUBTLE }, 0, 0.0)
                 };
-                gfx.draw_rounded_rect(rr, 12.0, al(bg), al(bd), bw);
+                gfx.draw_rounded_rect(rr, theme_tokens::RADIUS_MD, al(bg), al(bd), bw);
 
-                let ext_r = Rect::new(rr.x + 10.0, rr.y + 9.0, 34.0, 20.0);
+                let ext_r = Rect::new(rr.x + 10.0, rr.y + 9.0, 36.0, 20.0);
                 gfx.draw_rounded_rect(ext_r, 6.0, al(rgba(255, 255, 255, 18)), 0, 0.0);
-                gfx.draw_text(ext_r, &f.ext, 9.5, 600, al(COL_SECONDARY), AlignH::Center, AlignV::Center, 0, 0.02);
+                gfx.draw_text(ext_r, &f.ext, theme_tokens::TYPE_MICRO, 600, al(COL_SECONDARY), AlignH::Center, AlignV::Center, 0, 0.02);
 
                 let name_right_pad = if sel { 104.0 } else { 42.0 };
                 gfx.draw_text(
-                    Rect::new(ext_r.x + ext_r.w + 10.0, rr.y, rr.w - 54.0 - name_right_pad, row_h),
+                    Rect::new(ext_r.x + ext_r.w + 10.0, rr.y, rr.w - 56.0 - name_right_pad, row_h),
                     &f.name,
-                    12.0,
+                    theme_tokens::TYPE_BODY,
                     500,
                     al(COL_PRIMARY),
                     AlignH::Left,
@@ -4744,9 +4799,8 @@ impl NotchUi {
                 );
 
                 if sel {
-                    let sb = Rect::new(rr.x + rr.w - 94.0, rr.y + 10.0, 56.0, 18.0);
-                    gfx.draw_rounded_rect(sb, 9.0, al(with_alpha(accent, 0.22)), 0, 0.0);
-                    gfx.draw_text(sb, "Selected", 9.5, 600, al(COL_CYAN), AlignH::Center, AlignV::Center, 0, 0.0);
+                    let sb = Rect::new(rr.x + rr.w - 94.0, rr.y + 10.0, 58.0, 18.0);
+                    theme_tokens::draw_badge(gfx, sb, "Selected", Some(accent), false, a);
                 }
 
                 let rem_r = Rect::new(rr.x + rr.w - 30.0, rr.y + 9.0, 20.0, 20.0);
@@ -4761,54 +4815,25 @@ impl NotchUi {
             }
         }
 
-        if !self.drop_status.is_empty() {
+        if !self.drop_status.is_empty() && !drop_err && !drop_loading {
             let sr = Rect::new(drop_r.x + 14.0, drop_r.y + drop_r.h - 24.0, drop_r.w - 28.0, 18.0);
-            gfx.draw_text(sr, &self.drop_status, 10.5, 500, al(COL_GREEN), AlignH::Center, AlignV::Center, 0, 0.0);
+            gfx.draw_text(sr, &self.drop_status, theme_tokens::TYPE_MICRO, 500, al(COL_GREEN), AlignH::Center, AlignV::Center, 0, 0.0);
         }
 
-        // Bottom 4 Action Chips: Strong solid Summarize primary; subtle Extract Tasks; toned-down Telegram & QR Drop
-        let chip_y = h - pad - 34.0;
-        let chip_gap = 8.0;
+        // Bottom 4 Unified Action Buttons (exact theme_tokens::draw_button hierarchy matching Expanded HUD!)
+        let chip_y = h - pad - theme_tokens::BTN_CTA;
+        let chip_gap = theme_tokens::SPACE_SM;
         let chip_w = (w - pad * 2.0 - chip_gap * 3.0) / 4.0;
         let has_files = !self.drop_files.is_empty();
-        let chips: [(Icon, &str, HitKind, u8); 4] = [
-            (Icon::Spark4, "Summarize", HitKind::DropSummarize, 1),
-            (Icon::Tasks, "Extract Tasks", HitKind::DropExtractTasks, 2),
-            (Icon::Send, "Send to Telegram", HitKind::DropTelegram, 0),
-            (Icon::Qr, "QR Drop", HitKind::DropQr, 0),
+        let chips: [(Icon, &str, HitKind, theme_tokens::ButtonVariant, bool); 4] = [
+            (Icon::Spark4, "Summarize", HitKind::DropSummarize, theme_tokens::ButtonVariant::Primary, !has_files),
+            (Icon::Tasks, "Extract Tasks", HitKind::DropExtractTasks, theme_tokens::ButtonVariant::Secondary, !has_files),
+            (Icon::Send, "Telegram", HitKind::DropTelegram, theme_tokens::ButtonVariant::Tonal, !has_files),
+            (Icon::Qr, "QR Drop", HitKind::DropQr, theme_tokens::ButtonVariant::Tonal, false),
         ];
-        for (i, (ico, lbl, hk, style)) in chips.into_iter().enumerate() {
-            let r = Rect::new(left + pad + i as f32 * (chip_w + chip_gap), chip_y, chip_w, 34.0);
-            let hv = r.contains(mx, my);
-            let (bg, ico_col, txt_col, wt) = match style {
-                1 => {
-                    // Unmistakable solid primary AI action
-                    let fill = if has_files {
-                        if hv { accent } else { with_alpha(accent, 0.90) }
-                    } else if hv {
-                        with_alpha(accent, 0.56)
-                    } else {
-                        with_alpha(accent, 0.42)
-                    };
-                    (fill, COL_PRIMARY, COL_PRIMARY, 600)
-                }
-                2 => {
-                    // Secondary AI action (borderless tonal + semantic green icon)
-                    let fill = if hv { with_alpha(COL_GREEN, 0.20) } else { card_bg };
-                    (fill, COL_GREEN, COL_PRIMARY, 500)
-                }
-                _ => {
-                    // Toned-down utility actions (low-emphasis borderless tonal)
-                    let fill = rgba(255, 255, 255, if hv { 22 } else { 11 });
-                    let fg = if hv { COL_PRIMARY } else { COL_SECONDARY };
-                    (fill, fg, fg, 500)
-                }
-            };
-            gfx.draw_rounded_rect(r, 14.0, al(bg), 0, 0.0);
-            let est = lbl.len() as f32 * 5.8;
-            let gx = r.x + (r.w - (16.0 + est)) * 0.5;
-            gfx.draw_icon(ico, gx + 5.0, r.y + 17.0, 11.5, al(ico_col));
-            gfx.draw_text(Rect::new(gx + 15.0, r.y, est + 14.0, 34.0), lbl, 11.0, wt, al(txt_col), AlignH::Left, AlignV::Center, 0, 0.0);
+        for (i, (ico, lbl, hk, var, dis)) in chips.into_iter().enumerate() {
+            let r = Rect::new(left + pad + i as f32 * (chip_w + chip_gap), chip_y, chip_w, theme_tokens::BTN_CTA);
+            theme_tokens::draw_button(gfx, r, lbl, Some(ico), var, r.contains(mx, my), dis, accent, a);
             self.hits.push(HitZone { rect: r, kind: hk });
         }
     }
