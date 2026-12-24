@@ -1,5 +1,13 @@
 # J.A.R.V.I.S. — Update Log & Release Notes
 
+## v3.10.0-dev (Workstream A4) — Improved Obsidian Glass Fallback (HostBackdropBrush Evaluated & Rejected) (2026-12-24)
+
+### A4 Evaluation & Zero-Overhead Obsidian Glass (`native/jarvis_gpu/cpp/renderer.cpp`, `prefs.rs`, `ui.rs`, `ui_settings.rs`)
+- **HostBackdropBrush Experiment Result (Abandoned per Brief v2 Acceptance Rules):** Implemented and benchmarked `Windows.UI.Composition` `HostBackdropBrush` (`DWMWA_USE_HOSTBACKDROPBRUSH` + `GaussianBlur` + `Saturation` + `CompositionGeometricClip`). Loading the WinRT Composition runtime (`CoreMessaging.dll` + `DispatcherQueue` + `DesktopWindowTarget`) added **`+21.52 MB` Private RAM** (`68.51 MB → 90.04 MB`, exceeding the `< 5 MB` limit by >4×) and **`+0.521%` idle CPU** (`0.890% → 1.411%`). Cleanly reverted per Brief v2 Section 4 A4.
+- **Improved Obsidian Fake Glass (`customization.improved_glass`, default `false`):** Implemented the Brief v2 fallback directly inside the zero-overhead Direct2D pipeline: subtle vertical obsidian depth gradient, top-lit `1 px` inner rim highlight (`~9.5%` white tapering cleanly along the ears), and a cached 64×64 deterministic monochrome micro-grain texture (`16 KB` VRAM, `+0.0 MB` RAM, `+0.0%` idle CPU). Toggleable in **Settings → Customize → Improved Obsidian Glass**.
+
+---
+
 ## v3.9.0-dev (Workstream A3) — Adaptive OKLCH Ambient Tint with WCAG 4.5:1 Contrast Guard & 500 ms Easing (2026-12-24)
 
 ### Perceptual OKLCH Tinting & Contrast Safety (`native/jarvis_gpu/src/tint.rs`, `prefs.rs`, `ui.rs`, `ui_settings.rs`)
