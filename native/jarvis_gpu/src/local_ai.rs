@@ -4,7 +4,7 @@
 
 #![allow(dead_code)]
 
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
@@ -12,6 +12,17 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
+
+#[derive(Clone, Debug)]
+pub enum AgentStreamEvent {
+    RunStarted { run_id: String },
+    StepStarted { step_id: String, tool: String, label: String },
+    StepFinished { step_id: String, ok: bool, summary: String },
+    Token { text: String },
+    RunFinished { final_text: String },
+    RunCancelled,
+    Error { message: String },
+}
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -134,6 +145,154 @@ print(json.dumps(res, ensure_ascii=False))
 
     // Fallback 2: direct LM Studio / llama.cpp
     chat_completion_sync(user_prompt)
+}
+
+/// Start a real-time SSE streaming autonomous agent run (`POST /runs` + `GET /runs/{id}/events`).
+/// Falls back cleanly to `agent_turn_sync` if the warm Python bridge isn't reachable.
+pub fn start_agent_stream(
+    user_prompt: String,
+    speak: bool,
+    sink: Arc<Mutex<Vec<AgentStreamEvent>>>,
+) {
+    thread::spawn(move || {
+        let push = |ev: AgentStreamEvent| {
+            if let Ok(mut g) = sink.lock() {
+                g.push(ev);
+            }
+        };
+
+        let body = serde_json::json!({
+            "prompt": user_prompt,
+            "with_screen": false,
+            "speak": speak,
+        })
+        .to_string();
+
+        let run_id = raw_http("127.0.0.1:18765", "POST", "/runs", Some(body.as_bytes()), 5000)
+            .and_then(|resp| serde_json::from_slice::<serde_json::Value>(&resp).ok())
+            .and_then(|v| v.get("run_id").and_then(|r| r.as_str()).map(|s| s.to_string()));
+
+        let Some(run_id) = run_id else {
+            let reply = agent_turn_sync(&user_prompt, speak).unwrap_or_else(|| {
+                "Agent offline — start `py main.py` or LM Studio (port 1234), Sir.".into()
+            });
+            push(AgentStreamEvent::RunFinished { final_text: reply });
+            return;
+        };
+
+        push(AgentStreamEvent::RunStarted { run_id: run_id.clone() });
+
+        let Ok(addr) = "127.0.0.1:18765".parse::<SocketAddr>() else {
+            push(AgentStreamEvent::Error { message: "Invalid bridge address".into() });
+            return;
+        };
+        let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(800)) else {
+            push(AgentStreamEvent::Error { message: "Lost connection to Agent Bridge".into() });
+            return;
+        };
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(120)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+
+        let req = format!(
+            "GET /runs/{run_id}/events HTTP/1.1\r\nHost: 127.0.0.1:18765\r\nAccept: text/event-stream\r\nConnection: close\r\n\r\n"
+        );
+        if stream.write_all(req.as_bytes()).is_err() {
+            push(AgentStreamEvent::Error { message: "Failed to open event stream".into() });
+            return;
+        }
+
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        // Read HTTP status + headers
+        let mut status_ok = false;
+        let mut first_line = true;
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    if first_line {
+                        first_line = false;
+                        status_ok = line.contains(" 200 ");
+                    }
+                    if line == "\r\n" || line == "\n" {
+                        break;
+                    }
+                }
+            }
+        }
+        if !status_ok {
+            push(AgentStreamEvent::Error { message: "Agent stream unavailable".into() });
+            return;
+        }
+
+        let mut saw_terminal = false;
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    let trimmed = line.trim();
+                    if let Some(json_str) = trimmed.strip_prefix("data:") {
+                        let json_str = json_str.trim();
+                        if let Ok(val) = serde_json::from_str::<serde_json::Value>(json_str) {
+                            let ev_type = val.get("type").and_then(|t| t.as_str()).unwrap_or("");
+                            match ev_type {
+                                "step_started" => {
+                                    let step_id = val.get("step_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                                    let tool = val.get("tool").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                                    let label = val.get("label").and_then(|v| v.as_str()).unwrap_or("Working…").to_string();
+                                    push(AgentStreamEvent::StepStarted { step_id, tool, label });
+                                }
+                                "step_finished" => {
+                                    let step_id = val.get("step_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                                    let ok = val.get("ok").and_then(|v| v.as_bool()).unwrap_or(true);
+                                    let summary = val.get("summary").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                                    push(AgentStreamEvent::StepFinished { step_id, ok, summary });
+                                }
+                                "token" => {
+                                    if let Some(txt) = val.get("text").and_then(|v| v.as_str()) {
+                                        if !txt.is_empty() {
+                                            push(AgentStreamEvent::Token { text: txt.to_string() });
+                                        }
+                                    }
+                                }
+                                "run_finished" => {
+                                    saw_terminal = true;
+                                    let final_text = val.get("final_text").and_then(|v| v.as_str()).unwrap_or("Done, Sir.").to_string();
+                                    push(AgentStreamEvent::RunFinished { final_text });
+                                    break;
+                                }
+                                "run_cancelled" => {
+                                    saw_terminal = true;
+                                    push(AgentStreamEvent::RunCancelled);
+                                    break;
+                                }
+                                "error" => {
+                                    saw_terminal = true;
+                                    let message = val.get("message").and_then(|v| v.as_str()).unwrap_or("Agent error").to_string();
+                                    push(AgentStreamEvent::Error { message });
+                                    break;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !saw_terminal {
+            push(AgentStreamEvent::RunCancelled);
+        }
+    });
+}
+
+/// Cooperatively cancel an active streaming agent run on `127.0.0.1:18765`.
+pub fn cancel_agent_run_async(run_id: String) {
+    thread::spawn(move || {
+        let path = format!("/runs/{run_id}/cancel");
+        let _ = raw_http("127.0.0.1:18765", "POST", &path, Some(b"{}"), 3000);
+    });
 }
 
 /// Run a crisp non-thinking JARVIS completion directly against LM Studio or llama-server.

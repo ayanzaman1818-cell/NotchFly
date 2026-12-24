@@ -15,7 +15,7 @@ use jarvis_core::BatteryInfo;
 
 use crate::backend::{BackendBridge, BackendSnapshot};
 use crate::ffi::{rgba, with_alpha, AlignH, AlignV, GpuRenderer, Icon, Rect};
-use crate::local_ai::{self, LocalAiStatus};
+use crate::local_ai::{self, AgentStreamEvent, LocalAiStatus};
 use crate::native_airdrop::QrCard;
 use crate::native_cmds::{try_execute_fast, FastCmdResult, LocalFocusTimer};
 use crate::native_lyrics::SyncedLyrics;
@@ -134,6 +134,21 @@ pub(crate) struct HitZone {
     pub kind: HitKind,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum AgentStepState {
+    Running,
+    Done,
+    Failed,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct AgentStepChip {
+    pub step_id: String,
+    pub label: String,
+    pub state: AgentStepState,
+    pub started_at: Instant,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) enum HitKind {
     ExpandHud,
@@ -202,6 +217,7 @@ pub(crate) enum HitKind {
     ChatClear,
     ChatSubmit,
     ChatPromptChip(usize),
+    CancelAgentRun,
     // Tools
     ToolsTab(usize),
     TimerPreset(u32),
@@ -320,9 +336,14 @@ pub struct NotchUi {
     pub spotlight_input: String,
     pub recording_kb: Option<usize>,
 
-    // Chat & AI
+    // Chat & AI (plus Workstream C live streaming tool-step pills & cancellation)
     pub chat_messages: Vec<ChatMessage>,
     pub ai_pending: Arc<Mutex<Option<String>>>,
+    pub agent_stream_events: Arc<Mutex<Vec<AgentStreamEvent>>>,
+    pub active_run_id: Option<String>,
+    pub(crate) agent_steps: Vec<AgentStepChip>,
+    stream_for_voice: bool,
+    stream_chat_msg_idx: Option<usize>,
     pub ai_busy: bool,
     pub ai_status_note: String,
     pub memo_saved_until: Option<Instant>,
@@ -456,6 +477,11 @@ impl NotchUi {
             recording_kb: None,
             chat_messages: Vec::new(),
             ai_pending: Arc::new(Mutex::new(None)),
+            agent_stream_events: Arc::new(Mutex::new(Vec::new())),
+            active_run_id: None,
+            agent_steps: Vec::new(),
+            stream_for_voice: false,
+            stream_chat_msg_idx: None,
             ai_busy: false,
             ai_status_note: String::new(),
             memo_saved_until: None,
@@ -604,9 +630,32 @@ impl NotchUi {
         self.user_minimized = true;
     }
 
+    pub fn cancel_active_run(&mut self) {
+        if let Some(rid) = self.active_run_id.take() {
+            local_ai::cancel_agent_run_async(rid);
+        }
+        self.ai_busy = false;
+        self.ai_status_note.clear();
+        self.stream_chat_msg_idx = None;
+        for step in &mut self.agent_steps {
+            if step.state == AgentStepState::Running {
+                step.state = AgentStepState::Failed;
+            }
+        }
+        if self.mode == PanelMode::Voice {
+            self.voice_status_text = "Stopped".into();
+        }
+    }
+
     pub fn handle_esc(&mut self) {
         if self.recording_kb.is_some() {
             self.recording_kb = None;
+            return;
+        }
+        if self.active_run_id.is_some()
+            && matches!(self.mode, PanelMode::Voice | PanelMode::Chat)
+        {
+            self.cancel_active_run();
             return;
         }
         if self.active_input != ActiveInput::None && self.mode == PanelMode::Hud {
@@ -900,22 +949,41 @@ impl NotchUi {
         }
 
         // Dispatch asynchronously to the full 99-tool autonomous JARVIS Agent (with auto screen vision & TTS)
-        self.ai_busy = true;
-        self.ai_status_note = "Running agent...".into();
         let speak_reply = self.mode == PanelMode::Voice && self.prefs.general.speak_reply;
-        if self.mode == PanelMode::Voice {
-            self.voice_status_text = format!("“{}” · Running agent...", prompt.chars().take(42).collect::<String>());
-        }
-        let pending = Arc::clone(&self.ai_pending);
-        let p_clone = prompt.clone();
-        std::thread::spawn(move || {
-            let reply = local_ai::agent_turn_sync(&p_clone, speak_reply).unwrap_or_else(|| {
-                "Agent offline — start `py main.py` or LM Studio (port 1234), Sir.".into()
-            });
-            if let Ok(mut g) = pending.lock() {
-                *g = Some(reply);
+        if self.prefs.general.streaming_agent {
+            if self.active_run_id.is_some() {
+                self.cancel_active_run();
             }
-        });
+            self.ai_busy = true;
+            self.ai_status_note = "Starting agent…".into();
+            self.agent_steps.clear();
+            if let Ok(mut g) = self.agent_stream_events.lock() {
+                g.clear();
+            }
+            self.stream_for_voice = self.mode == PanelMode::Voice;
+            self.stream_chat_msg_idx = None;
+            if self.mode == PanelMode::Voice {
+                self.voice_status_text = format!("“{}”", prompt.chars().take(46).collect::<String>());
+                self.voice_reply_text.clear();
+            }
+            local_ai::start_agent_stream(prompt, speak_reply, Arc::clone(&self.agent_stream_events));
+        } else {
+            self.ai_busy = true;
+            self.ai_status_note = "Running agent...".into();
+            if self.mode == PanelMode::Voice {
+                self.voice_status_text = format!("“{}” · Running agent...", prompt.chars().take(42).collect::<String>());
+            }
+            let pending = Arc::clone(&self.ai_pending);
+            let p_clone = prompt.clone();
+            std::thread::spawn(move || {
+                let reply = local_ai::agent_turn_sync(&p_clone, speak_reply).unwrap_or_else(|| {
+                    "Agent offline — start `py main.py` or LM Studio (port 1234), Sir.".into()
+                });
+                if let Ok(mut g) = pending.lock() {
+                    *g = Some(reply);
+                }
+            });
+        }
         let _ = bridge;
     }
 
@@ -1017,6 +1085,109 @@ impl NotchUi {
                     self.voice_history.truncate(20);
                 } else {
                     self.chat_messages.push(ChatMessage { is_user: false, text: reply });
+                }
+            }
+        }
+
+        // 1b. Drain live Workstream C streaming agent events (zero work when idle!)
+        let drained_events: Vec<AgentStreamEvent> = if self.ai_busy || self.active_run_id.is_some() {
+            self.agent_stream_events
+                .lock()
+                .map(|mut g| g.drain(..).collect())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        for ev in drained_events {
+            match ev {
+                AgentStreamEvent::RunStarted { run_id } => {
+                    self.active_run_id = Some(run_id);
+                }
+                AgentStreamEvent::StepStarted { step_id, label, .. } => {
+                    self.ai_status_note = label.clone();
+                    if let Some(existing) = self.agent_steps.iter_mut().find(|s| s.step_id == step_id) {
+                        existing.label = label;
+                        existing.state = AgentStepState::Running;
+                    } else {
+                        self.agent_steps.push(AgentStepChip {
+                            step_id,
+                            label,
+                            state: AgentStepState::Running,
+                            started_at: now,
+                        });
+                    }
+                }
+                AgentStreamEvent::StepFinished { step_id, ok, .. } => {
+                    if let Some(s) = self.agent_steps.iter_mut().find(|s| s.step_id == step_id) {
+                        s.state = if ok { AgentStepState::Done } else { AgentStepState::Failed };
+                    }
+                }
+                AgentStreamEvent::Token { text } => {
+                    if self.stream_for_voice {
+                        self.voice_reply_text.push_str(&text);
+                    } else if let Some(idx) = self.stream_chat_msg_idx {
+                        if let Some(m) = self.chat_messages.get_mut(idx) {
+                            m.text.push_str(&text);
+                        }
+                    } else {
+                        self.stream_chat_msg_idx = Some(self.chat_messages.len());
+                        self.chat_messages.push(ChatMessage { is_user: false, text });
+                    }
+                }
+                AgentStreamEvent::RunFinished { final_text } => {
+                    self.active_run_id = None;
+                    self.ai_busy = false;
+                    self.ai_status_note.clear();
+                    for s in &mut self.agent_steps {
+                        if s.state == AgentStepState::Running {
+                            s.state = AgentStepState::Done;
+                        }
+                    }
+                    if self.stream_for_voice {
+                        if self.voice_reply_text.trim().is_empty() {
+                            self.voice_reply_text = final_text.clone();
+                        }
+                        self.voice_status_text = "Reply ready".into();
+                        self.voice_history.insert(0, final_text);
+                        self.voice_history.truncate(20);
+                    } else if let Some(idx) = self.stream_chat_msg_idx.take() {
+                        if let Some(m) = self.chat_messages.get_mut(idx) {
+                            if m.text.trim().is_empty() {
+                                m.text = final_text;
+                            }
+                        }
+                    } else {
+                        self.chat_messages.push(ChatMessage { is_user: false, text: final_text });
+                    }
+                }
+                AgentStreamEvent::RunCancelled => {
+                    self.active_run_id = None;
+                    self.ai_busy = false;
+                    self.ai_status_note.clear();
+                    self.stream_chat_msg_idx = None;
+                    for s in &mut self.agent_steps {
+                        if s.state == AgentStepState::Running {
+                            s.state = AgentStepState::Failed;
+                        }
+                    }
+                    if self.stream_for_voice {
+                        self.voice_status_text = "Stopped".into();
+                        if self.voice_reply_text.trim().is_empty() {
+                            self.voice_reply_text = "Cancelled before the next step, Sir.".into();
+                        }
+                    }
+                }
+                AgentStreamEvent::Error { message } => {
+                    self.active_run_id = None;
+                    self.ai_busy = false;
+                    self.ai_status_note.clear();
+                    self.stream_chat_msg_idx = None;
+                    if self.stream_for_voice {
+                        self.voice_status_text = "Agent error".into();
+                        self.voice_reply_text = message;
+                    } else {
+                        self.chat_messages.push(ChatMessage { is_user: false, text: message });
+                    }
                 }
             }
         }
@@ -1213,7 +1384,7 @@ impl NotchUi {
         let cx = self.center_x();
         let pill_h_pref = self.prefs.customization.pill_height.clamp(24.0, 38.0);
         let hover_y_limit = if self.hovering_pill {
-            (self.cur_h.max(pill_h_pref) + 14.0)
+            self.cur_h.max(pill_h_pref) + 14.0
         } else {
             self.cur_h.max(10.0) + 8.0
         };
@@ -1298,7 +1469,7 @@ impl NotchUi {
             PanelMode::Voice => (544.0, 308.0),
             PanelMode::Spotlight => (548.0, 316.0),
             PanelMode::Settings => match self.settings_tab {
-                0 => (636.0, 348.0),
+                0 => (636.0, 384.0),
                 1 => (636.0, 434.0),
                 2 => (636.0, 368.0),
                 _ => (636.0, 364.0),
@@ -2003,6 +2174,7 @@ impl NotchUi {
                         self.prefs.general.startup_boot = !self.prefs.general.startup_boot;
                         act = UiAction::ApplyStartupBoot(self.prefs.general.startup_boot);
                     }
+                    5 => self.prefs.general.streaming_agent = !self.prefs.general.streaming_agent,
                     _ => {}
                 }
                 self.prefs.save();
@@ -2161,6 +2333,10 @@ impl NotchUi {
                 let a = self.on_enter(bridge, hw, audio);
                 self.active_input = prev;
                 a
+            }
+            HitKind::CancelAgentRun => {
+                self.cancel_active_run();
+                UiAction::None
             }
             HitKind::ChatPromptChip(idx) => {
                 let prompts = [
