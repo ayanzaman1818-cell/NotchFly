@@ -10,9 +10,9 @@ use crate::ffi::{rgba, with_alpha, AlignH, AlignV, GpuRenderer, Icon, Rect};
 use crate::local_ai::LocalAiStatus;
 use crate::native_weather::WeatherKind;
 use crate::ui::{
-    fmt_mmss, ActiveInput, HardwareSnapshot, HitKind, HitZone, NotchUi, PanelMode, COL_AMBER,
-    COL_BLUE, COL_CYAN, COL_GREEN, COL_MUTED, COL_PRIMARY, COL_RED, COL_SECONDARY, COL_VIOLET,
-    FL_DISPLAY, FL_TABULAR, LYRIC_ROW_H, TIMER_DRUM_MOD, TIMER_DRUM_ROW_H,
+    fmt_mmss, ActiveInput, AgentStepState, HardwareSnapshot, HitKind, HitZone, NotchUi, PanelMode,
+    COL_AMBER, COL_BLUE, COL_CYAN, COL_GREEN, COL_MUTED, COL_PRIMARY, COL_RED, COL_SECONDARY,
+    COL_VIOLET, FL_DISPLAY, FL_TABULAR, LYRIC_ROW_H, TIMER_DRUM_MOD, TIMER_DRUM_ROW_H,
 };
 
 impl NotchUi {
@@ -180,11 +180,13 @@ impl NotchUi {
                 );
                 self.hits.push(HitZone { rect: btn, kind: HitKind::ToggleVoiceOrb });
 
-                // Right Column: Status + Reply + Live Toggles
+                // Right Column: Status + Stop Button + Live Tool-Step Pills + Streaming Reply + Toggles
                 let rx = card.x + 172.0;
                 let rw = card.w - 186.0;
+                let can_stop = self.active_run_id.is_some();
+                let status_w = if can_stop { rw - 82.0 } else { rw };
                 gfx.draw_text(
-                    Rect::new(rx, card.y + 18.0, rw, 20.0),
+                    Rect::new(rx, card.y + 18.0, status_w, 20.0),
                     &self.voice_status_text,
                     13.0,
                     600,
@@ -194,8 +196,40 @@ impl NotchUi {
                     FL_DISPLAY,
                     -0.02,
                 );
+                if can_stop {
+                    let st_r = Rect::new(rx + rw - 74.0, card.y + 16.0, 74.0, 22.0);
+                    let shv = st_r.contains(mx, my);
+                    gfx.draw_rounded_rect(
+                        st_r,
+                        9.0,
+                        al(rgba(255, 69, 58, if shv { 64 } else { 36 })),
+                        al(with_alpha(COL_RED, 0.45)),
+                        1.0,
+                    );
+                    gfx.draw_icon(Icon::Stop, st_r.x + 13.0, st_r.y + 11.0, 8.5, al(rgba(255, 130, 122, 255)));
+                    gfx.draw_text(
+                        Rect::new(st_r.x + 21.0, st_r.y, st_r.w - 25.0, st_r.h),
+                        "Stop",
+                        10.5,
+                        600,
+                        al(rgba(255, 145, 138, 255)),
+                        AlignH::Left,
+                        AlignV::Center,
+                        0,
+                        0.0,
+                    );
+                    self.hits.push(HitZone { rect: st_r, kind: HitKind::CancelAgentRun });
+                }
+
+                let has_steps = !self.agent_steps.is_empty();
+                if has_steps {
+                    self.draw_agent_step_pills(gfx, Rect::new(rx, card.y + 42.0, rw, 22.0), a, t_sec);
+                }
+
+                let reply_y = if has_steps { card.y + 70.0 } else { card.y + 44.0 };
+                let reply_h = (card.y + card.h - 52.0 - reply_y).max(40.0);
                 gfx.draw_text(
-                    Rect::new(rx, card.y + 44.0, rw, 120.0),
+                    Rect::new(rx, reply_y, rw, reply_h),
                     &self.voice_reply_text,
                     11.5,
                     400,
@@ -363,7 +397,22 @@ impl NotchUi {
                 cy_msg += mh + 8.0;
             }
             if self.ai_busy {
-                gfx.draw_text(Rect::new(stage.x + 8.0, cy_msg, 120.0, 20.0), "Thinking...", 11.0, 500, al(accent), AlignH::Left, AlignV::Center, 0, 0.0);
+                if !self.agent_steps.is_empty() {
+                    let t_now = self.agent_steps.first().map(|s| s.started_at.elapsed().as_secs_f32()).unwrap_or(0.0);
+                    self.draw_agent_step_pills(gfx, Rect::new(stage.x, cy_msg, stage.w, 22.0), a, t_now);
+                } else {
+                    gfx.draw_text(
+                        Rect::new(stage.x + 8.0, cy_msg, 140.0, 20.0),
+                        if self.ai_status_note.is_empty() { "Thinking..." } else { self.ai_status_note.as_str() },
+                        11.0,
+                        500,
+                        al(accent),
+                        AlignH::Left,
+                        AlignV::Center,
+                        0,
+                        0.0,
+                    );
+                }
             }
             gfx.pop_clip();
         }
@@ -395,9 +444,84 @@ impl NotchUi {
         self.hits.push(HitZone { rect: Rect::new(comp.x, comp.y, comp.w - 44.0, comp.h), kind: HitKind::FocusInput(ActiveInput::Chat) });
 
         let snd = Rect::new(comp.x + comp.w - 34.0, comp.y + 5.0, 28.0, 28.0);
-        gfx.draw_circle(snd.x + 14.0, snd.y + 14.0, 14.0, al(accent), 0, 0.0);
-        gfx.draw_icon(Icon::ArrowUp, snd.x + 14.0, snd.y + 14.0, 13.0, al(COL_PRIMARY));
-        self.hits.push(HitZone { rect: snd, kind: HitKind::ChatSubmit });
+        if self.active_run_id.is_some() {
+            let shv = snd.contains(mx, my);
+            gfx.draw_circle(snd.x + 14.0, snd.y + 14.0, 14.0, al(rgba(255, 69, 58, if shv { 235 } else { 195 })), 0, 0.0);
+            gfx.draw_icon(Icon::Stop, snd.x + 14.0, snd.y + 14.0, 10.0, al(COL_PRIMARY));
+            self.hits.push(HitZone { rect: snd, kind: HitKind::CancelAgentRun });
+        } else {
+            gfx.draw_circle(snd.x + 14.0, snd.y + 14.0, 14.0, al(accent), 0, 0.0);
+            gfx.draw_icon(Icon::ArrowUp, snd.x + 14.0, snd.y + 14.0, 13.0, al(COL_PRIMARY));
+            self.hits.push(HitZone { rect: snd, kind: HitKind::ChatSubmit });
+        }
+    }
+
+    /// Compact row of streaming tool-step pills (max 2 visible + "+N steps" overflow badge).
+    fn draw_agent_step_pills(&self, gfx: &mut GpuRenderer, row: Rect, a: f32, t_sec: f32) {
+        let total = self.agent_steps.len();
+        if total == 0 {
+            return;
+        }
+        let accent = self.prefs.customization.accent_col();
+        let al = move |c: u32| with_alpha(c, a);
+        let overflow = total.saturating_sub(2);
+        let mut x = row.x;
+
+        gfx.push_rounded_clip(row, 8.0);
+        if overflow > 0 {
+            let ov_txt = format!("+{overflow} step{}", if overflow == 1 { "" } else { "s" });
+            let ov_w = (ov_txt.len() as f32 * 5.8 + 14.0).clamp(52.0, 74.0);
+            let ov_r = Rect::new(x, row.y + 1.0, ov_w, 20.0);
+            gfx.draw_rounded_rect(ov_r, 10.0, al(rgba(255, 255, 255, 16)), 0, 0.0);
+            gfx.draw_text(ov_r, &ov_txt, 9.8, 600, al(COL_MUTED), AlignH::Center, AlignV::Center, FL_TABULAR, 0.0);
+            x += ov_w + 5.0;
+        }
+
+        let start = total.saturating_sub(2);
+        for step in &self.agent_steps[start..] {
+            let enter = (step.started_at.elapsed().as_secs_f32() / 0.18).clamp(0.0, 1.0);
+            let sa = a * (enter * enter * (3.0 - 2.0 * enter));
+            let avail = (row.x + row.w - x).max(0.0);
+            if avail < 46.0 {
+                break;
+            }
+            let est_w = (step.label.chars().count() as f32 * 5.8 + 28.0).clamp(72.0, 168.0).min(avail);
+            let pr = Rect::new(x, row.y + 1.0, est_w, 20.0);
+            let (bg, fg) = match step.state {
+                AgentStepState::Running => (with_alpha(accent, 0.16), COL_PRIMARY),
+                AgentStepState::Done => (with_alpha(COL_GREEN, 0.14), rgba(164, 240, 184, 255)),
+                AgentStepState::Failed => (with_alpha(COL_RED, 0.15), rgba(255, 152, 146, 255)),
+            };
+            gfx.draw_rounded_rect(pr, 10.0, with_alpha(bg, sa), 0, 0.0);
+
+            let icx = pr.x + 11.0;
+            let icy = pr.y + 10.0;
+            match step.state {
+                AgentStepState::Running => {
+                    let spin = 0.28 + 0.52 * (0.5 + 0.5 * (t_sec * 6.0).sin());
+                    gfx.draw_ring(icx, icy, 4.6, 1.6, spin, with_alpha(rgba(255, 255, 255, 36), sa), with_alpha(accent, sa));
+                }
+                AgentStepState::Done => {
+                    gfx.draw_icon(Icon::Check, icx, icy, 9.0, with_alpha(COL_GREEN, sa));
+                }
+                AgentStepState::Failed => {
+                    gfx.draw_icon(Icon::Close, icx, icy, 8.0, with_alpha(COL_RED, sa));
+                }
+            }
+            gfx.draw_text(
+                Rect::new(pr.x + 20.0, pr.y, pr.w - 25.0, pr.h),
+                &step.label,
+                10.0,
+                500,
+                with_alpha(fg, sa),
+                AlignH::Left,
+                AlignV::Center,
+                0,
+                0.0,
+            );
+            x += est_w + 5.0;
+        }
+        gfx.pop_clip();
     }
 
     // ==================== PAGE: UTILITY HUB (640 x 274) ====================

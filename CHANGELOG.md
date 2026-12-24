@@ -1,5 +1,17 @@
 # J.A.R.V.I.S. — Update Log & Release Notes
 
+## v3.1.0-dev (Workstream C) — Real-Time Streaming Agent Feedback & Cooperative Stop/Cancel (2026-12-24)
+
+### Streaming Agent SSE Protocol & Live Notch Tool Pills (`services/agent_bridge.py`, `services/tool_labels.py`, `brain/agent.py`, `native/jarvis_gpu/src/*`)
+- **Feature Flag:** Gated behind **Settings → General → Streaming Agent & Stop** (`general.streaming_agent`, default `false` — existing `/agent` & `/chat` behavior stays unchanged until enabled).
+- **Versioned SSE Event Stream (`v=1`):** Added `POST /runs`, `GET /runs/{id}/events` (`text/event-stream`), `POST /runs/{id}/cancel`, and `GET /runs` on `127.0.0.1:18765`, emitting `run_started`, `step_started`, `step_finished`, `token`, `run_finished`, `run_cancelled`, and `error`.
+- **99-Tool Human-Friendly Labels (`services/tool_labels.py`):** Mapped all 99 registered tools to concise active status labels (e.g. `"Checking Gmail…"`, `"Opening Spotify…"`, `"Looking at screen…"`) with a clean fallback for unmapped tools.
+- **Cooperative Cancellation:** Checks the run's `asyncio.Event` before every LLM call, tool call, and token burst, and cancels in-flight async tasks via `POST /runs/{id}/cancel` (triggered from the Notch **Stop** button or `Esc` when Voice/Chat is open).
+- **Notch UI:** Displays an animated row of compact tool-step pills (up to 2 recent pills + `"+N steps"` overflow badge) with spinning progress rings, green check / red cross completion icons, progressive reply streaming, and a red **Stop** button in Agent Orb & Quick Chat.
+- **Tests:** Added `tests/test_streaming_agent.py` verifying 99/99 tool label coverage, SSE v1 schema, `<500 ms` first-step visibility, and 10/10 cooperative cancellations halting before the next tool with 0 zombie runs.
+
+---
+
 ## v2.6.0 — Dynamic Island PC Dashboard, Live Album Cover & Audio Visualizer, Local LM Studio (Qwen3 8B) & Live Hot-Reload (2026-11-22)
 
 ### 1. Dynamic Island PC Home Dashboard & Live Music Visualizer (`services/desktop_overlay.py`, `tools/pc_control.py`)

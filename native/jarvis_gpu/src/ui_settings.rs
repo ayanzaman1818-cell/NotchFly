@@ -181,12 +181,13 @@ impl NotchUi {
             0.06,
         );
 
-        let toggles: [(&str, bool); 5] = [
+        let toggles: [(&str, bool); 6] = [
             ("\"JARVIS\" Wake Word", self.prefs.general.wake_word),
             ("Live App Notifications", self.prefs.general.live_notifs),
             ("Auto-Duck Music", self.prefs.general.duck_audio),
             ("Spoken AI Replies", self.prefs.general.speak_reply),
             ("Start on Windows Boot", self.prefs.general.startup_boot),
+            ("Streaming Agent & Stop", self.prefs.general.streaming_agent),
         ];
         for (i, (lbl, on)) in toggles.into_iter().enumerate() {
             let rr = Rect::new(rcard.x + 12.0, rcard.y + 34.0 + i as f32 * 37.0, rcard.w - 24.0, 31.0);

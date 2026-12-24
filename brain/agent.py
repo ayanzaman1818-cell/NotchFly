@@ -8,7 +8,7 @@ import logging
 import re
 import time
 from datetime import datetime
-from typing import Any
+from typing import Any, Callable
 
 import config
 import tools
@@ -21,9 +21,81 @@ from brain.history import (
 )
 from database.repository import db
 from memory import build_memory_context
+from services.tool_labels import short_tool_summary, tool_label_and_icon
 from tools.base import ToolContext
 
 log = logging.getLogger("jarvis.brain.agent")
+
+EVENT_SCHEMA_VERSION = 1
+
+
+class AgentCancelled(Exception):
+    """Raised when an in-flight agent run is cooperatively cancelled."""
+
+
+def _emit_event(
+    event_cb: Callable[[dict[str, Any]], None] | None,
+    event_type: str,
+    run_id: str | None,
+    **fields: Any,
+) -> None:
+    if event_cb is None:
+        return
+    payload: dict[str, Any] = {
+        "v": EVENT_SCHEMA_VERSION,
+        "type": event_type,
+        "run_id": run_id or "",
+        **fields,
+    }
+    try:
+        event_cb(payload)
+    except Exception:
+        log.debug("Event callback failed for %s", event_type, exc_info=True)
+
+
+def _check_cancelled(cancel_event: asyncio.Event | None) -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        raise AgentCancelled("Agent run cancelled")
+
+
+async def _await_cancellable(coro: Any, cancel_event: asyncio.Event | None) -> Any:
+    """Await `coro`, cancelling it promptly if `cancel_event` is set."""
+    if cancel_event is None:
+        return await coro
+    if cancel_event.is_set():
+        coro.close()
+        raise AgentCancelled("Agent run cancelled")
+    work_task = asyncio.create_task(coro)
+    cancel_task = asyncio.create_task(cancel_event.wait())
+    try:
+        done, _ = await asyncio.wait(
+            {work_task, cancel_task},
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        if cancel_task in done or cancel_event.is_set():
+            work_task.cancel()
+            await asyncio.gather(work_task, return_exceptions=True)
+            raise AgentCancelled("Agent run cancelled")
+        return work_task.result()
+    finally:
+        if not cancel_task.done():
+            cancel_task.cancel()
+            await asyncio.gather(cancel_task, return_exceptions=True)
+
+
+def _emit_answer_tokens(
+    text: str,
+    event_cb: Callable[[dict[str, Any]], None] | None,
+    run_id: str | None,
+    cancel_event: asyncio.Event | None,
+) -> None:
+    if event_cb is None or not text:
+        return
+    # Stream smoothly in natural clause/word bursts so UI renders progressively with zero jump
+    chunk_size = 24
+    for i in range(0, len(text), chunk_size):
+        _check_cancelled(cancel_event)
+        _emit_event(event_cb, "token", run_id, text=text[i : i + chunk_size])
 
 HISTORY: dict[int, list[dict[str, Any]]] = {}
 LOCKS: dict[int, asyncio.Lock] = {}
@@ -131,6 +203,9 @@ async def respond(
     mime_type: str | None = None,
     fast_voice: bool = False,
     force_cloud: bool = False,
+    run_id: str | None = None,
+    event_cb: Callable[[dict[str, Any]], None] | None = None,
+    cancel_event: asyncio.Event | None = None,
 ) -> str:
     request_started = time.perf_counter()
     user_id = getattr(ctx, "user_id", None) or ctx.chat_id
@@ -153,11 +228,18 @@ async def respond(
         hist.append({"role": "user", "content": stored_text})
 
         try:
+            _check_cancelled(cancel_event)
             if not media_bytes and _looks_like_price_request(text):
                 log.info("Fast price lookup path: chat_id=%s", ctx.chat_id)
-                result = await tools.price_lookup(ctx, text)
-                answer = await _fast_price_answer(text, result, user_id=user_id)
+                step_id = "step-price-0"
+                lbl, icn = tool_label_and_icon("price_lookup", {"query": text})
+                _emit_event(event_cb, "step_started", run_id, step_id=step_id, tool="price_lookup", label=lbl, icon=icn)
+                result = await _await_cancellable(tools.price_lookup(ctx, text), cancel_event)
+                _emit_event(event_cb, "step_finished", run_id, step_id=step_id, tool="price_lookup", ok=True, summary=short_tool_summary(result))
+                _check_cancelled(cancel_event)
+                answer = await _await_cancellable(_fast_price_answer(text, result, user_id=user_id), cancel_event)
                 final_answer = answer or "I couldn't turn up a reliable current price just now."
+                _emit_answer_tokens(final_answer, event_cb, run_id, cancel_event)
                 hist.append({"role": "assistant", "content": final_answer})
                 db.append_history_messages(ctx.chat_id, hist[start:], user_id=user_id)
                 trim_history(hist)
@@ -170,8 +252,10 @@ async def respond(
 
             seen_calls: dict[tuple[str, str], int] = {}
             max_steps = config.MAX_TOOL_STEPS
+            step_seq = 0
 
             for step in range(max_steps):
+                _check_cancelled(cancel_event)
                 has_tool_results = any(m.get("role") == "tool" for m in hist[start + 1 :])
                 # On live voice calls (fast_voice=True), route directly to the ultra-low-latency model
                 # only when using cloud models; if the user selected a local LM Studio model, keep it on LM Studio.
@@ -187,18 +271,23 @@ async def respond(
                     step_model = config.LLM_FAST_MODEL
                 else:
                     step_model = None
-                response = await chat(
-                    [{"role": "system", "content": system_prompt(user_id=user_id, query=text)}] + hist,
-                    force_model=step_model,
-                    media_bytes=media_bytes if step == 0 else None,
-                    mime_type=mime_type if step == 0 else None,
-                    thinking_budget=0 if (has_tool_results or fast_voice) else None,
+                response = await _await_cancellable(
+                    chat(
+                        [{"role": "system", "content": system_prompt(user_id=user_id, query=text)}] + hist,
+                        force_model=step_model,
+                        media_bytes=media_bytes if step == 0 else None,
+                        mime_type=mime_type if step == 0 else None,
+                        thinking_budget=0 if (has_tool_results or fast_voice) else None,
+                    ),
+                    cancel_event,
                 )
+                _check_cancelled(cancel_event)
                 tool_calls = response_tool_calls(response)
                 answer_text = response_text(response)
 
                 if not tool_calls:
                     final_answer = answer_text or "(I had nothing to say, which is unlike me.)"
+                    _emit_answer_tokens(final_answer, event_cb, run_id, cancel_event)
                     for m in hist[start:]:
                         m.pop("_media", None)
                     hist.append({"role": "assistant", "content": final_answer})
@@ -271,9 +360,48 @@ async def respond(
                         planned_calls.append({"id": call["id"], "name": name, "result": None})
                         to_execute.append((idx, name, args))
 
+                async def _exec_one(t_name: str, t_args: dict[str, Any], s_id: str) -> str:
+                    _check_cancelled(cancel_event)
+                    lbl, icn = tool_label_and_icon(t_name, t_args)
+                    _emit_event(
+                        event_cb,
+                        "step_started",
+                        run_id,
+                        step_id=s_id,
+                        tool=t_name,
+                        label=lbl,
+                        icon=icn,
+                    )
+                    try:
+                        res = await _await_cancellable(tools.run_tool(ctx, t_name, t_args), cancel_event)
+                        res_str = str(res) if res is not None else ""
+                        ok = not res_str.lstrip().startswith(("Error:", "Tool error:", "Failed:"))
+                        _emit_event(
+                            event_cb,
+                            "step_finished",
+                            run_id,
+                            step_id=s_id,
+                            tool=t_name,
+                            ok=ok,
+                            summary=short_tool_summary(res_str),
+                        )
+                        return res_str
+                    except AgentCancelled:
+                        _emit_event(
+                            event_cb,
+                            "step_finished",
+                            run_id,
+                            step_id=s_id,
+                            tool=t_name,
+                            ok=False,
+                            summary="Cancelled",
+                        )
+                        raise
+
                 if len(to_execute) == 1:
                     idx, name, args = to_execute[0]
-                    planned_calls[idx]["result"] = await tools.run_tool(ctx, name, args)
+                    step_seq += 1
+                    planned_calls[idx]["result"] = await _exec_one(name, args, f"step-{step_seq}")
                 elif len(to_execute) > 1:
                     log.info(
                         "Executing %d tool calls in parallel: chat_id=%s tools=%s",
@@ -281,10 +409,15 @@ async def respond(
                         ctx.chat_id,
                         [n for _, n, _ in to_execute],
                     )
+                    _check_cancelled(cancel_event)
+                    batch_specs = []
+                    for idx, name, args in to_execute:
+                        step_seq += 1
+                        batch_specs.append((idx, name, args, f"step-{step_seq}"))
                     results = await asyncio.gather(
-                        *(tools.run_tool(ctx, name, args) for _, name, args in to_execute)
+                        *(_exec_one(name, args, sid) for _, name, args, sid in batch_specs)
                     )
-                    for (idx, _, _), res in zip(to_execute, results):
+                    for (idx, _, _, _), res in zip(batch_specs, results):
                         planned_calls[idx]["result"] = res
 
                 consumed_media = ctx.consume_media() if hasattr(ctx, "consume_media") else []
@@ -308,6 +441,7 @@ async def respond(
             fallback_reply = (
                 "I've gone round in circles on that one. Could you narrow it down for me?"
             )
+            _emit_answer_tokens(fallback_reply, event_cb, run_id, cancel_event)
             hist.append({"role": "assistant", "content": fallback_reply})
             db.append_history_messages(ctx.chat_id, hist[start:], user_id=user_id)
             trim_history(hist)
@@ -317,6 +451,15 @@ async def respond(
                 time.perf_counter() - request_started,
             )
             return fallback_reply
+        except (AgentCancelled, asyncio.CancelledError):
+            del hist[start:]
+            log.info(
+                "Assistant request cancelled: chat_id=%s run_id=%s elapsed=%.2fs",
+                ctx.chat_id,
+                run_id or "-",
+                time.perf_counter() - request_started,
+            )
+            raise AgentCancelled("Agent run cancelled")
         except Exception as exc:
             del hist[start:]
             elapsed = time.perf_counter() - request_started
