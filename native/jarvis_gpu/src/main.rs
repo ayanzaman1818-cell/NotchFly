@@ -1024,6 +1024,9 @@ fn main() {
     let mut barge_speech_since: Option<Instant> = None;
     let mut cached_win_anims = windows_animations_enabled();
     let mut last_win_anims_poll = Instant::now();
+    let mut companion_items: std::collections::HashMap<String, native_airdrop::IncomingCompanionItem> =
+        std::collections::HashMap::new();
+    let mut last_shelf_count: usize = usize::MAX;
 
     let mut msg: MSG = unsafe { zeroed() };
     let mut running = true;
@@ -1090,9 +1093,58 @@ fn main() {
             ui.push_toast("J.A.R.V.I.S Updater", u_txt, rgba(48, 209, 88, 255), 4);
         }
 
-        // Drain AirDrop received file notifications
+        // Drain AirDrop legacy received file notifications + Workstream G Mobile Companion v2 items
+        airdrop_server.set_v2_config(
+            ui.prefs.general.mobile_companion_v2,
+            ui.prefs.general.companion_max_mb,
+        );
+        if ui.drop_files.len() != last_shelf_count {
+            last_shelf_count = ui.drop_files.len();
+            let paths: Vec<String> = ui.drop_files.iter().map(|f| f.path.clone()).collect();
+            airdrop_server.sync_dropzone_shelf(&paths);
+        }
         if let Some(fname) = airdrop_server.pop_received() {
             ui.push_toast("AirDrop Received", format!("Saved {fname} to Downloads"), rgba(48, 209, 88, 255), 4);
+            if ui.prefs.customization.sound_effects {
+                play_wav_async(&cache_wav("ping.wav"));
+            }
+        }
+        if let Some(clip_txt) = airdrop_server.pop_clipboard_push() {
+            set_clipboard_text(&clip_txt);
+        }
+        while let Some(item) = airdrop_server.pop_incoming_item() {
+            let actions = match item.kind {
+                native_airdrop::CompanionItemKind::File => vec![
+                    activities::ActivityAction { id: "open".into(), label: "Open".into(), style: "primary".into() },
+                    activities::ActivityAction { id: "copy".into(), label: "Copy".into(), style: "secondary".into() },
+                    activities::ActivityAction { id: "save_to".into(), label: "Save to...".into(), style: "secondary".into() },
+                ],
+                native_airdrop::CompanionItemKind::Link => vec![
+                    activities::ActivityAction { id: "open".into(), label: "Open".into(), style: "primary".into() },
+                    activities::ActivityAction { id: "copy".into(), label: "Copy".into(), style: "secondary".into() },
+                ],
+                _ => vec![
+                    activities::ActivityAction { id: "copy".into(), label: "Copy".into(), style: "primary".into() },
+                ],
+            };
+            activities_server.push_internal(
+                &item.id,
+                activities::ActivityPayload {
+                    v: 1,
+                    source: "mobile-companion".into(),
+                    kind: activities::ActivityKind::Download,
+                    title: item.title.clone(),
+                    subtitle: item.subtitle.clone(),
+                    icon: None,
+                    progress: Some(1.0),
+                    accent: Some("#30D158".into()),
+                    priority: 65,
+                    ttl: 45,
+                    actions,
+                    callback_url: None,
+                },
+            );
+            companion_items.insert(item.id.clone(), item);
             if ui.prefs.customization.sound_effects {
                 play_wav_async(&cache_wav("ping.wav"));
             }
@@ -1581,6 +1633,12 @@ fn main() {
         if last_win_anims_poll.elapsed() >= Duration::from_secs(5) {
             cached_win_anims = windows_animations_enabled();
             last_win_anims_poll = Instant::now();
+            airdrop_server.tick_idle_shutdown();
+            if ui.prefs.general.mobile_companion_v2 {
+                if let Some(clip) = get_clipboard_text() {
+                    airdrop_server.sync_pc_clipboard(clip);
+                }
+            }
         }
         hw_frame.windows_animations = cached_win_anims;
         hw_frame.dnd_active = is_windows_dnd_active();
@@ -1701,7 +1759,37 @@ fn main() {
                 voice_engine.stop_recording();
             }
             UiAction::ActivityActionClick(act_id, action_id) => {
-                activities_server.trigger_action(act_id, action_id);
+                if let Some(item) = companion_items.remove(&act_id) {
+                    activities_server.remove_internal(&act_id);
+                    match action_id.as_str() {
+                        "open" => {
+                            if let Some(ref p) = item.file_path {
+                                open_url(&p.to_string_lossy());
+                            } else if let Some(ref txt) = item.text_payload {
+                                open_url(txt);
+                            }
+                        }
+                        "copy" => {
+                            if let Some(ref txt) = item.text_payload {
+                                set_clipboard_text(txt);
+                                ui.push_toast("Copied", "Copied to PC clipboard", rgba(48, 209, 88, 255), 2);
+                            } else if let Some(ref p) = item.file_path {
+                                set_clipboard_text(&p.to_string_lossy());
+                                ui.push_toast("Copied Path", "Saved file path copied", rgba(48, 209, 88, 255), 2);
+                            }
+                        }
+                        "save_to" => {
+                            if let Some(ref p) = item.file_path {
+                                if let Some(parent) = p.parent() {
+                                    open_url(&parent.to_string_lossy());
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                } else {
+                    activities_server.trigger_action(act_id, action_id);
+                }
             }
             _ => {}
         }
