@@ -232,8 +232,10 @@ struct JarvisGpuRenderer {
     ComPtr<ID2D1DeviceContext> d2d_ctx;
     ComPtr<ID2D1Bitmap1> target_bitmap;
     ComPtr<ID2D1SolidColorBrush> solid_brush;
+    ComPtr<ID2D1BitmapBrush> noise_brush;
     ComPtr<ID2D1StrokeStyle> round_stroke;
     ComPtr<ID2D1StrokeStyle> dashed_stroke;
+    bool improved_glass = false;
 
     ComPtr<IDCompositionDevice> dcomp_device;
     ComPtr<IDCompositionTarget> dcomp_target;
@@ -423,6 +425,38 @@ struct JarvisGpuRenderer {
 
         if (FAILED(d2d_ctx->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 1), &solid_brush))) return false;
 
+        // Workstream A4: Deterministic 64x64 monochrome micro-grain texture (16 KB VRAM, zero per-frame cost)
+        {
+            constexpr uint32_t N = 64;
+            uint8_t pixels[N * N * 4];
+            uint32_t rng = 0x9E3779B9u;
+            for (uint32_t i = 0; i < N * N; ++i) {
+                rng ^= rng << 13;
+                rng ^= rng >> 17;
+                rng ^= rng << 5;
+                uint8_t v = static_cast<uint8_t>(rng & 0xFF);
+                // Premultiplied subtle white grain (~2.4% peak alpha)
+                uint8_t a = static_cast<uint8_t>((static_cast<uint32_t>(v) * 6u) / 255u);
+                pixels[i * 4 + 0] = a;
+                pixels[i * 4 + 1] = a;
+                pixels[i * 4 + 2] = a;
+                pixels[i * 4 + 3] = a;
+            }
+            ComPtr<ID2D1Bitmap1> noise_bmp;
+            D2D1_BITMAP_PROPERTIES1 bp = D2D1::BitmapProperties1(
+                D2D1_BITMAP_OPTIONS_NONE,
+                D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED)
+            );
+            if (SUCCEEDED(d2d_ctx->CreateBitmap(D2D1::SizeU(N, N), pixels, N * 4, &bp, &noise_bmp))) {
+                D2D1_BITMAP_BRUSH_PROPERTIES bbp = D2D1::BitmapBrushProperties(
+                    D2D1_EXTEND_MODE_WRAP,
+                    D2D1_EXTEND_MODE_WRAP,
+                    D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR
+                );
+                d2d_ctx->CreateBitmapBrush(noise_bmp.Get(), bbp, &noise_brush);
+            }
+        }
+
         if (!create_swap_chain_and_dcomp()) return false;
 
         if (!cached_album_bytes.empty()) {
@@ -484,6 +518,7 @@ struct JarvisGpuRenderer {
     void release_device_resources() {
         album_bitmap.Reset();
         target_bitmap.Reset();
+        noise_brush.Reset();
         solid_brush.Reset();
         if (d2d_ctx) d2d_ctx->SetTarget(nullptr);
         dcomp_visual.Reset();
@@ -875,6 +910,11 @@ int32_t jgpu_end_frame(JarvisGpuRenderer* ctx, int32_t vsync) {
     return 1;
 }
 
+void jgpu_set_improved_glass(JarvisGpuRenderer* ctx, int32_t enabled) {
+    if (!ctx) return;
+    ctx->improved_glass = (enabled != 0);
+}
+
 void jgpu_draw_notch_shell(
     JarvisGpuRenderer* ctx,
     float cx,
@@ -892,9 +932,47 @@ void jgpu_draw_notch_shell(
     auto geom = ctx->build_notch_geometry(cx, w, h, corner_r, ear_r);
     if (!geom) return;
 
-    // 1. Solid OLED Pitch-Black Base (#050507) so zero desktop text bleeds through
-    ctx->solid_brush->SetColor(unpack_rgba(fill_rgba));
-    ctx->d2d_ctx->FillGeometry(geom.Get(), ctx->solid_brush.Get());
+    // 1. Obsidian base fill (with optional Workstream A4 vertical glass gradient + micro-grain)
+    D2D1_COLOR_F fc = unpack_rgba(fill_rgba);
+    if (ctx->improved_glass && h >= 12.0f) {
+        D2D1_COLOR_F top_c = D2D1::ColorF(
+            std::min(1.0f, fc.r + 0.032f),
+            std::min(1.0f, fc.g + 0.034f),
+            std::min(1.0f, fc.b + 0.042f),
+            fc.a
+        );
+        D2D1_COLOR_F mid_c = fc;
+        D2D1_COLOR_F bot_c = D2D1::ColorF(
+            std::max(0.0f, fc.r * 0.78f),
+            std::max(0.0f, fc.g * 0.78f),
+            std::max(0.0f, fc.b * 0.82f),
+            std::min(1.0f, fc.a + 0.03f)
+        );
+        D2D1_GRADIENT_STOP gstops[3] = {
+            { 0.0f, top_c },
+            { 0.42f, mid_c },
+            { 1.0f, bot_c }
+        };
+        ComPtr<ID2D1GradientStopCollection> gsc;
+        ComPtr<ID2D1LinearGradientBrush> lg;
+        if (SUCCEEDED(ctx->d2d_ctx->CreateGradientStopCollection(gstops, 3, &gsc)) &&
+            SUCCEEDED(ctx->d2d_ctx->CreateLinearGradientBrush(
+                D2D1::LinearGradientBrushProperties(D2D1::Point2F(cx, 0.0f), D2D1::Point2F(cx, h)),
+                gsc.Get(),
+                &lg
+            ))) {
+            ctx->d2d_ctx->FillGeometry(geom.Get(), lg.Get());
+        } else {
+            ctx->solid_brush->SetColor(fc);
+            ctx->d2d_ctx->FillGeometry(geom.Get(), ctx->solid_brush.Get());
+        }
+        if (ctx->noise_brush) {
+            ctx->d2d_ctx->FillGeometry(geom.Get(), ctx->noise_brush.Get());
+        }
+    } else {
+        ctx->solid_brush->SetColor(fc);
+        ctx->d2d_ctx->FillGeometry(geom.Get(), ctx->solid_brush.Get());
+    }
 
     // 2. Subtle ambient album-art or orb color diffusion clipped inside silhouette
     if (tint_strength > 0.005f && (tint_rgba & 0xFF) > 0 && h >= 20.0f) {
@@ -925,9 +1003,33 @@ void jgpu_draw_notch_shell(
             D2D1::InfiniteRect(), geom.Get(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE
         );
         ctx->d2d_ctx->PushLayer(lp1, nullptr);
-        ctx->solid_brush->SetColor(unpack_rgba(rim_rgba));
-        ctx->d2d_ctx->DrawGeometry(geom.Get(), ctx->solid_brush.Get(), 2.0f);
-        ctx->solid_brush->SetColor(unpack_rgba(fill_rgba));
+        if (ctx->improved_glass) {
+            // Top-lit inner glass rim: ~9% white along top/ear shoulders tapering cleanly to ~4% at bottom
+            D2D1_COLOR_F rc = unpack_rgba(rim_rgba);
+            float top_a = std::clamp(std::max(rc.a, 0.095f), 0.06f, 0.16f);
+            float bot_a = std::clamp(rc.a * 0.45f, 0.03f, 0.08f);
+            D2D1_GRADIENT_STOP rstops[2] = {
+                { 0.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, top_a) },
+                { 1.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, bot_a) }
+            };
+            ComPtr<ID2D1GradientStopCollection> rgsc;
+            ComPtr<ID2D1LinearGradientBrush> rlg;
+            if (SUCCEEDED(ctx->d2d_ctx->CreateGradientStopCollection(rstops, 2, &rgsc)) &&
+                SUCCEEDED(ctx->d2d_ctx->CreateLinearGradientBrush(
+                    D2D1::LinearGradientBrushProperties(D2D1::Point2F(cx, 0.0f), D2D1::Point2F(cx, h)),
+                    rgsc.Get(),
+                    &rlg
+                ))) {
+                ctx->d2d_ctx->DrawGeometry(geom.Get(), rlg.Get(), 2.0f);
+            } else {
+                ctx->solid_brush->SetColor(rc);
+                ctx->d2d_ctx->DrawGeometry(geom.Get(), ctx->solid_brush.Get(), 2.0f);
+            }
+        } else {
+            ctx->solid_brush->SetColor(unpack_rgba(rim_rgba));
+            ctx->d2d_ctx->DrawGeometry(geom.Get(), ctx->solid_brush.Get(), 2.0f);
+        }
+        ctx->solid_brush->SetColor(fc);
         ctx->d2d_ctx->FillRectangle(
             D2D1::RectF(cx - w * 0.5f - ear_r - 2.0f, 0.0f, cx + w * 0.5f + ear_r + 2.0f, 1.25f),
             ctx->solid_brush.Get()

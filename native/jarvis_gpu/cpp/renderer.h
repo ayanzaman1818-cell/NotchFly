@@ -33,6 +33,10 @@ int32_t jgpu_begin_frame(JarvisGpuRenderer* ctx);
 
 int32_t jgpu_end_frame(JarvisGpuRenderer* ctx, int32_t vsync);
 
+// Workstream A4 (Improved Fake Glass): subtle vertical obsidian gradient, 1px top-lit inner rim
+// highlight (~8.5% white), and ultra-faint cached monochrome grain clipped to exact silhouette.
+void jgpu_set_improved_glass(JarvisGpuRenderer* ctx, int32_t enabled);
+
 // Draw Apple HIG top-flush concave Dynamic Island shell (#0B0B0D obsidian glass + crisp 1px rim).
 void jgpu_draw_notch_shell(
     JarvisGpuRenderer* ctx,
