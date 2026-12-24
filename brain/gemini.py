@@ -555,6 +555,11 @@ def _select_relevant_tools_for_local(user_query: str, all_schemas: list[dict[str
         return []
 
     keywords_map: list[tuple[tuple[str, ...], tuple[str, ...]]] = [
+        (("lock", "lock screen", "lock pc", "lock my pc"), ("pc_lock",)),
+        (("shutdown", "shut down", "restart", "reboot", "sleep", "hibernate", "display off", "turn off monitor"), ("pc_power_control",)),
+        (("kill", "end task", "terminate", "close process", "top processes"), ("pc_kill_process", "pc_top_processes")),
+        (("clipboard", "copied", "paste"), ("pc_clipboard_get", "pc_clipboard_set")),
+        (("volume", "mute", "unmute", "louder", "quieter"), ("pc_media_control",)),
         (("weather", "temperature", "rain", "forecast"), ("get_weather",)),
         (("time", "timer", "pomodoro", "countdown", "focus", "remind", "reminder", "alarm"), ("start_focus_timer", "set_reminder", "set_reminder_at", "list_reminders")),
         (("task", "todo", "to-do"), ("add_task", "list_tasks", "complete_task")),
@@ -563,10 +568,13 @@ def _select_relevant_tools_for_local(user_query: str, all_schemas: list[dict[str
         (("email", "gmail", "inbox", "mail", "send"), ("gmail_search", "gmail_read", "gmail_prepare_email", "confirm_action")),
         (("drive", "doc", "file"), ("drive_search", "drive_create_text_prepare", "confirm_action")),
         (("search", "look up", "google", "news", "web", "price", "cost", "latest", "release"), ("web_search", "tech_news", "price_lookup", "read_page")),
-        (("screen", "monitor", "look", "seeing", "window", "click", "type", "desktop", "open", "launch", "pc", "volume", "mute", "lock", "battery", "screenshot", "clipboard"), ("see_screen", "pc_status", "pc_screenshot", "pc_launch_app", "pc_media_control", "pc_lock", "pc_clipboard_get", "pc_clipboard_set")),
+        (("click", "hotkey", "shortcut", "type ", "scroll"), ("desktop_click", "desktop_type", "desktop_hotkey", "desktop_scroll")),
+        (("open ", "launch ", "start "), ("pc_launch_app", "desktop_focus_window")),
+        (("screen", "monitor", "look", "seeing", "screenshot", "window", "explain this", "reply to this", "what is this"), ("see_screen", "pc_screenshot", "pc_inspect_window")),
+        (("pc", "cpu", "ram", "battery", "status", "health", "diagnostic"), ("pc_status", "pc_top_processes", "pc_run_diagnostic")),
         (("spotify", "music", "song", "play", "pause", "skip", "next", "previous", "track", "resume"), ("spotify_play", "spotify_status", "pc_media_control")),
         (("remember", "memory", "forget"), ("remember", "list_memories", "forget_memory")),
-        (("note", "knowledge", "archive", "save"), ("save_note", "search_knowledge", "list_notes")),
+        (("note", "knowledge", "archive", "save", "delete note"), ("save_note", "search_knowledge", "list_notes", "delete_note")),
         (("call", "phone", "speak", "voice"), ("speak", "call_me", "jarvis_voice_clip")),
         (("yes", "confirm", "approve", "send it", "do it"), ("confirm_action",)),
     ]
