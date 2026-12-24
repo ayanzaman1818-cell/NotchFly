@@ -407,6 +407,7 @@ pub struct GeneralPrefs {
     pub speak_reply: bool,
     pub startup_boot: bool,
     pub streaming_agent: bool,
+    pub permission_gate: bool,
 }
 
 impl Default for GeneralPrefs {
@@ -422,6 +423,7 @@ impl Default for GeneralPrefs {
             speak_reply: true,
             startup_boot: false,
             streaming_agent: false,
+            permission_gate: false,
         }
     }
 }

@@ -33,6 +33,7 @@ from typing import Any
 import config
 import tools  # noqa: F401 - ensure all 99 tools are registered
 from brain.agent import EVENT_SCHEMA_VERSION, AgentCancelled, respond
+from services.permission_gate import permission_manager
 from tools.base import REGISTRY, ToolContext
 
 log = logging.getLogger("jarvis.agent_bridge")
@@ -164,7 +165,12 @@ def _speak_async(text: str) -> None:
     threading.Thread(target=_worker, name="jarvis-tts", daemon=True).start()
 
 
-def _run_agent_turn(prompt: str, with_screen: bool, speak: bool) -> dict[str, Any]:
+def _run_agent_turn(
+    prompt: str,
+    with_screen: bool,
+    speak: bool,
+    permission_gate: bool = False,
+) -> dict[str, Any]:
     media_bytes: bytes | None = None
     mime_type: str | None = None
     if with_screen or _SCREEN_HINT_RE.search(prompt):
@@ -182,10 +188,11 @@ def _run_agent_turn(prompt: str, with_screen: bool, speak: bool) -> dict[str, An
             media_bytes=media_bytes,
             mime_type=mime_type,
             fast_voice=False,
+            permission_gate=permission_gate,
         ),
         loop,
     )
-    reply = fut.result(timeout=110) or "Done, Sir."
+    reply = fut.result(timeout=170) or "Done, Sir."
     if speak:
         _speak_async(reply)
     return {
@@ -195,7 +202,14 @@ def _run_agent_turn(prompt: str, with_screen: bool, speak: bool) -> dict[str, An
     }
 
 
-def start_streaming_run(prompt: str, *, with_screen: bool = False, speak: bool = False) -> _RunRecord:
+def start_streaming_run(
+    prompt: str,
+    *,
+    with_screen: bool = False,
+    speak: bool = False,
+    permission_gate: bool = False,
+    permission_timeout_sec: float | None = None,
+) -> _RunRecord:
     """Create a tracked async agent run that emits versioned SSE events and supports cancellation."""
     _prune_old_runs()
     run_id = f"run_{uuid.uuid4().hex[:12]}"
@@ -245,6 +259,8 @@ def start_streaming_run(prompt: str, *, with_screen: bool = False, speak: bool =
                 run_id=run_id,
                 event_cb=lambda ev: rec.push_event(ev),
                 cancel_event=cancel_ev,
+                permission_gate=permission_gate,
+                permission_timeout_sec=permission_timeout_sec,
             )
             if cancel_ev.is_set() or rec.cancel_requested:
                 raise AgentCancelled("Cancelled before finish")
@@ -402,6 +418,15 @@ class _Handler(BaseHTTPRequestHandler):
         if path in ("/health", "/status"):
             self._send_json(200, {"ok": True, "tools": len(REGISTRY), "active_runs": active_run_count()})
             return
+        if path == "/state":
+            self._send_json(
+                200,
+                {
+                    "online": True,
+                    "permission": permission_manager.active_permission_state(),
+                },
+            )
+            return
         if path == "/runs":
             with _RUNS_LOCK:
                 total = len(_RUNS)
@@ -417,6 +442,25 @@ class _Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         path = self.path.split("?", 1)[0]
 
+        if path == "/permission-respond":
+            data = self._read_json()
+            token = str(data.get("token") or "").strip()
+            approved = bool(data.get("approved", False))
+            session_allow = bool(data.get("session_allow", False))
+            if token:
+                ok, decision = permission_manager.resolve(
+                    token,
+                    approved=approved,
+                    session_allow=session_allow,
+                )
+            else:
+                ok, decision = permission_manager.resolve_latest(
+                    approved=approved,
+                    session_allow=session_allow,
+                )
+            self._send_json(200 if ok else 404, {"ok": ok, "decision": decision})
+            return
+
         if path == "/runs":
             data = self._read_json()
             prompt = str(data.get("prompt") or data.get("query") or data.get("text") or "").strip()
@@ -425,7 +469,15 @@ class _Handler(BaseHTTPRequestHandler):
                 return
             with_screen = bool(data.get("with_screen", False))
             speak = bool(data.get("speak", False))
-            rec = start_streaming_run(prompt, with_screen=with_screen, speak=speak)
+            perm_gate = bool(data.get("permission_gate", False))
+            perm_to = data.get("permission_timeout_sec")
+            rec = start_streaming_run(
+                prompt,
+                with_screen=with_screen,
+                speak=speak,
+                permission_gate=perm_gate,
+                permission_timeout_sec=float(perm_to) if perm_to is not None else None,
+            )
             self._send_json(202, {"ok": True, "run_id": rec.run_id})
             return
 
@@ -444,8 +496,14 @@ class _Handler(BaseHTTPRequestHandler):
                 return
             with_screen = bool(data.get("with_screen", False))
             speak = bool(data.get("speak", False))
+            perm_gate = bool(data.get("permission_gate", False))
             try:
-                res = _run_agent_turn(prompt, with_screen=with_screen, speak=speak)
+                res = _run_agent_turn(
+                    prompt,
+                    with_screen=with_screen,
+                    speak=speak,
+                    permission_gate=perm_gate,
+                )
                 self._send_json(200, res)
             except Exception as exc:
                 log.exception("Agent bridge error for prompt=%r", prompt[:80])

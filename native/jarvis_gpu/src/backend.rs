@@ -202,6 +202,8 @@ pub struct PermissionState {
     #[serde(default)]
     pub summary: String,
     #[serde(default)]
+    pub details: String,
+    #[serde(default)]
     pub source: String,
     #[serde(default)]
     pub expires_in: i32,

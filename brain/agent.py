@@ -21,8 +21,10 @@ from brain.history import (
 )
 from database.repository import db
 from memory import build_memory_context
+from services.permission_gate import permission_manager
 from services.tool_labels import short_tool_summary, tool_label_and_icon
 from tools.base import ToolContext
+from tools.risk import classify_tool_risk
 
 log = logging.getLogger("jarvis.brain.agent")
 
@@ -206,6 +208,8 @@ async def respond(
     run_id: str | None = None,
     event_cb: Callable[[dict[str, Any]], None] | None = None,
     cancel_event: asyncio.Event | None = None,
+    permission_gate: bool = False,
+    permission_timeout_sec: float | None = None,
 ) -> str:
     request_started = time.perf_counter()
     user_id = getattr(ctx, "user_id", None) or ctx.chat_id
@@ -372,6 +376,71 @@ async def respond(
                         label=lbl,
                         icon=icn,
                     )
+                    if permission_gate:
+                        risk = classify_tool_risk(t_name, t_args)
+                        if risk.level == "block":
+                            permission_manager.log_decision(
+                                user_id=user_id,
+                                run_id=run_id or "",
+                                tool=t_name,
+                                args_summary=risk.human_summary,
+                                risk_level="block",
+                                decision="blocked",
+                            )
+                            _emit_event(
+                                event_cb,
+                                "step_finished",
+                                run_id,
+                                step_id=s_id,
+                                tool=t_name,
+                                ok=False,
+                                summary="Blocked by safety policy",
+                            )
+                            return f"Blocked by safety policy: {risk.reason}"
+                        if risk.level == "confirm":
+                            outcome = await permission_manager.request_approval(
+                                run_id=run_id or "",
+                                step_id=s_id,
+                                tool=t_name,
+                                title=risk.title,
+                                human_summary=risk.human_summary,
+                                details=risk.details,
+                                risk_level="confirm",
+                                user_id=user_id,
+                                event_cb=event_cb,
+                                cancel_event=cancel_event,
+                                timeout_sec=permission_timeout_sec,
+                            )
+                            if outcome.decision == "cancelled":
+                                _emit_event(
+                                    event_cb,
+                                    "step_finished",
+                                    run_id,
+                                    step_id=s_id,
+                                    tool=t_name,
+                                    ok=False,
+                                    summary="Cancelled",
+                                )
+                                raise AgentCancelled("Cancelled during permission gate")
+                            if not outcome.approved:
+                                reason_txt = (
+                                    "Approval timed out (denied)"
+                                    if outcome.decision == "timeout"
+                                    else "Denied by user"
+                                )
+                                _emit_event(
+                                    event_cb,
+                                    "step_finished",
+                                    run_id,
+                                    step_id=s_id,
+                                    tool=t_name,
+                                    ok=False,
+                                    summary=reason_txt,
+                                )
+                                return (
+                                    f"Permission denied ({outcome.decision}): {risk.human_summary}. "
+                                    "Do not execute or retry this action unless the user explicitly asks."
+                                )
                     try:
                         res = await _await_cancellable(tools.run_tool(ctx, t_name, t_args), cancel_event)
                         res_str = str(res) if res is not None else ""
