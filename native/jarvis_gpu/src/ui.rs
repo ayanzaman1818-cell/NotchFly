@@ -2589,6 +2589,7 @@ impl NotchUi {
                     7 => self.prefs.general.neural_wake_word = !self.prefs.general.neural_wake_word,
                     8 => self.prefs.general.tts_barge_in = !self.prefs.general.tts_barge_in,
                     9 => self.prefs.general.live_activities_api = !self.prefs.general.live_activities_api,
+                    10 => self.prefs.general.mobile_companion_v2 = !self.prefs.general.mobile_companion_v2,
                     _ => {}
                 }
                 self.prefs.save();

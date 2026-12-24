@@ -500,6 +500,8 @@ pub struct GeneralPrefs {
     pub tts_backend: TtsBackend,
     pub tts_barge_in: bool,
     pub live_activities_api: bool,
+    pub mobile_companion_v2: bool,
+    pub companion_max_mb: u32,
 }
 
 impl Default for GeneralPrefs {
@@ -522,6 +524,8 @@ impl Default for GeneralPrefs {
             tts_backend: TtsBackend::Sapi,
             tts_barge_in: false,
             live_activities_api: false,
+            mobile_companion_v2: false,
+            companion_max_mb: 256,
         }
     }
 }

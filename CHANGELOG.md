@@ -1,5 +1,17 @@
 # J.A.R.V.I.S. — Update Log & Release Notes
 
+## v3.11.0-dev (Workstream G) — Two-Way Mobile Companion v2 (mDNS + Pinned HTTPS QR + Resumable 100 MB PWA) (2026-12-24)
+
+### Secure LAN Mobile Companion (`native/jarvis_gpu/src/native_airdrop.rs`, `activities.rs`, `main.rs`, `prefs.rs`, `ui_settings.rs`)
+- **Feature Flag:** Gated behind **Settings → General → Mobile Companion v2 (HTTPS)** (`general.mobile_companion_v2`, default `false`, configurable `general.companion_max_mb` = `256` MB).
+- **Discovery & Pinned HTTPS Pairing:** Advertises `_jarvis._tcp.local.` over LAN via `mdns-sd` (Apache-2.0/MIT) and generates a self-signed ECDSA P-256 TLS certificate (`rcgen` + `rustls`, Apache-2.0/MIT) whose SHA-256 fingerprint is pinned in the pairing QR alongside a one-time 32-hex pairing token (`https://<lan-ip>:<port>/?t=<token>&fp=<fp16>`). Pairing exchanges the one-time token for an `HttpOnly; Secure; SameSite=Strict` session cookie; unpaired devices receive `401 Unauthorized` on every route.
+- **Lightweight PC-Served PWA (Zero App Store):** Serves a sleek dark-glass mobile PWA (`/`, `/manifest.webmanifest` with Android Chrome Web Share Target `/api/share-target`, `/sw.js`) featuring multi-file/photo uploads (explicit button for iOS Safari), text/link sending, PC Dropzone shelf pull, and **manual-only** Push/Pull Shared Clipboard.
+- **Resumable 100 MB+ Streaming & Idle Auto-Stop:** Streams uploads directly to disk in 64 KB chunks (`POST /api/upload?id=&offset=&total=&name=`) and downloads with full HTTP `Range` (`206 Partial Content`), auto-stopping both the HTTPS listener and mDNS advertisement after 10 minutes of idle inactivity.
+- **PC Live Activity Cards:** Incoming phone files, links, text, and clipboard pushes appear as actionable Live Activity cards on the notch with **Open / Copy / Save to…** buttons.
+- **Tests:** Added 3 Rust tests in `native_airdrop.rs` proving unpaired `401` rejection, one-time pairing token consumption/replay rejection, configurable size-cap `413` enforcement, self-signed TLS generation, and a real **100 MB** chunked upload + `206 Partial Content` Range download round-trip.
+
+---
+
 ## v3.10.0-dev (Workstream A4) — Improved Obsidian Glass Fallback (HostBackdropBrush Evaluated & Rejected) (2026-12-24)
 
 ### A4 Evaluation & Zero-Overhead Obsidian Glass (`native/jarvis_gpu/cpp/renderer.cpp`, `prefs.rs`, `ui.rs`, `ui_settings.rs`)

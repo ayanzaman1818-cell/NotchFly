@@ -454,13 +454,54 @@ impl LiveActivitiesServer {
     }
 
     pub fn snapshot(&self) -> ActivitiesSnapshot {
-        if !self.enabled.load(Ordering::Relaxed) {
-            return ActivitiesSnapshot::default();
-        }
+        let external_on = self.enabled.load(Ordering::Relaxed);
         self.store
             .lock()
-            .map(|mut g| g.snapshot(Instant::now()))
+            .map(|mut g| {
+                if external_on {
+                    g.snapshot(Instant::now())
+                } else {
+                    // Still allow internal Mobile Companion cards when external API is off
+                    let now = Instant::now();
+                    g.prune_expired(now);
+                    let mut list: Vec<PluginActivity> = g
+                        .items
+                        .values()
+                        .filter(|a| a.source == "mobile-companion")
+                        .cloned()
+                        .collect();
+                    list.sort_by(|a, b| {
+                        b.effective_priority
+                            .cmp(&a.effective_priority)
+                            .then_with(|| b.updated_at.cmp(&a.updated_at))
+                    });
+                    let total_count = list.len();
+                    let queued_accents = list.iter().skip(1).take(4).map(|a| a.accent_rgba).collect();
+                    let top = list.into_iter().next();
+                    ActivitiesSnapshot {
+                        top,
+                        total_count,
+                        queued_accents,
+                    }
+                }
+            })
             .unwrap_or_default()
+    }
+
+    /// Push a trusted internal Live Activity card (e.g. Workstream G incoming mobile transfer).
+    pub fn push_internal(&self, id: &str, payload: ActivityPayload) {
+        let now = Instant::now();
+        if let Ok(act) = validate_and_build(id, payload, now) {
+            if let Ok(mut g) = self.store.lock() {
+                g.upsert(act, now);
+            }
+        }
+    }
+
+    pub fn remove_internal(&self, id: &str) {
+        if let Ok(mut g) = self.store.lock() {
+            g.remove(id);
+        }
     }
 
     pub fn trigger_action(&self, activity_id: String, action_id: String) {
