@@ -164,6 +164,7 @@ pub(crate) enum HitKind {
     Minimize,
     SwitchMode(PanelMode),
     TogglePin,
+    ToggleHudMore,
     ToggleMemo,
     SaveMemo,
     OpenNotes,
@@ -317,6 +318,7 @@ pub struct NotchUi {
     pub prefs: NotchPrefs,
     pub mode: PanelMode,
     pub pinned: bool,
+    pub hud_more_open: bool,
     pub memo_open: bool,
     pub stack_idx: usize,       // 0 = Focus & Study, 1 = Tasks, 2 = System & Network
     pub settings_tab: usize,    // 0 = General, 1 = Customize, 2 = Keybinds, 3 = Updates
@@ -478,6 +480,7 @@ impl NotchUi {
             prefs,
             mode: PanelMode::Compact,
             pinned: false,
+            hud_more_open: false,
             memo_open: false,
             stack_idx: 0,
             settings_tab: 0,
@@ -679,6 +682,7 @@ impl NotchUi {
 
     pub fn collapse_to_compact(&mut self) {
         self.mode = PanelMode::Compact;
+        self.hud_more_open = false;
         self.memo_open = false;
         self.active_input = ActiveInput::None;
         self.recording_kb = None;
@@ -1695,7 +1699,16 @@ impl NotchUi {
         let scale_w = self.prefs.customization.pill_width_scale.clamp(0.80, 1.30);
         let pill_h = self.prefs.customization.pill_height.clamp(24.0, 38.0);
         let (tw, th) = match self.mode {
-            PanelMode::Hud => (616.0, if self.memo_open { 314.0 } else { 268.0 }),
+            PanelMode::Hud => {
+                let mut h = 288.0;
+                if self.hud_more_open {
+                    h += 42.0;
+                }
+                if self.memo_open {
+                    h += 48.0;
+                }
+                (636.0, h)
+            }
             PanelMode::Dropzone => (564.0, 246.0),
             PanelMode::Permission => {
                 let expanded = self.perm_prompt.as_ref().map(|p| p.details_expanded).unwrap_or(false);
@@ -2407,6 +2420,10 @@ impl NotchUi {
             }
             HitKind::TogglePin => {
                 self.pinned = !self.pinned;
+                UiAction::None
+            }
+            HitKind::ToggleHudMore => {
+                self.hud_more_open = !self.hud_more_open;
                 UiAction::None
             }
             HitKind::ToggleMemo => {
@@ -3608,20 +3625,20 @@ impl NotchUi {
         let w = self.cur_w;
         let left = cx - w * 0.5;
         let right = cx + w * 0.5;
-        let pad = 12.0;
-        let inner_r = (self.prefs.customization.corner_radius - pad).clamp(10.0, 22.0);
+        let pad = theme_tokens::SPACE_LG; // 16px generous breathing room
+        let inner_r = theme_tokens::concentric_radius(self.prefs.customization.corner_radius, 12.0);
         let card_bg = self.prefs.customization.card_col();
         let top_hl = self.prefs.customization.top_highlight_col();
         let rim = self.prefs.customization.rim_col();
         let accent = self.prefs.customization.accent_col();
         let al = move |c: u32| with_alpha(c, a);
 
-        // --- 1. HEADER BAR: "Jarvis" + Status Pill | Weather + Clock + borderless utility icons ---
-        let hdr_y = pad;
+        // --- 1. CALMER HEADER BAR: "J.A.R.V.I.S." + Semantic Status | Weather · Clock | [More] [Settings] [Pin] ---
+        let hdr_y = 14.0;
         gfx.draw_text(
-            Rect::new(left + pad + 2.0, hdr_y, 56.0, 26.0),
-            "Jarvis",
-            16.0,
+            Rect::new(left + pad, hdr_y, 82.0, theme_tokens::HEADER_H),
+            "J.A.R.V.I.S.",
+            theme_tokens::TYPE_TITLE,
             600,
             al(COL_PRIMARY),
             AlignH::Left,
@@ -3631,46 +3648,31 @@ impl NotchUi {
         );
 
         let listening = self.voice_listening || be.dictate.active || be.voice.recording;
+        let acting = self.agent_steps.iter().any(|s| s.state == AgentStepState::Running);
+        let thinking = self.ai_busy || self.active_run_id.is_some();
         let (st_txt, st_col, st_w) = if listening {
             ("Listening", accent, 76.0)
+        } else if acting {
+            ("Acting", COL_GREEN, 64.0)
+        } else if thinking {
+            ("Thinking", COL_VIOLET, 74.0)
         } else if hw.net_online {
             ("Online", COL_GREEN, 64.0)
         } else {
             ("Offline", COL_AMBER, 64.0)
         };
-        let st_rect = Rect::new(left + pad + 58.0, hdr_y + 3.0, st_w, 20.0);
-        gfx.draw_rounded_rect(
-            st_rect,
-            10.0,
-            al(with_alpha(st_col, if st_rect.contains(mx, my) { 0.22 } else { 0.14 })),
-            al(if listening { with_alpha(st_col, 0.40) } else { 0 }),
-            if listening { 1.0 } else { 0.0 },
-        );
-        gfx.draw_circle(st_rect.x + 10.0, st_rect.y + 10.0, 3.0, al(st_col), 0, 0.0);
-        gfx.draw_text(
-            Rect::new(st_rect.x + 17.0, st_rect.y, st_rect.w - 20.0, st_rect.h),
-            st_txt,
-            10.5,
-            500,
-            al(st_col),
-            AlignH::Left,
-            AlignV::Center,
-            0,
-            0.0,
-        );
+        let st_rect = Rect::new(left + pad + 84.0, hdr_y + 4.0, st_w, 20.0);
+        theme_tokens::draw_badge(gfx, st_rect, st_txt, Some(st_col), true, a);
         self.hits.push(HitZone { rect: st_rect, kind: HitKind::ToggleOnlineVoice });
 
-        // Header right icons: borderless tonal hover pills (crisp ring strictly on active states)
-        let nav_icons: [(Icon, HitKind, bool); 6] = [
-            (Icon::Spark4, HitKind::SwitchMode(PanelMode::Chat), false),
-            (Icon::DropFile, HitKind::SwitchMode(PanelMode::Dropzone), false),
-            (Icon::Bento, HitKind::SwitchMode(PanelMode::Tools), false),
-            (Icon::Hub, HitKind::SwitchMode(PanelMode::Voice), listening),
+        // Only 3 clean header utility pills: [More Tools (tucks Chat/Dropzone/Shelf/Lyrics)] [Settings] [Pin]
+        let nav_icons: [(Icon, HitKind, bool); 3] = [
+            (Icon::Bento, HitKind::ToggleHudMore, self.hud_more_open),
             (Icon::Gear, HitKind::SwitchMode(PanelMode::Settings), false),
             (Icon::Pin, HitKind::TogglePin, self.pinned),
         ];
-        let ico_sz = 26.0;
-        let ico_gap = 4.0;
+        let ico_sz = 28.0;
+        let ico_gap = 6.0;
         let total_ico_w = nav_icons.len() as f32 * ico_sz + (nav_icons.len() - 1) as f32 * ico_gap;
         let ico_start_x = right - pad - total_ico_w;
         for (i, (ico, hk, active)) in nav_icons.into_iter().enumerate() {
@@ -3678,27 +3680,25 @@ impl NotchUi {
             let hv = r.contains(mx, my);
             let is_pin = matches!(hk, HitKind::TogglePin);
             let (bg, bd, bw, ic) = if active && is_pin {
-                (with_alpha(COL_AMBER, 0.18), with_alpha(COL_AMBER, 0.42), 1.0, COL_AMBER)
+                (with_alpha(COL_AMBER, 0.18), with_alpha(COL_AMBER, 0.44), 1.0, COL_AMBER)
             } else if active {
-                (with_alpha(accent, 0.18), with_alpha(accent, 0.42), 1.0, accent)
+                (with_alpha(accent, 0.18), with_alpha(accent, 0.44), 1.0, accent)
             } else if hv {
-                (rgba(255, 255, 255, 26), 0, 0.0, COL_PRIMARY)
+                (theme_tokens::FILL_HOVER, 0, 0.0, COL_PRIMARY)
             } else {
-                (0, 0, 0.0, COL_SECONDARY)
+                (theme_tokens::FILL_SUBTLE, 0, 0.0, COL_SECONDARY)
             };
-            if bg != 0 || bw > 0.0 {
-                gfx.draw_rounded_rect(r, 9.0, al(bg), al(bd), bw);
-            }
+            gfx.draw_rounded_rect(r, 9.5, al(bg), al(bd), bw);
             gfx.draw_icon(ico, r.x + r.w * 0.5, r.y + r.h * 0.5, 12.5, al(ic));
             self.hits.push(HitZone { rect: r, kind: hk });
         }
 
-        // Clock & Weather directly to the left of the header icons
-        let clk_r = Rect::new(ico_start_x - 68.0, hdr_y, 60.0, 26.0);
+        // Weather · Clock cleanly separated to the left of the 3 utility buttons
+        let clk_r = Rect::new(ico_start_x - 74.0, hdr_y, 62.0, theme_tokens::HEADER_H);
         gfx.draw_text(
             clk_r,
             &hw.time_str,
-            12.0,
+            theme_tokens::TYPE_BODY,
             500,
             al(COL_SECONDARY),
             AlignH::Right,
@@ -3707,21 +3707,21 @@ impl NotchUi {
             -0.02,
         );
         if self.prefs.customization.show_weather && hw.weather.ok {
-            let wx = clk_r.x - 50.0;
-            let wr = Rect::new(wx - 2.0, hdr_y + 1.0, 50.0, 24.0);
+            let wx = clk_r.x - 54.0;
+            let wr = Rect::new(wx - 4.0, hdr_y + 2.0, 52.0, 24.0);
             if wr.contains(mx, my) {
-                gfx.draw_rounded_rect(wr, 8.0, al(rgba(255, 255, 255, 22)), 0, 0.0);
+                gfx.draw_rounded_rect(wr, theme_tokens::RADIUS_SM, al(theme_tokens::FILL_HOVER), 0, 0.0);
             }
             let (w_ico, w_col) = match hw.weather.kind {
                 WeatherKind::Sun => (Icon::Sun, COL_AMBER),
                 WeatherKind::Rain => (Icon::Rain, COL_BLUE),
                 WeatherKind::Cloud => (Icon::Cloud, rgba(203, 213, 225, 255)),
             };
-            gfx.draw_icon(w_ico, wx + 8.0, hdr_y + 13.0, 13.0, al(w_col));
+            gfx.draw_icon(w_ico, wx + 7.0, hdr_y + 14.0, 13.0, al(w_col));
             gfx.draw_text(
-                Rect::new(wx + 16.0, hdr_y, 32.0, 26.0),
+                Rect::new(wx + 16.0, hdr_y, 32.0, theme_tokens::HEADER_H),
                 &format!("{}°", hw.weather.temp_c),
-                12.0,
+                theme_tokens::TYPE_BODY,
                 500,
                 al(if wr.contains(mx, my) { COL_PRIMARY } else { COL_SECONDARY }),
                 AlignH::Left,
@@ -3732,10 +3732,40 @@ impl NotchUi {
             self.hits.push(HitZone { rect: wr, kind: HitKind::SwitchMode(PanelMode::Weather) });
         }
 
-        // --- 2. TWO-COLUMN CONCENTRIC BENTO GRID (r = 16px inside r = 28px outer + 12px pad) ---
-        let grid_y = 48.0;
-        let card_h = 166.0;
-        let gap = 10.0;
+        // --- 1b. TUCKED SECONDARY TOOLS DRAWER (opened by header Bento/More icon) ---
+        let mut grid_y = 54.0;
+        if self.hud_more_open {
+            let dr = Rect::new(left + pad, grid_y, w - pad * 2.0, 32.0);
+            gfx.draw_elevated_card(dr, theme_tokens::RADIUS_MD, al(card_bg), al(top_hl));
+            let tools: [(Icon, &str, PanelMode); 4] = [
+                (Icon::Spark4, "Quick Chat", PanelMode::Chat),
+                (Icon::DropFile, "AI Dropzone", PanelMode::Dropzone),
+                (Icon::Document, "File Shelf", PanelMode::Tools),
+                (Icon::Lyrics, "Synced Lyrics", PanelMode::Lyrics),
+            ];
+            let tw = (dr.w - 16.0 - 18.0) / 4.0;
+            for (i, (ico, lbl, pm)) in tools.into_iter().enumerate() {
+                let tr = Rect::new(dr.x + 8.0 + i as f32 * (tw + 6.0), dr.y + 3.0, tw, 26.0);
+                let hv = tr.contains(mx, my);
+                theme_tokens::draw_button(
+                    gfx,
+                    tr,
+                    lbl,
+                    Some(ico),
+                    theme_tokens::ButtonVariant::Tonal,
+                    hv,
+                    false,
+                    accent,
+                    a,
+                );
+                self.hits.push(HitZone { rect: tr, kind: HitKind::SwitchMode(pm) });
+            }
+            grid_y += 42.0;
+        }
+
+        // --- 2. TWO-COLUMN CONCENTRIC BENTO GRID (16px outer pad, 12px card gap, breathing room) ---
+        let card_h = 168.0;
+        let gap = theme_tokens::SPACE_MD;
         let card_w = (w - pad * 2.0 - gap) * 0.5;
         let left_card = Rect::new(left + pad, grid_y, card_w, card_h);
         let right_card = Rect::new(left + pad + card_w + gap, grid_y, card_w, card_h);
@@ -3744,31 +3774,31 @@ impl NotchUi {
         gfx.draw_elevated_card(left_card, inner_r, al(card_bg), al(top_hl));
 
         let stack_title = match self.stack_idx {
-            0 => "Focus & Study",
+            0 => "Focus Session",
             1 => "Quick Tasks",
             _ => "System & Network",
         };
         gfx.draw_text(
-            Rect::new(left_card.x + 12.0, left_card.y + 10.0, 108.0, 18.0),
+            Rect::new(left_card.x + 14.0, left_card.y + 11.0, 96.0, 18.0),
             stack_title,
-            11.0,
+            theme_tokens::TYPE_BODY,
             500,
             al(COL_SECONDARY),
             AlignH::Left,
             AlignV::Center,
             0,
-            0.01,
+            0.0,
         );
         if self.stack_idx == 0 {
-            let pill_x = left_card.x + 92.0;
-            let pill_r = Rect::new(pill_x, left_card.y + 10.0, if timer_active { 44.0 } else { 44.0 }, 17.0);
-            let (pb, pt, ptxt) = if timer_active {
-                (with_alpha(COL_GREEN, 0.16), COL_GREEN, "Active")
-            } else {
-                (rgba(255, 255, 255, 15), COL_MUTED, "Ready")
-            };
-            gfx.draw_rounded_rect(pill_r, 8.5, al(pb), 0, 0.0);
-            gfx.draw_text(pill_r, ptxt, 10.0, 500, al(pt), AlignH::Center, AlignV::Center, 0, 0.0);
+            let pill_r = Rect::new(left_card.x + 106.0, left_card.y + 11.5, 48.0, 17.0);
+            theme_tokens::draw_badge(
+                gfx,
+                pill_r,
+                if timer_active { "Active" } else { "Ready" },
+                if timer_active { Some(COL_GREEN) } else { None },
+                false,
+                a,
+            );
         }
 
         // Smart Stack pager dots ([===] · ·) top-right
@@ -4336,14 +4366,14 @@ impl NotchUi {
         );
 
         // --- 3. INLINE QUICK MEMO BAR ---
-        let mut actions_y = grid_y + card_h + 10.0;
+        let mut actions_y = grid_y + card_h + theme_tokens::SPACE_MD;
         if self.memo_open {
-            let memo_r = Rect::new(left + pad, actions_y, w - pad * 2.0, 36.0);
+            let memo_r = Rect::new(left + pad, actions_y, w - pad * 2.0, theme_tokens::BTN_CTA);
             let focused = self.active_input == ActiveInput::QuickMemo;
             if focused {
-                gfx.draw_rounded_rect(memo_r, 14.0, al(card_bg), al(with_alpha(accent, 0.78)), 1.2);
+                gfx.draw_rounded_rect(memo_r, theme_tokens::RADIUS_MD, al(card_bg), al(with_alpha(accent, 0.78)), 1.2);
             } else {
-                gfx.draw_elevated_card(memo_r, 14.0, al(card_bg), al(top_hl));
+                gfx.draw_elevated_card(memo_r, theme_tokens::RADIUS_MD, al(card_bg), al(top_hl));
             }
             gfx.draw_icon(Icon::Memo, memo_r.x + 18.0, memo_r.y + 18.0, 12.5, al(COL_SECONDARY));
 
@@ -4353,9 +4383,9 @@ impl NotchUi {
                 self.memo_input.as_str()
             };
             gfx.draw_text(
-                Rect::new(memo_r.x + 32.0, memo_r.y, memo_r.w - 154.0, memo_r.h),
+                Rect::new(memo_r.x + 34.0, memo_r.y, memo_r.w - 156.0, memo_r.h),
                 show_memo,
-                12.0,
+                theme_tokens::TYPE_BODY,
                 400,
                 al(if self.memo_input.is_empty() { COL_MUTED } else { COL_PRIMARY }),
                 AlignH::Left,
@@ -4364,17 +4394,17 @@ impl NotchUi {
                 0.0,
             );
             self.hits.push(HitZone {
-                rect: Rect::new(memo_r.x, memo_r.y, memo_r.w - 116.0, memo_r.h),
+                rect: Rect::new(memo_r.x, memo_r.y, memo_r.w - 118.0, memo_r.h),
                 kind: HitKind::FocusInput(ActiveInput::QuickMemo),
             });
 
             if let Some(until) = self.memo_saved_until {
                 if Instant::now() < until {
                     gfx.draw_text(
-                        Rect::new(memo_r.x + memo_r.w - 156.0, memo_r.y, 44.0, memo_r.h),
+                        Rect::new(memo_r.x + memo_r.w - 158.0, memo_r.y, 44.0, memo_r.h),
                         "Saved",
-                        10.5,
-                        500,
+                        theme_tokens::TYPE_MICRO,
+                        600,
                         al(COL_GREEN),
                         AlignH::Right,
                         AlignV::Center,
@@ -4384,116 +4414,99 @@ impl NotchUi {
                 }
             }
 
-            let save_r = Rect::new(memo_r.x + memo_r.w - 108.0, memo_r.y + 6.0, 46.0, 24.0);
-            let notes_r = Rect::new(memo_r.x + memo_r.w - 56.0, memo_r.y + 6.0, 48.0, 24.0);
-            gfx.draw_rounded_rect(
-                save_r,
-                9.0,
-                al(if save_r.contains(mx, my) { accent } else { with_alpha(accent, 0.88) }),
-                0,
-                0.0,
-            );
-            gfx.draw_text(save_r, "Save", 10.5, 600, al(COL_PRIMARY), AlignH::Center, AlignV::Center, 0, 0.0);
+            let save_r = Rect::new(memo_r.x + memo_r.w - 110.0, memo_r.y + 5.0, 48.0, 26.0);
+            let notes_r = Rect::new(memo_r.x + memo_r.w - 56.0, memo_r.y + 5.0, 50.0, 26.0);
+            theme_tokens::draw_button(gfx, save_r, "Save", None, theme_tokens::ButtonVariant::Primary, save_r.contains(mx, my), false, accent, a);
             self.hits.push(HitZone { rect: save_r, kind: HitKind::SaveMemo });
-
-            gfx.draw_rounded_rect(
-                notes_r,
-                9.0,
-                al(rgba(255, 255, 255, if notes_r.contains(mx, my) { 28 } else { 15 })),
-                0,
-                0.0,
-            );
-            gfx.draw_text(notes_r, "Notes", 10.5, 500, al(COL_SECONDARY), AlignH::Center, AlignV::Center, 0, 0.0);
+            theme_tokens::draw_button(gfx, notes_r, "Notes", None, theme_tokens::ButtonVariant::Tonal, notes_r.contains(mx, my), false, accent, a);
             self.hits.push(HitZone { rect: notes_r, kind: HitKind::OpenNotes });
 
-            actions_y += 46.0;
+            actions_y += 48.0;
         }
 
-        // --- 4. BOTTOM ROW: Unified Primary Action Group (Quick Memo | Ask Screen | Mute Voice) + Ghost Minimize ---
-        let qa_h = 34.0;
-        let min_w = 104.0;
-        let sep_gap = 12.0;
-        let grp_r = Rect::new(left + pad, actions_y, w - pad * 2.0 - min_w - sep_gap, qa_h);
-        gfx.draw_elevated_card(grp_r, 14.0, al(card_bg), al(top_hl));
+        // --- 4. CLEAR ACTION HIERARCHY: Primary "Ask J.A.R.V.I.S." CTA + Secondary Tonal Pills + Ghost Tuck ---
+        let qa_h = theme_tokens::BTN_CTA;
+        let btn_gap = theme_tokens::SPACE_SM;
+        let tuck_w = 72.0;
+        let ask_w = 148.0;
+        let sec_avail = (w - pad * 2.0 - ask_w - tuck_w - btn_gap * 4.0).max(240.0);
+        let screen_w = sec_avail * 0.36;
+        let memo_w = sec_avail * 0.36;
+        let mute_w = sec_avail - screen_w - memo_w;
 
-        let primary_items: [(Icon, &str, HitKind, u8); 3] = [
-            (Icon::Memo, "Quick Memo", HitKind::ToggleMemo, if self.memo_open { 1 } else { 0 }),
-            (Icon::Monitor, "Ask Screen", HitKind::AskScreen, 2),
-            (
-                if hw.mic_muted { Icon::MicOff } else { Icon::Mic },
-                if hw.mic_muted { "Unmute Voice" } else { "Mute Voice" },
-                HitKind::ToggleMuteVoice,
-                if hw.mic_muted { 3 } else { 0 },
-            ),
-        ];
-        let seg_pad = 3.0;
-        let seg_gap = 3.0;
-        let seg_w = (grp_r.w - seg_pad * 2.0 - seg_gap * 2.0) / 3.0;
-        let seg_h = qa_h - seg_pad * 2.0;
-        for (i, (ico, lbl, hk, style)) in primary_items.into_iter().enumerate() {
-            let r = Rect::new(grp_r.x + seg_pad + i as f32 * (seg_w + seg_gap), grp_r.y + seg_pad, seg_w, seg_h);
-            let hv = r.contains(mx, my);
-            let (bg, bd, bw, fg) = match style {
-                3 => (
-                    with_alpha(COL_RED, if hv { 0.26 } else { 0.16 }),
-                    with_alpha(COL_RED, 0.42),
-                    1.0,
-                    COL_RED,
-                ),
-                1 => (
-                    rgba(255, 255, 255, if hv { 34 } else { 26 }),
-                    rgba(255, 255, 255, 48),
-                    1.0,
-                    COL_PRIMARY,
-                ),
-                2 if hv => (with_alpha(accent, 0.18), 0, 0.0, COL_CYAN),
-                _ if hv => (rgba(255, 255, 255, 20), 0, 0.0, COL_PRIMARY),
-                _ => (0, 0, 0.0, COL_PRIMARY),
-            };
-            if bg != 0 || bw > 0.0 {
-                gfx.draw_rounded_rect(r, 11.0, al(bg), al(bd), bw);
-            }
-            if i < 2 && bg == 0 {
-                let div_x = r.x + r.w + seg_gap * 0.5;
-                gfx.draw_line(div_x, grp_r.y + 9.0, div_x, grp_r.y + qa_h - 9.0, 1.0, al(rgba(255, 255, 255, 16)));
-            }
-            let est_txt_w = lbl.len() as f32 * 5.9;
-            let grp_x = r.x + (r.w - (17.0 + est_txt_w)) * 0.5;
-            gfx.draw_icon(ico, grp_x + 5.5, r.y + seg_h * 0.5, 12.0, al(fg));
-            gfx.draw_text(
-                Rect::new(grp_x + 16.0, r.y, est_txt_w + 16.0, seg_h),
-                lbl,
-                11.5,
-                500,
-                al(fg),
-                AlignH::Left,
-                AlignV::Center,
-                0,
-                0.0,
-            );
-            self.hits.push(HitZone { rect: r, kind: hk });
-        }
+        // #1 Solid Primary CTA: Ask J.A.R.V.I.S. (Voice Agent Orb)
+        let ask_r = Rect::new(left + pad, actions_y, ask_w, qa_h);
+        theme_tokens::draw_button(
+            gfx,
+            ask_r,
+            if listening { "Stop Voice" } else { "Ask J.A.R.V.I.S." },
+            Some(Icon::Mic),
+            if listening { theme_tokens::ButtonVariant::Danger } else { theme_tokens::ButtonVariant::Primary },
+            ask_r.contains(mx, my),
+            false,
+            accent,
+            a,
+        );
+        self.hits.push(HitZone {
+            rect: ask_r,
+            kind: if listening { HitKind::ToggleVoiceOrb } else { HitKind::SwitchMode(PanelMode::Voice) },
+        });
 
-        // Separate low-emphasis ghost Minimize button on the right
-        let min_r = Rect::new(right - pad - min_w, actions_y, min_w, qa_h);
-        let min_hv = min_r.contains(mx, my);
-        if min_hv {
-            gfx.draw_rounded_rect(min_r, 13.0, al(rgba(255, 255, 255, 16)), 0, 0.0);
-        }
-        let min_fg = if min_hv { COL_SECONDARY } else { COL_MUTED };
-        let min_est = "Minimize".len() as f32 * 5.8;
-        let min_gx = min_r.x + (min_r.w - (16.0 + min_est)) * 0.5;
-        gfx.draw_icon(Icon::Minimize, min_gx + 5.0, min_r.y + qa_h * 0.5, 11.5, al(min_fg));
-        gfx.draw_text(
-            Rect::new(min_gx + 15.0, min_r.y, min_est + 12.0, qa_h),
-            "Minimize",
-            11.0,
-            500,
-            al(min_fg),
-            AlignH::Left,
-            AlignV::Center,
-            0,
-            0.0,
+        // Secondary Tonal Actions: Ask Screen · Quick Memo · Mute
+        let scr_r = Rect::new(ask_r.x + ask_w + btn_gap, actions_y, screen_w, qa_h);
+        theme_tokens::draw_button(
+            gfx,
+            scr_r,
+            "Ask Screen",
+            Some(Icon::Monitor),
+            theme_tokens::ButtonVariant::Tonal,
+            scr_r.contains(mx, my),
+            false,
+            accent,
+            a,
+        );
+        self.hits.push(HitZone { rect: scr_r, kind: HitKind::AskScreen });
+
+        let qm_r = Rect::new(scr_r.x + screen_w + btn_gap, actions_y, memo_w, qa_h);
+        theme_tokens::draw_button(
+            gfx,
+            qm_r,
+            "Quick Memo",
+            Some(Icon::Memo),
+            if self.memo_open { theme_tokens::ButtonVariant::Secondary } else { theme_tokens::ButtonVariant::Tonal },
+            qm_r.contains(mx, my),
+            false,
+            accent,
+            a,
+        );
+        self.hits.push(HitZone { rect: qm_r, kind: HitKind::ToggleMemo });
+
+        let mt_r = Rect::new(qm_r.x + memo_w + btn_gap, actions_y, mute_w, qa_h);
+        theme_tokens::draw_button(
+            gfx,
+            mt_r,
+            if hw.mic_muted { "Unmute" } else { "Mute" },
+            Some(if hw.mic_muted { Icon::MicOff } else { Icon::Mic }),
+            if hw.mic_muted { theme_tokens::ButtonVariant::Danger } else { theme_tokens::ButtonVariant::Tonal },
+            mt_r.contains(mx, my),
+            false,
+            accent,
+            a,
+        );
+        self.hits.push(HitZone { rect: mt_r, kind: HitKind::ToggleMuteVoice });
+
+        // Quiet Ghost Tuck button on the far right
+        let min_r = Rect::new(right - pad - tuck_w, actions_y, tuck_w, qa_h);
+        theme_tokens::draw_button(
+            gfx,
+            min_r,
+            "Tuck",
+            Some(Icon::Minimize),
+            theme_tokens::ButtonVariant::Ghost,
+            min_r.contains(mx, my),
+            false,
+            accent,
+            a,
         );
         self.hits.push(HitZone { rect: min_r, kind: HitKind::Minimize });
 
