@@ -218,6 +218,8 @@ pub struct BackendSnapshot {
     #[serde(default)]
     pub tts_speaking: bool,
     #[serde(default)]
+    pub tts_envelope: f32,
+    #[serde(default)]
     pub media: MediaState,
     #[serde(default)]
     pub clock: ClockState,

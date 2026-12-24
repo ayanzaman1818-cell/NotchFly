@@ -34,17 +34,17 @@ import config
 import tools  # noqa: F401 - ensure all 99 tools are registered
 from brain.agent import EVENT_SCHEMA_VERSION, AgentCancelled, respond
 from services.permission_gate import permission_manager
+from services.tts_engine import tts_manager
 from tools.base import REGISTRY, ToolContext
 
 log = logging.getLogger("jarvis.agent_bridge")
 
 _SERVER: ThreadingHTTPServer | None = None
 _LOOP: asyncio.AbstractEventLoop | None = None
-_TTS_SPEAKING = threading.Event()
 
 
 def is_tts_speaking() -> bool:
-    return _TTS_SPEAKING.is_set()
+    return tts_manager.is_speaking()
 
 _SCREEN_HINT_RE = re.compile(
     r"\b("
@@ -135,42 +135,8 @@ def _capture_screen_png() -> bytes | None:
         return None
 
 
-def _speak_async(text: str) -> None:
-    clean = re.sub(r"[`*_#>\[\]()]+", " ", text or "")
-    clean = re.sub(r"https?://\S+", "a link", clean)
-    clean = re.sub(r"\s+", " ", clean).strip()
-    if not clean:
-        return
-    # Keep spoken reply crisp (<= 320 chars)
-    if len(clean) > 320:
-        cut = clean[:320]
-        dot = cut.rfind(".")
-        clean = cut[: dot + 1] if dot > 80 else cut + "..."
-
-    def _worker() -> None:
-        _TTS_SPEAKING.set()
-        try:
-            ps = (
-                "Add-Type -AssemblyName System.Speech; "
-                "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
-                "$s.Rate = 1; "
-                "$s.Speak($env:JARVIS_TTS_TEXT)"
-            )
-            env = os.environ.copy()
-            env["JARVIS_TTS_TEXT"] = clean
-            subprocess.run(
-                ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps],
-                env=env,
-                creationflags=0x08000000,
-                timeout=25,
-                check=False,
-            )
-        except Exception:
-            log.debug("TTS speak failed", exc_info=True)
-        finally:
-            _TTS_SPEAKING.clear()
-
-    threading.Thread(target=_worker, name="jarvis-tts", daemon=True).start()
+def _speak_async(text: str, backend: str = "sapi") -> None:
+    tts_manager.speak_text(text, backend=backend)
 
 
 def _run_agent_turn(
@@ -178,6 +144,7 @@ def _run_agent_turn(
     with_screen: bool,
     speak: bool,
     permission_gate: bool = False,
+    tts_backend: str = "sapi",
 ) -> dict[str, Any]:
     media_bytes: bytes | None = None
     mime_type: str | None = None
@@ -202,7 +169,7 @@ def _run_agent_turn(
     )
     reply = fut.result(timeout=170) or "Done, Sir."
     if speak:
-        _speak_async(reply)
+        _speak_async(reply, backend=tts_backend)
     return {
         "ok": True,
         "reply": reply,
@@ -217,6 +184,7 @@ def start_streaming_run(
     speak: bool = False,
     permission_gate: bool = False,
     permission_timeout_sec: float | None = None,
+    tts_backend: str = "sapi",
 ) -> _RunRecord:
     """Create a tracked async agent run that emits versioned SSE events and supports cancellation."""
     _prune_old_runs()
@@ -258,6 +226,17 @@ def start_streaming_run(
                 raise AgentCancelled("Cancelled after screen capture")
 
             ctx = ToolContext(chat_id=config.OWNER_ID, user_id=config.OWNER_ID)
+            tts_stream = (
+                tts_manager.start_stream(backend=tts_backend)
+                if (speak and (tts_backend or "sapi").lower() != "sapi")
+                else None
+            )
+
+            def _on_event(ev: dict[str, Any]) -> None:
+                rec.push_event(ev)
+                if tts_stream is not None and ev.get("type") == "token":
+                    tts_stream.push_token(str(ev.get("text") or ""))
+
             reply = await respond(
                 ctx,
                 prompt,
@@ -265,12 +244,14 @@ def start_streaming_run(
                 mime_type=mime_type,
                 fast_voice=False,
                 run_id=run_id,
-                event_cb=lambda ev: rec.push_event(ev),
+                event_cb=_on_event,
                 cancel_event=cancel_ev,
                 permission_gate=permission_gate,
                 permission_timeout_sec=permission_timeout_sec,
             )
             if cancel_ev.is_set() or rec.cancel_requested:
+                if tts_stream is not None:
+                    tts_stream.cancel()
                 raise AgentCancelled("Cancelled before finish")
 
             final_text = (reply or "Done, Sir.").strip()
@@ -285,8 +266,13 @@ def start_streaming_run(
                 terminal=True,
             )
             if speak and not rec.cancel_requested:
-                _speak_async(final_text)
+                if tts_stream is not None:
+                    tts_stream.finish()
+                else:
+                    _speak_async(final_text, backend=tts_backend)
         except (AgentCancelled, asyncio.CancelledError):
+            if speak:
+                tts_manager.stop()
             rec.push_event(
                 {
                     "v": EVENT_SCHEMA_VERSION,
@@ -431,6 +417,7 @@ class _Handler(BaseHTTPRequestHandler):
                     "tools": len(REGISTRY),
                     "active_runs": active_run_count(),
                     "tts_speaking": is_tts_speaking(),
+                    "tts_envelope": round(tts_manager.envelope(), 3),
                 },
             )
             return
@@ -440,6 +427,7 @@ class _Handler(BaseHTTPRequestHandler):
                 {
                     "online": True,
                     "tts_speaking": is_tts_speaking(),
+                    "tts_envelope": round(tts_manager.envelope(), 3),
                     "permission": permission_manager.active_permission_state(),
                 },
             )
@@ -488,12 +476,14 @@ class _Handler(BaseHTTPRequestHandler):
             speak = bool(data.get("speak", False))
             perm_gate = bool(data.get("permission_gate", False))
             perm_to = data.get("permission_timeout_sec")
+            tts_be = str(data.get("tts_backend") or "sapi")
             rec = start_streaming_run(
                 prompt,
                 with_screen=with_screen,
                 speak=speak,
                 permission_gate=perm_gate,
                 permission_timeout_sec=float(perm_to) if perm_to is not None else None,
+                tts_backend=tts_be,
             )
             self._send_json(202, {"ok": True, "run_id": rec.run_id})
             return
@@ -514,12 +504,14 @@ class _Handler(BaseHTTPRequestHandler):
             with_screen = bool(data.get("with_screen", False))
             speak = bool(data.get("speak", False))
             perm_gate = bool(data.get("permission_gate", False))
+            tts_be = str(data.get("tts_backend") or "sapi")
             try:
                 res = _run_agent_turn(
                     prompt,
                     with_screen=with_screen,
                     speak=speak,
                     permission_gate=perm_gate,
+                    tts_backend=tts_be,
                 )
                 self._send_json(200, res)
             except Exception as exc:
@@ -529,7 +521,12 @@ class _Handler(BaseHTTPRequestHandler):
 
         if path == "/speak":
             data = self._read_json()
-            _speak_async(str(data.get("text") or ""))
+            _speak_async(str(data.get("text") or ""), backend=str(data.get("tts_backend") or "sapi"))
+            self._send_json(200, {"ok": True})
+            return
+
+        if path == "/tts/stop":
+            tts_manager.stop()
             self._send_json(200, {"ok": True})
             return
 
