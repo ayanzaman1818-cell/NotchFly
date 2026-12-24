@@ -145,7 +145,11 @@ impl<M: Copy + PartialEq> MorphCoordinator<M> {
             1.0
         };
 
-        if p >= 0.995 {
+        if p >= 0.99
+            || (!self.use_fallback
+                && (cur_w - self.target_w).abs() < 0.25
+                && (cur_h - self.target_h).abs() < 0.25)
+        {
             self.active = false;
             self.prev_mode = None;
         }

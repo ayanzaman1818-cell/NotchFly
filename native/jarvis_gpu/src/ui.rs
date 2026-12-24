@@ -1924,7 +1924,7 @@ impl NotchUi {
             .rev()
             .find(|z| z.rect.contains(mx, my))
             .map(|z| z.rect);
-        if self.prefs.customization.micro_morphs {
+        let morph_weights = if self.prefs.customization.micro_morphs {
             self.press_tracker.step(
                 dt,
                 hovered_hit_rect,
@@ -1937,7 +1937,10 @@ impl NotchUi {
             self.voice_tab_state = self.voice_tab_tr.step(dt, anim_on);
             self.tools_tab_state = self.tools_tab_tr.step(dt, anim_on);
             self.settings_tab_state = self.settings_tab_tr.step(dt, anim_on);
-        }
+            Some(self.morph.step_and_evaluate(dt, self.cur_w, self.cur_h, anim_on))
+        } else {
+            None
+        };
 
         if just_clicked && self.dragging.is_none() && self.timer_drum_drag.is_none() {
             if let Some(hit) = self.hits.iter().rev().find(|z| z.rect.contains(mx, my)).cloned() {
@@ -2077,12 +2080,9 @@ impl NotchUi {
             };
             let content_alpha = raw_alpha * raw_alpha * (3.0 - 2.0 * raw_alpha);
 
-            if self.prefs.customization.micro_morphs {
+            if let Some(mw) = morph_weights {
                 // Workstream A2: Shape-synchronized choreographed morph (40% outgoing / 60% incoming),
                 // strictly clipped to current notch silhouette + tactile 0.975 press scale & hover lift!
-                let mw = self
-                    .morph
-                    .step_and_evaluate(dt, self.cur_w, self.cur_h, anim_on);
 
                 let tuck_fade = if self.target_h <= 1.0 {
                     content_alpha
