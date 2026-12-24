@@ -13,6 +13,7 @@ use jarvis_core::audio::{AudioOutputDevice, CoreAudioEngine};
 use jarvis_core::sysinfo::{send_media_action, SystemMetrics};
 use jarvis_core::BatteryInfo;
 
+use crate::activities::{ActivitiesSnapshot, ActivityKind};
 use crate::backend::{BackendBridge, BackendSnapshot};
 use crate::ffi::{rgba, with_alpha, AlignH, AlignV, GpuRenderer, Icon, Rect};
 use crate::local_ai::{self, AgentStreamEvent, LocalAiStatus};
@@ -127,6 +128,7 @@ pub enum UiAction {
     OpenReceiveQr,
     StartVoiceRecord(bool),
     StopVoiceRecord,
+    ActivityActionClick(String, String),
 }
 
 #[derive(Clone, Debug)]
@@ -237,6 +239,7 @@ pub(crate) enum HitKind {
     ToastDismiss,
     IncomingAnswer,
     IncomingDecline,
+    PluginActivityAction(String, String),
     // Spotlight item click
     SpotlightRun(usize),
 }
@@ -263,6 +266,8 @@ pub struct HardwareSnapshot {
     pub media: GsmtcSnapshot,
     pub lyrics: SyncedLyrics,
     pub voice_recording: bool,
+    pub dnd_active: bool,
+    pub activities: ActivitiesSnapshot,
 }
 
 #[derive(Clone, Debug)]
@@ -1620,7 +1625,7 @@ impl NotchUi {
             PanelMode::Voice => (544.0, 308.0),
             PanelMode::Spotlight => (548.0, 316.0),
             PanelMode::Settings => match self.settings_tab {
-                0 => (636.0, 444.0),
+                0 => (636.0, 448.0),
                 1 => (636.0, 434.0),
                 2 => (636.0, 368.0),
                 _ => (636.0, 364.0),
@@ -1665,7 +1670,7 @@ impl NotchUi {
                 CompactVisual::HudSlider => (212.0 * scale_w, (pill_h - 2.0).max(26.0)),
                 CompactVisual::LockKey => (104.0, 24.0),
                 CompactVisual::Otp => (260.0 * scale_w, pill_h),
-                CompactVisual::LiveActivity => (268.0 * scale_w, (pill_h - 2.0).max(26.0)),
+                CompactVisual::LiveActivity => (284.0 * scale_w, pill_h.max(28.0)),
                 CompactVisual::Toast => (436.0, 74.0),
                 CompactVisual::IncomingCall => (376.0, 66.0),
             },
@@ -1989,7 +1994,14 @@ impl NotchUi {
         if self.done_anim_started.is_some() {
             return CompactVisual::VoiceDone;
         }
-        if be.incoming_call.as_ref().map(|ic| ic.active).unwrap_or(false) {
+        // Workstream F: plugin `call` activity preempts everything
+        let plugin_call_top = hw
+            .activities
+            .top
+            .as_ref()
+            .map(|a| a.kind == ActivityKind::Call)
+            .unwrap_or(false);
+        if plugin_call_top || be.incoming_call.as_ref().map(|ic| ic.active).unwrap_or(false) {
             return CompactVisual::IncomingCall;
         }
         if self.voice_listening || hw.voice_recording || be.dictate.active || be.voice.recording {
@@ -2017,6 +2029,12 @@ impl NotchUi {
         }
         if !be.live_activities.is_empty() {
             return CompactVisual::LiveActivity;
+        }
+        // Workstream F: show highest-priority plugin activity (respecting Windows DND for non-critical priority < 90)
+        if let Some(ref top) = hw.activities.top {
+            if !hw.dnd_active || top.priority >= 90 {
+                return CompactVisual::LiveActivity;
+            }
         }
         if self.user_minimized || (self.prefs.customization.auto_hide_idle && !self.hovering_pill) {
             return CompactVisual::Tucked;
@@ -2340,6 +2358,7 @@ impl NotchUi {
                     6 => self.prefs.general.permission_gate = !self.prefs.general.permission_gate,
                     7 => self.prefs.general.neural_wake_word = !self.prefs.general.neural_wake_word,
                     8 => self.prefs.general.tts_barge_in = !self.prefs.general.tts_barge_in,
+                    9 => self.prefs.general.live_activities_api = !self.prefs.general.live_activities_api,
                     _ => {}
                 }
                 self.prefs.save();
@@ -2604,6 +2623,9 @@ impl NotchUi {
             HitKind::IncomingDecline => {
                 bridge.post_async("/incoming-call-action", serde_json::json!({ "action": "decline" }).to_string());
                 UiAction::None
+            }
+            HitKind::PluginActivityAction(act_id, action_id) => {
+                UiAction::ActivityActionClick(act_id, action_id)
             }
             HitKind::SpotlightRun(idx) => {
                 let cmds = [
@@ -3043,7 +3065,73 @@ impl NotchUi {
                 }
             }
             CompactVisual::LiveActivity => {
-                if let Some(la) = be.live_activities.first() {
+                if let Some(ref pa) = hw.activities.top {
+                    let act_col = pa.accent_rgba;
+                    gfx.draw_circle(left + 15.0, cy, 4.0, al(act_col), 0, 0.0);
+
+                    let extra_q = hw.activities.total_count.saturating_sub(1);
+                    let q_w = if extra_q > 0 { 38.0 } else { 0.0 };
+                    let right_text = if let Some(p) = pa.progress {
+                        format!("{}%", (p * 100.0).round() as i32)
+                    } else if !pa.subtitle.is_empty() {
+                        pa.subtitle.chars().take(12).collect()
+                    } else {
+                        String::new()
+                    };
+                    let rt_w = if right_text.is_empty() { 0.0 } else { 44.0 };
+                    let title_w = (w - 34.0 - rt_w - q_w).max(60.0);
+
+                    gfx.draw_text(
+                        Rect::new(left + 25.0, 0.0, title_w, h),
+                        &pa.title,
+                        11.5,
+                        600,
+                        al(COL_PRIMARY),
+                        AlignH::Left,
+                        AlignV::Center,
+                        FL_DISPLAY,
+                        -0.015,
+                    );
+                    if !right_text.is_empty() {
+                        gfx.draw_text(
+                            Rect::new(right - 12.0 - q_w - rt_w, 0.0, rt_w, h),
+                            &right_text,
+                            11.0,
+                            600,
+                            al(act_col),
+                            AlignH::Right,
+                            AlignV::Center,
+                            FL_DISPLAY | FL_TABULAR,
+                            -0.02,
+                        );
+                    }
+                    if extra_q > 0 {
+                        let bx = right - 10.0 - q_w;
+                        for (di, &dcol) in hw.activities.queued_accents.iter().take(2).enumerate() {
+                            gfx.draw_circle(bx + 6.0 + di as f32 * 6.5, cy, 2.2, al(dcol), 0, 0.0);
+                        }
+                        gfx.draw_text(
+                            Rect::new(bx + 18.0, 0.0, 22.0, h),
+                            &format!("+{extra_q}"),
+                            9.8,
+                            600,
+                            al(COL_MUTED),
+                            AlignH::Right,
+                            AlignV::Center,
+                            FL_TABULAR,
+                            0.0,
+                        );
+                    }
+                    if let Some(p) = pa.progress {
+                        gfx.draw_capsule_bar(
+                            Rect::new(left + 16.0, h - 3.5, (w - 32.0).max(20.0), 2.2),
+                            p,
+                            al(rgba(255, 255, 255, 24)),
+                            al(act_col),
+                            false,
+                        );
+                    }
+                } else if let Some(la) = be.live_activities.first() {
                     gfx.draw_circle(left + 16.0, cy, 3.4, al(accent), 0, 0.0);
                     gfx.draw_text(
                         Rect::new(left + 26.0, 0.0, w - 82.0, h),
@@ -3103,12 +3191,25 @@ impl NotchUi {
                 }
             }
             CompactVisual::IncomingCall => {
-                let caller = be
-                    .incoming_call
+                let plugin_call = hw
+                    .activities
+                    .top
                     .as_ref()
-                    .filter(|ic| !ic.caller.is_empty())
-                    .map(|ic| ic.caller.as_str())
-                    .unwrap_or("Incoming Call");
+                    .filter(|a| a.kind == ActivityKind::Call);
+                let (caller, subtitle) = if let Some(pc) = plugin_call {
+                    (
+                        pc.title.as_str(),
+                        if pc.subtitle.is_empty() { "incoming call" } else { pc.subtitle.as_str() },
+                    )
+                } else {
+                    let c = be
+                        .incoming_call
+                        .as_ref()
+                        .filter(|ic| !ic.caller.is_empty())
+                        .map(|ic| ic.caller.as_str())
+                        .unwrap_or("Incoming Call");
+                    (c, "incoming call")
+                };
                 let av = Rect::new(left + 14.0, cy - 19.0, 38.0, 38.0);
                 gfx.draw_circle(av.x + 19.0, av.y + 19.0, 19.0, al(with_alpha(accent, 0.28)), al(rgba(255, 255, 255, 45)), 1.0);
                 let init = caller.chars().next().unwrap_or('C').to_uppercase().to_string();
@@ -3126,7 +3227,7 @@ impl NotchUi {
                 );
                 gfx.draw_text(
                     Rect::new(left + 62.0, cy + 3.0, w - 160.0, 15.0),
-                    "incoming call",
+                    subtitle,
                     11.0,
                     500,
                     al(COL_MUTED),
@@ -3141,8 +3242,15 @@ impl NotchUi {
                 gfx.draw_icon(Icon::PhoneDecline, dec.x + 17.0, dec.y + 17.0, 15.0, al(COL_PRIMARY));
                 gfx.draw_circle(ans.x + 17.0, ans.y + 17.0, 17.0, al(COL_GREEN), 0, 0.0);
                 gfx.draw_icon(Icon::Phone, ans.x + 17.0, ans.y + 17.0, 14.0, al(COL_PRIMARY));
-                self.hits.push(HitZone { rect: dec, kind: HitKind::IncomingDecline });
-                self.hits.push(HitZone { rect: ans, kind: HitKind::IncomingAnswer });
+                if let Some(pc) = plugin_call {
+                    let dec_id = pc.actions.iter().find(|a| a.style == "danger").map(|a| a.id.clone()).unwrap_or_else(|| "decline".into());
+                    let ans_id = pc.actions.iter().find(|a| a.style == "primary").map(|a| a.id.clone()).unwrap_or_else(|| "accept".into());
+                    self.hits.push(HitZone { rect: dec, kind: HitKind::PluginActivityAction(pc.id.clone(), dec_id) });
+                    self.hits.push(HitZone { rect: ans, kind: HitKind::PluginActivityAction(pc.id.clone(), ans_id) });
+                } else {
+                    self.hits.push(HitZone { rect: dec, kind: HitKind::IncomingDecline });
+                    self.hits.push(HitZone { rect: ans, kind: HitKind::IncomingAnswer });
+                }
             }
         }
     }

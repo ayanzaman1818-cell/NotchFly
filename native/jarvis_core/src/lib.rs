@@ -305,6 +305,20 @@ pub fn is_fullscreen_with_policy(exclude_hwnd: isize, policy: &FullscreenPolicy)
     classify_fullscreen_probe(&probe, policy)
 }
 
+/// Return true if Windows Focus Assist / Do Not Disturb or busy presentation mode is active
+/// (`SHQueryUserNotificationState` != `QUNS_ACCEPTS_NOTIFICATIONS` (5)).
+pub fn is_windows_dnd_active() -> bool {
+    unsafe {
+        let mut quns: i32 = 5;
+        if SHQueryUserNotificationState(&mut quns) == 0 {
+            // QUNS_ACCEPTS_NOTIFICATIONS == 5; QUNS_QUIET_TIME == 6, QUNS_BUSY == 2, QUNS_PRESENTATION_MODE == 4
+            quns != 5
+        } else {
+            false
+        }
+    }
+}
+
 /// Read internet connectivity and summed non-loopback RX/TX byte counters (< 0.2ms).
 pub fn get_network_info() -> NetworkInfo {
     unsafe {

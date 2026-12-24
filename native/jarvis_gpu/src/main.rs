@@ -11,6 +11,7 @@
 #![cfg(windows)]
 #![windows_subsystem = "windows"]
 
+mod activities;
 mod backend;
 mod ffi;
 mod local_ai;
@@ -43,8 +44,8 @@ use jarvis_core::audio::{is_mic_capture_active, CoreAudioEngine, LoopbackSpectru
 use jarvis_core::sysinfo::{detect_call_app, play_wav_async, SystemMetrics, SystemMonitor};
 use jarvis_core::{
     get_battery_info, get_lock_keys_mask, get_network_info, is_fullscreen_with_policy,
-    is_primary_monitor_fullscreen, list_connected_bluetooth_devices, trim_process_working_set,
-    BatteryInfo, FullscreenPolicy,
+    is_primary_monitor_fullscreen, is_windows_dnd_active, list_connected_bluetooth_devices,
+    trim_process_working_set, BatteryInfo, FullscreenPolicy,
 };
 use windows_sys::Win32::Foundation::{BOOL, HGLOBAL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{
@@ -987,6 +988,7 @@ fn main() {
     let media_watcher = native_media::NativeMediaWatcher::start();
     let mut lyrics_watcher = native_lyrics::LyricsWatcher::new();
     let airdrop_server = native_airdrop::AirDropServer::start();
+    let activities_server = activities::LiveActivitiesServer::start(ui.prefs.general.live_activities_api);
     let mut voice_engine = native_voice::NativeVoiceEngine::new();
     let wake_listener = native_voice::NativeWakeListener::start(
         ui.prefs.general.wake_word,
@@ -1555,6 +1557,9 @@ fn main() {
             apply_overlay_styles(hwnd, want_ignore, want_allow_act, use_event_fs);
         }
 
+        // Sync Live Activities Plugin API enable flag
+        activities_server.set_enabled(ui.prefs.general.live_activities_api);
+
         let (time_str, time_short, date_str) = local_clock_strings(ui.prefs.customization.clock_24h);
         let mut hw_frame = hw_snap;
         hw_frame.monitor_index = mon_idx;
@@ -1567,6 +1572,8 @@ fn main() {
         lyrics_watcher.update_track(&hw_frame.media.song, &hw_frame.media.artist);
         hw_frame.lyrics = lyrics_watcher.snapshot();
         hw_frame.voice_recording = voice_engine.is_recording();
+        hw_frame.dnd_active = is_windows_dnd_active();
+        hw_frame.activities = activities_server.snapshot();
 
         // Passive fullscreen mode or settled tucked idle: zero render loop & zero GPU presents!
         let actively_anim = ui.is_actively_animating(&hw_frame, &be);
@@ -1681,6 +1688,9 @@ fn main() {
             }
             UiAction::StopVoiceRecord => {
                 voice_engine.stop_recording();
+            }
+            UiAction::ActivityActionClick(act_id, action_id) => {
+                activities_server.trigger_action(act_id, action_id);
             }
             _ => {}
         }

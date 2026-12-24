@@ -1,5 +1,16 @@
 # J.A.R.V.I.S. — Update Log & Release Notes
 
+## v3.6.0-dev (Workstream F) — Native Rust Live Activities Plugin API (`127.0.0.1:18766`) & CLI (2026-12-24)
+
+### Authenticated Plugin API, Priority Queue, Call Preemption & CLI (`native/jarvis_gpu/src/activities.rs`, `scripts/jarvis_activity.py`, `scripts/example_*.py`)
+- **Feature Flag:** Gated behind **Settings → General → Live Activities Plugin API** (`general.live_activities_api`, default `false` — returns `503` until enabled).
+- **Native Rust Loopback Server (`127.0.0.1:18766`):** Zero Python dependency, zero new crates. Enforces a per-install 32-hex bearer token persisted at `%APPDATA%\JARVIS-Notch\activity_token` (`401 Unauthorized` if missing/invalid), token-bucket rate limiting (30 req/s, burst 60), 64 KB max body, strict `v=1` schema validation, and localhost-only action webhooks.
+- **Notch Priority Queue & DND:** Highest-priority activity owns the collapsed pill with queued activity indicator dots + `+N` badge; `kind: "call"` preempts everything with Answer/Decline action callbacks; respects fullscreen/game mode and Windows Do Not Disturb (`SHQueryUserNotificationState`).
+- **CLI & Examples:** Added [scripts/jarvis_activity.py](file:///g:/jarvis/scripts/jarvis_activity.py) (`push`, `end`, `list`, `actions`), [scripts/example_build_progress.py](file:///g:/jarvis/scripts/example_build_progress.py), and [scripts/example_download_watcher.py](file:///g:/jarvis/scripts/example_download_watcher.py).
+- **Tests:** Added Rust unit tests in `activities.rs` + live HTTP integration tests verifying `401` on unauthenticated calls, malformed payload safety, 10 concurrent activities, call preemption, and TTL expiry.
+
+---
+
 ## v3.5.0-dev (Workstream E) — Natural Streaming TTS (`Kokoro-82M` ONNX) with Echo-Aware Barge-In & Orb Envelope (2026-12-24)
 
 ### Pluggable Streaming TTS, Zero-Click Chunking & Barge-In (`services/tts_engine.py`, `services/agent_bridge.py`, `native/jarvis_gpu/src/*`)
