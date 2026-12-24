@@ -1,5 +1,16 @@
 # J.A.R.V.I.S. — Update Log & Release Notes
 
+## v3.9.0-dev (Workstream A3) — Adaptive OKLCH Ambient Tint with WCAG 4.5:1 Contrast Guard & 500 ms Easing (2026-12-24)
+
+### Perceptual OKLCH Tinting & Contrast Safety (`native/jarvis_gpu/src/tint.rs`, `prefs.rs`, `ui.rs`, `ui_settings.rs`)
+- **Feature Flag:** Gated behind **Settings → Customize → Adaptive OKLCH Tint (WCAG)** (`customization.oklch_tint`, default `false`).
+- **OKLCH Chroma & Lightness Clamping:** Converts extracted album-art sRGB colors into Björn Ottosson's OKLCH perceptual space, capping chroma (`C <= 0.085`) and lightness (`L <= 0.25`) so ambient background mesh/card layers stay refined inside the dark-glass obsidian aesthetic even for neon covers.
+- **WCAG 4.5:1 Verification + Neutral Fallback:** Computes exact WCAG 2.1 contrast ratios for both primary (`#FFFFFF`) and secondary (`65% white`) text over the composited tinted surface, automatically falling back to neutral obsidian if contrast drops below `4.5:1`.
+- **500 ms Track-Change Easing:** `AdaptiveTintAnimator` eases tint transitions over ~500 ms (`tau = 0.165 s`) whenever tracks switch.
+- **Tests:** Added 3 Rust unit tests in `tint.rs` verifying neon OKLCH clamping + WCAG 4.5:1 guarantees, bright-surface neutral fallback, and 500 ms track-change easing.
+
+---
+
 ## v3.8.0-dev (Workstream A2) — Choreographed Morph Cross-Fades, Interruptible Tab Slides, Tactile Press Physics & Text Layout Cache (2026-12-24)
 
 ### Motion Choreography & GPU Text Cache (`native/jarvis_gpu/src/morph.rs`, `renderer.cpp`, `ffi.rs`, `ui.rs`, `ui_pages.rs`, `ui_settings.rs`)

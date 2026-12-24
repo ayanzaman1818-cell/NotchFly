@@ -26,6 +26,7 @@ mod notifications;
 mod orb;
 mod prefs;
 mod spring;
+mod tint;
 mod tray;
 mod ui;
 mod ui_pages;
