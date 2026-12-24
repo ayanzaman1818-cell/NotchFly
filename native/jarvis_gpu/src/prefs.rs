@@ -193,6 +193,7 @@ pub struct CustomizationPrefs {
     pub fullscreen_mode: FullscreenMode,
     pub fullscreen_allow_apps: Vec<String>,
     pub fullscreen_deny_apps: Vec<String>,
+    pub orb_v2: bool,
 }
 
 impl Default for CustomizationPrefs {
@@ -222,6 +223,7 @@ impl Default for CustomizationPrefs {
             fullscreen_mode: FullscreenMode::Hide,
             fullscreen_allow_apps: Vec::new(),
             fullscreen_deny_apps: Vec::new(),
+            orb_v2: false,
         }
     }
 }

@@ -1,5 +1,15 @@
 # J.A.R.V.I.S. — Update Log & Release Notes
 
+## v3.7.0-dev (Workstream A1) — Spring-Driven Living Agent Orb States (2026-12-24)
+
+### Continuous Layered Orb, Audio Envelope Follower & Reduced-Motion Support (`native/jarvis_gpu/src/orb.rs`, `renderer.cpp`)
+- **Feature Flag:** Gated behind **Settings → Customize → Living Orb v2 (Spring States)** (`customization.orb_v2`, default `false` — preserves legacy orb until enabled).
+- **Four Continuous Living States:** *Idle* (slow, near-static obsidian breathing), *Listening* (real 16 kHz multi-mic RMS → 30 ms attack / 200 ms release envelope follower → critically damped spring), *Thinking / Tool Running* (counter-rotating orbital telemetry pulse ring + indigo-violet hue shift), and *Speaking* (driven by live Kokoro/TTS output RMS envelope). All transitions ease continuously via critically damped springs with monotonic phase integration (zero hard switches, zero 144 Hz jitter).
+- **Zero Hidden Cost & Accessibility:** Skips all orb physics and frame ticks when hidden; respects Windows "Animation effects" off (`SPI_GETCLIENTAREAANIMATION`), reducing motion to smooth opacity/glow fades that settle to 0 FPS.
+- **Tests:** Added 4 Rust unit tests in `orb.rs` covering envelope attack/release smoothing, continuous monotonic transitions, zero hidden work, and reduced-motion settlement.
+
+---
+
 ## v3.6.0-dev (Workstream F) — Native Rust Live Activities Plugin API (`127.0.0.1:18766`) & CLI (2026-12-24)
 
 ### Authenticated Plugin API, Priority Queue, Call Preemption & CLI (`native/jarvis_gpu/src/activities.rs`, `scripts/jarvis_activity.py`, `scripts/example_*.py`)

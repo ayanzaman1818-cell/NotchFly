@@ -145,7 +145,11 @@ impl NotchUi {
                 } else {
                     (accent, COL_CYAN)
                 };
-                gfx.draw_voice_orb(orb_cx, orb_cy, 44.0, self.orb_phase, self.orb_energy, oa, ob, a);
+                if self.prefs.customization.orb_v2 {
+                    gfx.draw_voice_orb_v2(orb_cx, orb_cy, 44.0, self.orb_params, oa, ob, a);
+                } else {
+                    gfx.draw_voice_orb(orb_cx, orb_cy, 44.0, self.orb_phase, self.orb_energy, oa, ob, a);
+                }
                 let _ = t_sec;
                 self.hits.push(HitZone {
                     rect: Rect::new(orb_cx - 48.0, orb_cy - 48.0, 96.0, 96.0),

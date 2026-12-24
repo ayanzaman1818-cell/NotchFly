@@ -38,9 +38,13 @@ impl Spring {
     }
 
     pub fn step(&mut self, dt: f32) -> bool {
+        self.step_eps(dt, 0.04)
+    }
+
+    pub fn step_eps(&mut self, dt: f32, eps: f32) -> bool {
         let dt = dt.clamp(0.0005, 0.05);
         let d0 = self.value - self.target;
-        if d0.abs() < 0.04 && self.velocity.abs() < 0.04 {
+        if d0.abs() < eps && self.velocity.abs() < eps {
             self.value = self.target;
             self.velocity = 0.0;
             return false;
@@ -51,7 +55,7 @@ impl Spring {
         self.value = self.target + (d0 + c * dt) * e;
         self.velocity = (self.velocity - w * c * dt) * e;
 
-        if (self.value - self.target).abs() < 0.04 && self.velocity.abs() < 0.04 {
+        if (self.value - self.target).abs() < eps && self.velocity.abs() < eps {
             self.value = self.target;
             self.velocity = 0.0;
             false
@@ -61,6 +65,10 @@ impl Spring {
     }
 
     pub fn is_animating(&self) -> bool {
-        (self.value - self.target).abs() >= 0.04 || self.velocity.abs() >= 0.04
+        self.is_animating_eps(0.04)
+    }
+
+    pub fn is_animating_eps(&self, eps: f32) -> bool {
+        (self.value - self.target).abs() >= eps || self.velocity.abs() >= eps
     }
 }

@@ -206,6 +206,22 @@ extern "C" {
         color_b: u32,
         alpha: f32,
     );
+    fn jgpu_draw_voice_orb_v2(
+        ctx: *mut JarvisGpuRenderer,
+        cx: f32,
+        cy: f32,
+        radius: f32,
+        phase: f32,
+        radius_scale: f32,
+        glow: f32,
+        turbulence: f32,
+        hue_shift_deg: f32,
+        orbital_pulse: f32,
+        color_a: u32,
+        color_b: u32,
+        alpha: f32,
+        reduced_motion: i32,
+    );
     fn jgpu_draw_waveform(
         ctx: *mut JarvisGpuRenderer,
         x: f32,
@@ -780,6 +796,37 @@ impl GpuRenderer {
                 color_a,
                 color_b,
                 alpha,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_voice_orb_v2(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        radius: f32,
+        p: crate::orb::OrbFrameParams,
+        color_a: u32,
+        color_b: u32,
+        alpha: f32,
+    ) {
+        unsafe {
+            jgpu_draw_voice_orb_v2(
+                self.ptr.as_ptr(),
+                cx,
+                cy,
+                radius,
+                p.phase,
+                p.radius_scale,
+                p.glow,
+                p.turbulence,
+                p.hue_shift_deg,
+                p.orbital_pulse,
+                color_a,
+                color_b,
+                alpha,
+                i32::from(p.reduced_motion),
             );
         }
     }

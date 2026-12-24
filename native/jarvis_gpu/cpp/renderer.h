@@ -263,6 +263,24 @@ void jgpu_draw_voice_orb(
     float alpha
 );
 
+// Workstream A1: Spring-driven continuous living Voice Orb v2 (Idle, Listening, Thinking, Speaking).
+void jgpu_draw_voice_orb_v2(
+    JarvisGpuRenderer* ctx,
+    float cx,
+    float cy,
+    float radius,
+    float phase,
+    float radius_scale,
+    float glow,
+    float turbulence,
+    float hue_shift_deg,
+    float orbital_pulse,
+    uint32_t color_a,
+    uint32_t color_b,
+    float alpha,
+    int32_t reduced_motion
+);
+
 void jgpu_draw_waveform(
     JarvisGpuRenderer* ctx,
     float x,
