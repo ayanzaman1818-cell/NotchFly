@@ -491,6 +491,7 @@ pub struct GeneralPrefs {
     pub wake_patience: u32,
     pub tts_backend: TtsBackend,
     pub tts_barge_in: bool,
+    pub live_activities_api: bool,
 }
 
 impl Default for GeneralPrefs {
@@ -512,6 +513,7 @@ impl Default for GeneralPrefs {
             wake_patience: 2,
             tts_backend: TtsBackend::Sapi,
             tts_barge_in: false,
+            live_activities_api: false,
         }
     }
 }
@@ -617,7 +619,7 @@ impl NotchPrefs {
     pub fn load() -> Self {
         let p = prefs_path();
         let mut prefs = if let Ok(raw) = fs::read_to_string(&p) {
-            if let Ok(mut parsed) = serde_json::from_str::<NotchPrefs>(&raw) {
+            if let Ok(mut parsed) = serde_json::from_str::<NotchPrefs>(raw.trim_start_matches('\u{feff}')) {
                 // Migrate aggressive legacy 45s update polling to 30m
                 if parsed.updates.interval_sec == 45 {
                     parsed.updates.interval_sec = 1800;
