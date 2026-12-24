@@ -1,5 +1,16 @@
 # J.A.R.V.I.S. — Update Log & Release Notes
 
+## v3.2.0-dev (Workstream D) — Interactive Permission Gate Wiring & Tool Risk Classification (2026-12-24)
+
+### Tool Risk Tagging, Pause/Approve Gate & SQLite Audit Log (`tools/risk.py`, `services/permission_gate.py`, `brain/agent.py`, `services/agent_bridge.py`, `database/repository.py`, `native/jarvis_gpu/src/*`)
+- **Feature Flag:** Gated behind **Settings → General → Permission Gate (Safety)** (`general.permission_gate`, default `false` until enabled).
+- **99-Tool Risk Classification (`tools/risk.py`):** Tagged every registered tool as `safe`, `confirm`, or `block`. Mutating external actions (Gmail, Calendar, Drive, Composio mutations, file/note/expense deletions, PC kill/power/lock/download) default to `confirm`; `desktop_click` / `desktop_type` / `desktop_hotkey` dynamically escalate to `confirm` on configurable sensitive windows (checkout, email compose, banking, system settings) and `block` on password/credential prompts.
+- **Pause/Approve Gate & Timeout=Deny (`services/permission_gate.py`):** Pauses `brain/agent.py` before executing `confirm` tools, emits `approval_required` over SSE AND exposes active prompts on `GET /state`, waits up to 60s (defaulting to **deny** on timeout or cancel), and logs every decision (`approved`, `approved_session`, `denied`, `timeout`, `cancelled`, `blocked`) to SQLite `permission_decisions`.
+- **Notch Permission Gate UI & Voice Confirm:** Added expandable **Details** preview, optional **"Always allow this tool for this session"** toggle, keyboard shortcuts (`Enter`/`Y` approve, `Esc`/`N` cancel), and explicit voice confirmation (`"confirm"` / `"cancel"`, never auto-approved).
+- **Tests:** Added `tests/test_permission_gate.py` verifying all 99 risk classifications, context escalation, 16 `confirm` tool categories leaving 0 side effects on Cancel, timeout=deny, Approve, session-allow, `block`, and SQLite audit persistence.
+
+---
+
 ## v3.1.0-dev (Workstream C) — Real-Time Streaming Agent Feedback & Cooperative Stop/Cancel (2026-12-24)
 
 ### Streaming Agent SSE Protocol & Live Notch Tool Pills (`services/agent_bridge.py`, `services/tool_labels.py`, `brain/agent.py`, `native/jarvis_gpu/src/*`)

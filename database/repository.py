@@ -169,6 +169,18 @@ class DatabaseRepository:
                     detail TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS permission_decisions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL DEFAULT {default_owner},
+                    run_id TEXT NOT NULL DEFAULT '',
+                    tool TEXT NOT NULL,
+                    args_summary TEXT NOT NULL,
+                    risk_level TEXT NOT NULL DEFAULT 'confirm',
+                    decision TEXT NOT NULL,
+                    session_allow INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL
+                );
+
                 CREATE TABLE IF NOT EXISTS expenses (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     user_id INTEGER NOT NULL DEFAULT {default_owner},
@@ -318,6 +330,53 @@ class DatabaseRepository:
                 "INSERT INTO audit_log(user_id, created_at, event, detail) VALUES (?, ?, ?, ?)",
                 (uid, self.now().isoformat(), event[:80], safe_detail),
             )
+
+    def log_permission_decision(
+        self,
+        *,
+        tool: str,
+        args_summary: str,
+        risk_level: str,
+        decision: str,
+        run_id: str = "",
+        session_allow: bool = False,
+        user_id: int | None = None,
+    ) -> None:
+        uid = self._resolve_user_id(user_id)
+        safe_summary = config.redact_secrets(args_summary)[:1000]
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO permission_decisions(
+                    user_id, run_id, tool, args_summary, risk_level, decision, session_allow, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    uid,
+                    run_id[:64],
+                    tool[:80],
+                    safe_summary,
+                    risk_level[:24],
+                    decision[:32],
+                    1 if session_allow else 0,
+                    self.now().isoformat(),
+                ),
+            )
+
+    def list_permission_decisions(self, limit: int = 50, user_id: int | None = None) -> list[dict[str, Any]]:
+        uid = self._resolve_user_id(user_id)
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, run_id, tool, args_summary, risk_level, decision, session_allow, created_at
+                FROM permission_decisions
+                WHERE user_id = ?
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (uid, max(1, min(limit, 500))),
+            ).fetchall()
+        return [dict(r) for r in rows]
 
     def remember(
         self, fact: str, user_id: int | None = None, category: str = "general"
