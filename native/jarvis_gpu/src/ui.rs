@@ -17,6 +17,7 @@ use crate::activities::{ActivitiesSnapshot, ActivityKind};
 use crate::backend::{BackendBridge, BackendSnapshot};
 use crate::ffi::{rgba, with_alpha, AlignH, AlignV, GpuRenderer, Icon, Rect};
 use crate::local_ai::{self, AgentStreamEvent, LocalAiStatus};
+use crate::morph::{MorphCoordinator, PressTracker, TabRenderState, TabTransition};
 use crate::native_airdrop::QrCard;
 use crate::native_cmds::{try_execute_fast, FastCmdResult, LocalFocusTimer};
 use crate::native_lyrics::SyncedLyrics;
@@ -423,6 +424,14 @@ pub struct NotchUi {
     pub orb_phase: f32,
     pub orb_anim: OrbAnimator,
     pub orb_params: OrbFrameParams,
+    pub morph: MorphCoordinator<PanelMode>,
+    pub voice_tab_tr: TabTransition,
+    pub tools_tab_tr: TabTransition,
+    pub settings_tab_tr: TabTransition,
+    pub(crate) voice_tab_state: TabRenderState,
+    pub(crate) tools_tab_state: TabRenderState,
+    pub(crate) settings_tab_state: TabRenderState,
+    pub press_tracker: PressTracker,
     pub alb_c1: u32,
     pub alb_c2: u32,
     pub has_alb_palette: bool,
@@ -555,6 +564,14 @@ impl NotchUi {
             orb_phase: 0.0,
             orb_anim: OrbAnimator::new(),
             orb_params: OrbAnimator::new().current_params(false),
+            morph: MorphCoordinator::new(PanelMode::Compact),
+            voice_tab_tr: TabTransition::new(1),
+            tools_tab_tr: TabTransition::new(0),
+            settings_tab_tr: TabTransition::new(0),
+            voice_tab_state: TabTransition::new(1).step(0.016, true),
+            tools_tab_state: TabTransition::new(0).step(0.016, true),
+            settings_tab_state: TabTransition::new(0).step(0.016, true),
+            press_tracker: PressTracker::new(),
             alb_c1: COL_BLUE,
             alb_c2: COL_VIOLET,
             has_alb_palette: false,
@@ -1155,10 +1172,17 @@ impl NotchUi {
         } else {
             orb_visible
         };
+        let micro_anim = self.prefs.customization.micro_morphs
+            && (self.morph.is_animating()
+                || self.voice_tab_tr.is_animating()
+                || self.tools_tab_tr.is_animating()
+                || self.settings_tab_tr.is_animating()
+                || self.press_tracker.is_animating());
         settling
             || media_playing
             || voice_live
             || orb_animating
+            || micro_anim
             || self.done_anim_started.is_some()
             || self.ai_busy
             || self.dragging.is_some()
@@ -1847,6 +1871,27 @@ impl NotchUi {
         }
 
         // 11. Handle clicks & right-clicks against previous frame's hit zones
+        let hovered_hit_rect = self
+            .hits
+            .iter()
+            .rev()
+            .find(|z| z.rect.contains(mx, my))
+            .map(|z| z.rect);
+        if self.prefs.customization.micro_morphs {
+            self.press_tracker.step(
+                dt,
+                hovered_hit_rect,
+                lbtn,
+                just_clicked,
+                hw.windows_animations,
+            );
+            self.morph
+                .sync_mode(self.mode, self.cur_w, self.cur_h, self.target_w, self.target_h);
+            self.voice_tab_state = self.voice_tab_tr.step(dt, hw.windows_animations);
+            self.tools_tab_state = self.tools_tab_tr.step(dt, hw.windows_animations);
+            self.settings_tab_state = self.settings_tab_tr.step(dt, hw.windows_animations);
+        }
+
         if just_clicked && self.dragging.is_none() && self.timer_drum_drag.is_none() {
             if let Some(hit) = self.hits.iter().rev().find(|z| z.rect.contains(mx, my)).cloned() {
                 action = self.handle_hit(hit.kind, mx, my, bridge, hw, audio);
@@ -1958,32 +2003,54 @@ impl NotchUi {
             };
             let content_alpha = raw_alpha * raw_alpha * (3.0 - 2.0 * raw_alpha);
 
-            if content_alpha > 0.02 {
-                match self.mode {
-                    PanelMode::Compact => {
-                        let draw_vis = if compact_visual == CompactVisual::Tucked {
-                            self.last_compact_visual
-                        } else {
-                            compact_visual
-                        };
-                        self.draw_compact_pill(
-                            gfx,
-                            draw_vis,
-                            content_alpha,
-                            hw,
-                            be,
-                            timer_active,
-                            &timer_fmt,
-                            timer_frac,
-                            t_sec,
-                            mx,
-                            my,
-                        );
+            if self.prefs.customization.micro_morphs {
+                // Workstream A2: Shape-synchronized choreographed morph (40% outgoing / 60% incoming),
+                // strictly clipped to current notch silhouette + tactile 0.975 press scale & hover lift!
+                let mw = self
+                    .morph
+                    .step_and_evaluate(dt, self.cur_w, self.cur_h, hw.windows_animations);
+
+                let tuck_fade = if self.target_h <= 1.0 {
+                    content_alpha
+                } else {
+                    1.0
+                };
+
+                if mw.active {
+                    if let Some(prev_m) = self.morph.prev_mode {
+                        let out_a = (mw.outgoing_alpha * tuck_fade).clamp(0.0, 1.0);
+                        if out_a > 0.02 {
+                            let hits_before = self.hits.len();
+                            gfx.set_press_scope(None);
+                            gfx.push_transform(0.0, 0.0, mw.outgoing_scale, mw.outgoing_scale, cx, self.cur_h * 0.5);
+                            self.render_panel_mode(
+                                prev_m,
+                                gfx,
+                                compact_visual,
+                                out_a,
+                                hw,
+                                be,
+                                local_ai,
+                                timer_active,
+                                &timer_fmt,
+                                timer_frac,
+                                t_sec,
+                                -9999.0,
+                                -9999.0,
+                            );
+                            gfx.pop_transform();
+                            self.hits.truncate(hits_before);
+                        }
                     }
-                    PanelMode::Hud => {
-                        self.draw_expanded_hud(
+                    let in_a = (mw.incoming_alpha * tuck_fade).clamp(0.0, 1.0);
+                    if in_a > 0.02 {
+                        gfx.set_press_scope(self.press_tracker.active_press());
+                        gfx.push_transform(0.0, 0.0, mw.incoming_scale, mw.incoming_scale, cx, self.cur_h * 0.5);
+                        self.render_panel_mode(
+                            self.mode,
                             gfx,
-                            content_alpha,
+                            compact_visual,
+                            in_a,
                             hw,
                             be,
                             local_ai,
@@ -1994,17 +2061,58 @@ impl NotchUi {
                             mx,
                             my,
                         );
+                        gfx.pop_transform();
+                        gfx.set_press_scope(None);
                     }
-                    PanelMode::Dropzone => self.draw_dropzone(gfx, content_alpha, mx, my),
-                    PanelMode::Permission => self.draw_permission_gate(gfx, content_alpha, mx, my),
-                    PanelMode::Settings => self.draw_settings_studio(gfx, content_alpha, mx, my),
-                    PanelMode::Voice => self.draw_voice_studio(gfx, content_alpha, t_sec, mx, my),
-                    PanelMode::Chat => self.draw_chat_page(gfx, content_alpha, local_ai, mx, my),
-                    PanelMode::Tools => self.draw_tools_page(gfx, content_alpha, mx, my),
-                    PanelMode::Spotlight => self.draw_spotlight_page(gfx, content_alpha, mx, my),
-                    PanelMode::Lyrics => self.draw_lyrics_page(gfx, content_alpha, hw, be, mx, my),
-                    PanelMode::Weather => self.draw_weather_page(gfx, content_alpha, hw, mx, my),
+                } else if content_alpha > 0.02 {
+                    gfx.set_press_scope(self.press_tracker.active_press());
+                    self.render_panel_mode(
+                        self.mode,
+                        gfx,
+                        compact_visual,
+                        content_alpha,
+                        hw,
+                        be,
+                        local_ai,
+                        timer_active,
+                        &timer_fmt,
+                        timer_frac,
+                        t_sec,
+                        mx,
+                        my,
+                    );
+                    gfx.set_press_scope(None);
                 }
+
+                // Subtle hover brightness lift sheen (zero scale jump!) on hovered interactive control
+                if let Some((hr, ha)) = self.press_tracker.active_hover() {
+                    if hr.w <= 340.0 && hr.h <= 72.0 {
+                        let rr = (hr.h * 0.35).min(12.0);
+                        gfx.draw_rounded_rect(
+                            hr,
+                            rr,
+                            rgba(255, 255, 255, (9.0 * ha * content_alpha).round() as u8),
+                            rgba(255, 255, 255, (18.0 * ha * content_alpha).round() as u8),
+                            0.75,
+                        );
+                    }
+                }
+            } else if content_alpha > 0.02 {
+                self.render_panel_mode(
+                    self.mode,
+                    gfx,
+                    compact_visual,
+                    content_alpha,
+                    hw,
+                    be,
+                    local_ai,
+                    timer_active,
+                    &timer_fmt,
+                    timer_frac,
+                    t_sec,
+                    mx,
+                    my,
+                );
             }
 
             gfx.pop_clip();
@@ -2017,6 +2125,71 @@ impl NotchUi {
             }
         }
         action
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_panel_mode(
+        &mut self,
+        mode: PanelMode,
+        gfx: &mut GpuRenderer,
+        compact_visual: CompactVisual,
+        content_alpha: f32,
+        hw: &HardwareSnapshot,
+        be: &BackendSnapshot,
+        local_ai: &LocalAiStatus,
+        timer_active: bool,
+        timer_fmt: &str,
+        timer_frac: f32,
+        t_sec: f32,
+        mx: f32,
+        my: f32,
+    ) {
+        match mode {
+            PanelMode::Compact => {
+                let draw_vis = if compact_visual == CompactVisual::Tucked {
+                    self.last_compact_visual
+                } else {
+                    compact_visual
+                };
+                self.draw_compact_pill(
+                    gfx,
+                    draw_vis,
+                    content_alpha,
+                    hw,
+                    be,
+                    timer_active,
+                    timer_fmt,
+                    timer_frac,
+                    t_sec,
+                    mx,
+                    my,
+                );
+            }
+            PanelMode::Hud => {
+                self.draw_expanded_hud(
+                    gfx,
+                    content_alpha,
+                    hw,
+                    be,
+                    local_ai,
+                    timer_active,
+                    timer_fmt,
+                    timer_frac,
+                    t_sec,
+                    mx,
+                    my,
+                );
+            }
+            PanelMode::Dropzone => self.draw_dropzone(gfx, content_alpha, mx, my),
+            PanelMode::Permission => self.draw_permission_gate(gfx, content_alpha, mx, my),
+            PanelMode::Settings => self.draw_settings_studio(gfx, content_alpha, mx, my),
+            PanelMode::Voice => self.draw_voice_studio(gfx, content_alpha, t_sec, mx, my),
+            PanelMode::Chat => self.draw_chat_page(gfx, content_alpha, local_ai, mx, my),
+            PanelMode::Tools => self.draw_tools_page(gfx, content_alpha, mx, my),
+            PanelMode::Spotlight => self.draw_spotlight_page(gfx, content_alpha, mx, my),
+            PanelMode::Lyrics => self.draw_lyrics_page(gfx, content_alpha, hw, be, mx, my),
+            PanelMode::Weather => self.draw_weather_page(gfx, content_alpha, hw, mx, my),
+        }
     }
 
     fn resolve_compact_visual(
@@ -2370,7 +2543,9 @@ impl NotchUi {
                 UiAction::None
             }
             HitKind::SettingsTab(t) => {
-                self.settings_tab = t.min(3);
+                let next = t.min(3);
+                self.settings_tab_tr.switch_to(next, 56.0);
+                self.settings_tab = next;
                 self.active_input = ActiveInput::None;
                 self.recording_kb = None;
                 UiAction::None
@@ -2473,6 +2648,7 @@ impl NotchUi {
                     6 => c.sound_effects = !c.sound_effects,
                     7 => c.win_event_fullscreen = !c.win_event_fullscreen,
                     8 => c.orb_v2 = !c.orb_v2,
+                    9 => c.micro_morphs = !c.micro_morphs,
                     _ => {}
                 }
                 self.prefs.save();
@@ -2520,7 +2696,9 @@ impl NotchUi {
                 UiAction::OpenUrl("https://github.com/ayanzaman1818-cell/The-J.A.R.V.I.S-Notch/releases")
             }
             HitKind::VoiceTab(t) => {
-                self.voice_tab = t.min(2);
+                let next = t.min(2);
+                self.voice_tab_tr.switch_to(next, 52.0);
+                self.voice_tab = next;
                 UiAction::None
             }
             HitKind::ToggleVoiceOrb => {
@@ -2584,7 +2762,9 @@ impl NotchUi {
                 UiAction::None
             }
             HitKind::ToolsTab(t) => {
-                self.tools_tab = t.min(2);
+                let next = t.min(2);
+                self.tools_tab_tr.switch_to(next, 52.0);
+                self.tools_tab = next;
                 self.active_input = ActiveInput::None;
                 UiAction::None
             }

@@ -71,6 +71,45 @@ struct TextFormatKeyHash {
     }
 };
 
+// Workstream A2: Cached DirectWrite IDWriteTextLayout key (avoids per-frame re-layout during morphs/slides).
+struct TextLayoutKey {
+    std::wstring text;
+    uint32_t w_half;
+    uint32_t h_half;
+    uint32_t size_tenths;
+    int32_t weight;
+    int32_t align_h;
+    int32_t align_v;
+    int32_t display_font;
+    int32_t tabular_nums;
+    int32_t tracking_milli;
+
+    bool operator==(const TextLayoutKey& o) const {
+        return w_half == o.w_half && h_half == o.h_half &&
+               size_tenths == o.size_tenths && weight == o.weight &&
+               align_h == o.align_h && align_v == o.align_v &&
+               display_font == o.display_font && tabular_nums == o.tabular_nums &&
+               tracking_milli == o.tracking_milli && text == o.text;
+    }
+};
+
+struct TextLayoutKeyHash {
+    size_t operator()(const TextLayoutKey& k) const noexcept {
+        size_t h = std::hash<std::wstring>{}(k.text);
+        h ^= static_cast<size_t>(k.w_half) * 2654435761u;
+        h ^= (static_cast<size_t>(k.h_half) << 7) ^ (static_cast<size_t>(k.size_tenths) << 13);
+        h ^= (static_cast<size_t>(k.weight) << 3) ^ (static_cast<size_t>(k.align_h) << 11);
+        h ^= (static_cast<size_t>(k.align_v) << 15) ^ (static_cast<size_t>(k.display_font) << 19);
+        h ^= (static_cast<size_t>(k.tabular_nums) << 21) ^ (static_cast<size_t>(k.tracking_milli) * 40503u);
+        return h;
+    }
+};
+
+struct TextLayoutEntry {
+    ComPtr<IDWriteTextLayout> layout;
+    uint64_t last_used = 0;
+};
+
 bool font_exists_in(IDWriteFontCollection* col, const wchar_t* family) {
     if (!col) return false;
     UINT32 idx = 0;
@@ -217,6 +256,9 @@ struct JarvisGpuRenderer {
     bool use_custom_text = false;
 
     std::unordered_map<TextFormatKey, ComPtr<IDWriteTextFormat>, TextFormatKeyHash> format_cache;
+    std::unordered_map<TextLayoutKey, TextLayoutEntry, TextLayoutKeyHash> layout_cache;
+    uint64_t layout_clock = 0;
+    std::vector<D2D1_MATRIX_3X2_F> xf_stack;
 
     bool init_factories() {
         HRESULT hr = OleInitialize(nullptr);
@@ -752,6 +794,7 @@ void jgpu_destroy(JarvisGpuRenderer* ctx) {
         RevokeDragDrop(ctx->hwnd);
         ctx->drop_registered = false;
     }
+    ctx->layout_cache.clear();
     ctx->format_cache.clear();
     ctx->release_device_resources();
     ctx->round_stroke.Reset();
@@ -780,7 +823,8 @@ int32_t jgpu_resize(JarvisGpuRenderer* ctx, uint32_t width_dip, uint32_t height_
 
     ctx->target_bitmap.Reset();
     ctx->d2d_ctx->SetTarget(nullptr);
-    // Clear cached DirectWrite formats so text re-rasterizes cleanly at the new monitor DPI
+    // Clear cached DirectWrite formats & layouts so text re-rasterizes cleanly at the new monitor DPI
+    ctx->layout_cache.clear();
     ctx->format_cache.clear();
 
     uint32_t px_w = std::max<uint32_t>(16, static_cast<uint32_t>(std::lround(width_dip * ctx->dpi_scale)));
@@ -801,6 +845,7 @@ int32_t jgpu_resize(JarvisGpuRenderer* ctx, uint32_t width_dip, uint32_t height_
 
 int32_t jgpu_begin_frame(JarvisGpuRenderer* ctx) {
     if (!ctx || !ctx->d2d_ctx) return 0;
+    ctx->xf_stack.clear();
     ctx->d2d_ctx->BeginDraw();
     ctx->d2d_ctx->SetTransform(D2D1::Matrix3x2F::Identity());
     ctx->d2d_ctx->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
@@ -920,6 +965,32 @@ void jgpu_push_rounded_clip(JarvisGpuRenderer* ctx, float x, float y, float w, f
 void jgpu_pop_clip(JarvisGpuRenderer* ctx) {
     if (!ctx || !ctx->in_frame) return;
     ctx->d2d_ctx->PopLayer();
+}
+
+void jgpu_push_transform(
+    JarvisGpuRenderer* ctx,
+    float tx,
+    float ty,
+    float sx,
+    float sy,
+    float pivot_x,
+    float pivot_y
+) {
+    if (!ctx || !ctx->in_frame) return;
+    D2D1_MATRIX_3X2_F prev;
+    ctx->d2d_ctx->GetTransform(&prev);
+    ctx->xf_stack.push_back(prev);
+    D2D1_MATRIX_3X2_F local =
+        D2D1::Matrix3x2F::Scale(sx, sy, D2D1::Point2F(pivot_x, pivot_y)) *
+        D2D1::Matrix3x2F::Translation(tx, ty);
+    ctx->d2d_ctx->SetTransform(local * prev);
+}
+
+void jgpu_pop_transform(JarvisGpuRenderer* ctx) {
+    if (!ctx || !ctx->in_frame || ctx->xf_stack.empty()) return;
+    D2D1_MATRIX_3X2_F prev = ctx->xf_stack.back();
+    ctx->xf_stack.pop_back();
+    ctx->d2d_ctx->SetTransform(prev);
 }
 
 void jgpu_draw_rounded_rect(
@@ -1367,7 +1438,67 @@ void jgpu_draw_text(
 
     ctx->solid_brush->SetColor(unpack_rgba(rgba));
 
-    // Use IDWriteTextLayout1 when tabular figures or Apple tight tracking (-0.02em) is requested
+    // Workstream A2: Reuse cached IDWriteTextLayout across frames & morph transitions (bounded 256-entry LRU)
+    if (len <= 256) {
+        TextLayoutKey key;
+        key.text.assign(reinterpret_cast<const wchar_t*>(utf16), len);
+        key.w_half = static_cast<uint32_t>(std::max(1.0f, std::round(w * 2.0f)));
+        key.h_half = static_cast<uint32_t>(std::max(1.0f, std::round(h * 2.0f)));
+        key.size_tenths = static_cast<uint32_t>(std::max(1.0f, std::round(font_size * 10.0f)));
+        key.weight = weight;
+        key.align_h = align_h;
+        key.align_v = align_v;
+        key.display_font = display_font;
+        key.tabular_nums = tabular_nums;
+        key.tracking_milli = static_cast<int32_t>(std::round(tracking_em * 1000.0f));
+
+        ctx->layout_clock++;
+        auto it = ctx->layout_cache.find(key);
+        IDWriteTextLayout* cached = nullptr;
+        if (it != ctx->layout_cache.end()) {
+            it->second.last_used = ctx->layout_clock;
+            cached = it->second.layout.Get();
+        } else {
+            if (ctx->layout_cache.size() >= 256) {
+                auto oldest = ctx->layout_cache.begin();
+                for (auto cur = ctx->layout_cache.begin(); cur != ctx->layout_cache.end(); ++cur) {
+                    if (cur->second.last_used < oldest->second.last_used) {
+                        oldest = cur;
+                    }
+                }
+                ctx->layout_cache.erase(oldest);
+            }
+            ComPtr<IDWriteTextLayout> layout;
+            if (SUCCEEDED(ctx->dwrite_factory->CreateTextLayout(
+                reinterpret_cast<const WCHAR*>(utf16), len, fmt, w, h, &layout
+            ))) {
+                DWRITE_TEXT_RANGE range = { 0, len };
+                if (tabular_nums && ctx->tnum_typography) {
+                    layout->SetTypography(ctx->tnum_typography.Get(), range);
+                }
+                if (std::abs(tracking_em) > 0.001f) {
+                    ComPtr<IDWriteTextLayout1> layout1;
+                    if (SUCCEEDED(layout.As(&layout1))) {
+                        float track_dip = font_size * tracking_em;
+                        layout1->SetCharacterSpacing(0.0f, track_dip, 0.0f, range);
+                    }
+                }
+                cached = layout.Get();
+                ctx->layout_cache.emplace(std::move(key), TextLayoutEntry{ std::move(layout), ctx->layout_clock });
+            }
+        }
+        if (cached) {
+            ctx->d2d_ctx->DrawTextLayout(
+                D2D1::Point2F(x, y),
+                cached,
+                ctx->solid_brush.Get(),
+                D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT
+            );
+            return;
+        }
+    }
+
+    // Fallback for very long multi-paragraph strings (>256 chars)
     if (tabular_nums || std::abs(tracking_em) > 0.001f) {
         ComPtr<IDWriteTextLayout> layout;
         if (SUCCEEDED(ctx->dwrite_factory->CreateTextLayout(

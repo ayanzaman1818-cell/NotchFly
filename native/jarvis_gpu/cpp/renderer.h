@@ -67,6 +67,19 @@ void jgpu_push_rounded_clip(
 
 void jgpu_pop_clip(JarvisGpuRenderer* ctx);
 
+// Workstream A2: Nested GPU 2D transform stack (translation + pivot scale for morphs, tab slides & press states).
+void jgpu_push_transform(
+    JarvisGpuRenderer* ctx,
+    float tx,
+    float ty,
+    float sx,
+    float sy,
+    float pivot_x,
+    float pivot_y
+);
+
+void jgpu_pop_transform(JarvisGpuRenderer* ctx);
+
 void jgpu_draw_rounded_rect(
     JarvisGpuRenderer* ctx,
     float x,

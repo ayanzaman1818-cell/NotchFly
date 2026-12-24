@@ -24,9 +24,7 @@ impl NotchUi {
         let left = cx - w * 0.5;
         let right = cx + w * 0.5;
         let pad = 12.0;
-        let card_bg = self.prefs.customization.card_col();
         let top_hl = self.prefs.customization.top_highlight_col();
-        let accent = self.prefs.customization.accent_col();
         let al = move |c: u32| with_alpha(c, a);
 
         self.draw_home_pill(gfx, left + pad, pad, a, mx, my);
@@ -52,7 +50,38 @@ impl NotchUi {
 
         let body = Rect::new(left + pad, 48.0, w - pad * 2.0, h - 60.0);
 
-        match self.voice_tab {
+        if self.prefs.customization.micro_morphs && self.voice_tab_state.animating {
+            let ts = self.voice_tab_state;
+            gfx.push_rounded_clip(body, 0.0);
+            if let Some(prev_t) = ts.outgoing_tab {
+                let oa = a * ts.outgoing_alpha;
+                if oa > 0.02 {
+                    let hits_before = self.hits.len();
+                    gfx.push_transform(ts.outgoing_dx, 0.0, 1.0, 1.0, cx, body.y + body.h * 0.5);
+                    self.draw_voice_tab_body(prev_t, gfx, body, oa, t_sec, -9999.0, -9999.0);
+                    gfx.pop_transform();
+                    self.hits.truncate(hits_before);
+                }
+            }
+            let ia = a * ts.incoming_alpha;
+            if ia > 0.02 {
+                gfx.push_transform(ts.incoming_dx, 0.0, 1.0, 1.0, cx, body.y + body.h * 0.5);
+                self.draw_voice_tab_body(self.voice_tab, gfx, body, ia, t_sec, mx, my);
+                gfx.pop_transform();
+            }
+            gfx.pop_clip();
+        } else {
+            self.draw_voice_tab_body(self.voice_tab, gfx, body, a, t_sec, mx, my);
+        }
+    }
+
+    fn draw_voice_tab_body(&mut self, tab: usize, gfx: &mut GpuRenderer, body: Rect, a: f32, t_sec: f32, mx: f32, my: f32) {
+        let card_bg = self.prefs.customization.card_col();
+        let top_hl = self.prefs.customization.top_highlight_col();
+        let accent = self.prefs.customization.accent_col();
+        let al = move |c: u32| with_alpha(c, a);
+
+        match tab {
             0 => {
                 // Dictate Hero Card
                 let hero = Rect::new(body.x, body.y, body.w, 84.0);
@@ -536,9 +565,7 @@ impl NotchUi {
         let left = cx - w * 0.5;
         let right = cx + w * 0.5;
         let pad = 12.0;
-        let card_bg = self.prefs.customization.card_col();
         let top_hl = self.prefs.customization.top_highlight_col();
-        let accent = self.prefs.customization.accent_col();
         let al = move |c: u32| with_alpha(c, a);
 
         self.draw_home_pill(gfx, left + pad, pad, a, mx, my);
@@ -578,7 +605,37 @@ impl NotchUi {
         self.draw_close_circle(gfx, right - pad - 26.0, pad, a, mx, my);
 
         let body = Rect::new(left + pad, 48.0, w - pad * 2.0, h - 60.0);
-        match self.tools_tab {
+        if self.prefs.customization.micro_morphs && self.tools_tab_state.animating {
+            let ts = self.tools_tab_state;
+            gfx.push_rounded_clip(body, 0.0);
+            if let Some(prev_t) = ts.outgoing_tab {
+                let oa = a * ts.outgoing_alpha;
+                if oa > 0.02 {
+                    let hits_before = self.hits.len();
+                    gfx.push_transform(ts.outgoing_dx, 0.0, 1.0, 1.0, cx, body.y + body.h * 0.5);
+                    self.draw_tools_tab_body(prev_t, gfx, cx, body, oa, -9999.0, -9999.0);
+                    gfx.pop_transform();
+                    self.hits.truncate(hits_before);
+                }
+            }
+            let ia = a * ts.incoming_alpha;
+            if ia > 0.02 {
+                gfx.push_transform(ts.incoming_dx, 0.0, 1.0, 1.0, cx, body.y + body.h * 0.5);
+                self.draw_tools_tab_body(self.tools_tab, gfx, cx, body, ia, mx, my);
+                gfx.pop_transform();
+            }
+            gfx.pop_clip();
+        } else {
+            self.draw_tools_tab_body(self.tools_tab, gfx, cx, body, a, mx, my);
+        }
+    }
+
+    fn draw_tools_tab_body(&mut self, tab: usize, gfx: &mut GpuRenderer, cx: f32, body: Rect, a: f32, mx: f32, my: f32) {
+        let card_bg = self.prefs.customization.card_col();
+        let top_hl = self.prefs.customization.top_highlight_col();
+        let accent = self.prefs.customization.accent_col();
+        let al = move |c: u32| with_alpha(c, a);
+        match tab {
             0 => {
                 let drop = Rect::new(body.x, body.y, body.w, body.h);
                 gfx.draw_dashed_rounded_rect(drop, 16.0, al(card_bg), al(rgba(255, 255, 255, 24)), 1.4);

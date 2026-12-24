@@ -41,6 +41,16 @@ extern "C" {
     fn jgpu_push_notch_clip(ctx: *mut JarvisGpuRenderer, cx: f32, w: f32, h: f32, corner_r: f32, ear_r: f32);
     fn jgpu_push_rounded_clip(ctx: *mut JarvisGpuRenderer, x: f32, y: f32, w: f32, h: f32, r: f32);
     fn jgpu_pop_clip(ctx: *mut JarvisGpuRenderer);
+    fn jgpu_push_transform(
+        ctx: *mut JarvisGpuRenderer,
+        tx: f32,
+        ty: f32,
+        sx: f32,
+        sy: f32,
+        pivot_x: f32,
+        pivot_y: f32,
+    );
+    fn jgpu_pop_transform(ctx: *mut JarvisGpuRenderer);
     fn jgpu_draw_rounded_rect(
         ctx: *mut JarvisGpuRenderer,
         x: f32,
@@ -261,6 +271,13 @@ impl Rect {
     pub fn contains(&self, px: f32, py: f32) -> bool {
         px >= self.x && px <= self.x + self.w && py >= self.y && py <= self.y + self.h
     }
+
+    pub fn contains_rect(&self, inner: Rect, tol: f32) -> bool {
+        inner.x >= self.x - tol
+            && inner.y >= self.y - tol
+            && inner.x + inner.w <= self.x + self.w + tol
+            && inner.y + inner.h <= self.y + self.h + tol
+    }
 }
 
 #[inline]
@@ -358,6 +375,7 @@ pub enum Icon {
 pub struct GpuRenderer {
     ptr: NonNull<JarvisGpuRenderer>,
     utf16_scratch: Vec<u16>,
+    press_scope: Option<(Rect, f32)>,
 }
 
 impl GpuRenderer {
@@ -366,7 +384,36 @@ impl GpuRenderer {
         NonNull::new(raw).map(|ptr| Self {
             ptr,
             utf16_scratch: Vec::with_capacity(256),
+            press_scope: None,
         })
+    }
+
+    /// Workstream A2: Active tactile press scope `(rect, scale)` applied transparently to any
+    /// draw primitive contained inside the pressed interactive control.
+    pub fn set_press_scope(&mut self, scope: Option<(Rect, f32)>) {
+        self.press_scope = scope;
+    }
+
+    #[inline]
+    fn maybe_push_press_rect(&mut self, r: Rect) -> bool {
+        if let Some((pr, sc)) = self.press_scope {
+            if pr.contains_rect(r, 2.5) {
+                self.push_transform(0.0, 0.0, sc, sc, pr.x + pr.w * 0.5, pr.y + pr.h * 0.5);
+                return true;
+            }
+        }
+        false
+    }
+
+    #[inline]
+    fn maybe_push_press_point(&mut self, cx: f32, cy: f32) -> bool {
+        if let Some((pr, sc)) = self.press_scope {
+            if pr.contains(cx, cy) {
+                self.push_transform(0.0, 0.0, sc, sc, pr.x + pr.w * 0.5, pr.y + pr.h * 0.5);
+                return true;
+            }
+        }
+        false
     }
 
     pub fn register_drop_target(
@@ -436,6 +483,18 @@ impl GpuRenderer {
         }
     }
 
+    pub fn push_transform(&mut self, tx: f32, ty: f32, sx: f32, sy: f32, pivot_x: f32, pivot_y: f32) {
+        unsafe {
+            jgpu_push_transform(self.ptr.as_ptr(), tx, ty, sx, sy, pivot_x, pivot_y);
+        }
+    }
+
+    pub fn pop_transform(&mut self) {
+        unsafe {
+            jgpu_pop_transform(self.ptr.as_ptr());
+        }
+    }
+
     pub fn push_rounded_clip(&mut self, rect: Rect, r: f32) {
         unsafe {
             jgpu_push_rounded_clip(self.ptr.as_ptr(), rect.x, rect.y, rect.w, rect.h, r);
@@ -500,6 +559,7 @@ impl GpuRenderer {
         stroke_rgba: u32,
         stroke_w: f32,
     ) {
+        let pushed = self.maybe_push_press_rect(rect);
         unsafe {
             jgpu_draw_rounded_rect(
                 self.ptr.as_ptr(),
@@ -512,10 +572,28 @@ impl GpuRenderer {
                 stroke_rgba,
                 stroke_w,
             );
+            if pushed && (fill_rgba & 0xFF) > 0 {
+                // Subtle tactile press darken (6% black veil)
+                jgpu_draw_rounded_rect(
+                    self.ptr.as_ptr(),
+                    rect.x,
+                    rect.y,
+                    rect.w,
+                    rect.h,
+                    r,
+                    rgba(0, 0, 0, 28),
+                    0,
+                    0.0,
+                );
+            }
+        }
+        if pushed {
+            self.pop_transform();
         }
     }
 
     pub fn draw_elevated_card(&mut self, rect: Rect, r: f32, fill_rgba: u32, top_highlight_rgba: u32) {
+        let pushed = self.maybe_push_press_rect(rect);
         unsafe {
             jgpu_draw_elevated_card(
                 self.ptr.as_ptr(),
@@ -527,6 +605,22 @@ impl GpuRenderer {
                 fill_rgba,
                 top_highlight_rgba,
             );
+            if pushed {
+                jgpu_draw_rounded_rect(
+                    self.ptr.as_ptr(),
+                    rect.x,
+                    rect.y,
+                    rect.w,
+                    rect.h,
+                    r,
+                    rgba(0, 0, 0, 26),
+                    0,
+                    0.0,
+                );
+            }
+        }
+        if pushed {
+            self.pop_transform();
         }
     }
 
@@ -597,8 +691,15 @@ impl GpuRenderer {
     }
 
     pub fn draw_circle(&mut self, cx: f32, cy: f32, r: f32, fill_rgba: u32, stroke_rgba: u32, stroke_w: f32) {
+        let pushed = self.maybe_push_press_rect(Rect::new(cx - r, cy - r, r * 2.0, r * 2.0));
         unsafe {
             jgpu_draw_circle(self.ptr.as_ptr(), cx, cy, r, fill_rgba, stroke_rgba, stroke_w);
+            if pushed && (fill_rgba & 0xFF) > 0 {
+                jgpu_draw_circle(self.ptr.as_ptr(), cx, cy, r, rgba(0, 0, 0, 28), 0, 0.0);
+            }
+        }
+        if pushed {
+            self.pop_transform();
         }
     }
 
@@ -699,6 +800,7 @@ impl GpuRenderer {
         }
         self.utf16_scratch.clear();
         self.utf16_scratch.extend(text.encode_utf16());
+        let pushed = self.maybe_push_press_rect(rect);
         unsafe {
             jgpu_draw_text(
                 self.ptr.as_ptr(),
@@ -717,6 +819,9 @@ impl GpuRenderer {
                 i32::from(tabular_nums),
                 tracking_em,
             );
+        }
+        if pushed {
+            self.pop_transform();
         }
     }
 
@@ -857,8 +962,12 @@ impl GpuRenderer {
     }
 
     pub fn draw_icon(&mut self, icon: Icon, cx: f32, cy: f32, size: f32, color: u32) {
+        let pushed = self.maybe_push_press_point(cx, cy);
         unsafe {
             jgpu_draw_icon(self.ptr.as_ptr(), icon as i32, cx, cy, size, color);
+        }
+        if pushed {
+            self.pop_transform();
         }
     }
 }

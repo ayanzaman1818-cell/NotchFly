@@ -1,5 +1,17 @@
 # J.A.R.V.I.S. — Update Log & Release Notes
 
+## v3.8.0-dev (Workstream A2) — Choreographed Morph Cross-Fades, Interruptible Tab Slides, Tactile Press Physics & Text Layout Cache (2026-12-24)
+
+### Motion Choreography & GPU Text Cache (`native/jarvis_gpu/src/morph.rs`, `renderer.cpp`, `ffi.rs`, `ui.rs`, `ui_pages.rs`, `ui_settings.rs`)
+- **Feature Flag:** Gated behind **Settings → Customize → Micro-Morphs & Press Physics** (`customization.micro_morphs`, default `false`).
+- **Shape-Synchronized Morph Cross-Fades (`MorphCoordinator`):** Outgoing content fades & scales gently down (`1.00 → 0.96`) across the first 40% of the shape spring; incoming content fades & eases up (`0.965 → 1.00`) across the last 60%, strictly clipped to the live notch silhouette every frame so text never pokes outside the shell.
+- **Interruptible Directional Tab Slides (`TabTransition`):** Voice Studio, Utility Hub, and Settings Studio tab switches slide + fade directionally via a critically damped spring that retargets seamlessly from current position and velocity when interrupted mid-flight.
+- **Tactile Press Physics & Hover Lift (`PressTracker`):** All interactive controls receive a subtle hover elevation sheen (zero scale jumps) and a critically damped `0.975` press scale + slight darken centered on the pressed leaf control.
+- **DirectWrite `IDWriteTextLayout` LRU Cache (`renderer.cpp`):** Added a bounded 256-entry DirectWrite layout cache (automatically invalidated on DPI changes) so morphing, sliding, and 144 Hz frames reuse cached `IDWriteTextLayout` instances instead of re-laying out text every frame.
+- **Tests:** Added 5 Rust unit tests in `morph.rs` covering 40/60 morph choreography, equal-size fallback, mid-flight interruptible tab switches, `0.975` zero-overshoot press physics, and reduced-motion identity behavior.
+
+---
+
 ## v3.7.0-dev (Workstream A1) — Spring-Driven Living Agent Orb States (2026-12-24)
 
 ### Continuous Layered Orb, Audio Envelope Follower & Reduced-Motion Support (`native/jarvis_gpu/src/orb.rs`, `renderer.cpp`)
