@@ -1,5 +1,16 @@
 # J.A.R.V.I.S. — Update Log & Release Notes
 
+## v3.5.0-dev (Workstream E) — Natural Streaming TTS (`Kokoro-82M` ONNX) with Echo-Aware Barge-In & Orb Envelope (2026-12-24)
+
+### Pluggable Streaming TTS, Zero-Click Chunking & Barge-In (`services/tts_engine.py`, `services/agent_bridge.py`, `native/jarvis_gpu/src/*`)
+- **Feature Flags:** Gated behind **Settings → General → TTS Engine** (`general.tts_backend`: `SAPI` default / `Kokoro-82M` local Apache-2.0 / `Edge` opt-in unofficial Microsoft endpoint) and **TTS Voice Barge-In** (`general.tts_barge_in`, default `false`).
+- **Kokoro-82M Local Streaming (`services/tts_engine.py`):** Runs `kokoro-v1.0.int8.onnx` + `voices-v1.0.bin` (Apache-2.0, refined British male voice `bm_george`) in a warm persistent Python 3.12 worker, splitting streaming LLM tokens into clauses on the fly, applying 8 ms raised-cosine boundary fades (zero clicks between chunks), and streaming live RMS amplitude envelopes (`tts_envelope`) to `GET /state`.
+- **Echo-Aware Barge-In (`main.rs` + `POST /tts/stop`):** When enabled and JARVIS is speaking, monitors CoreAudio mic RMS against the WASAPI loopback speaker reference (`0.048 + spk_peak * 0.65`); sustained user speech (`> 200 ms`) immediately aborts TTS playback (`POST /tts/stop`) and transitions smoothly into Listening mode.
+- **Agent Orb Speaking Cadence:** Fed `be.tts_envelope` into the Agent Orb energy target so the orb pulses organically in sync with JARVIS's spoken voice while preserving existing audio ducking.
+- **Tests (`tests/test_streaming_tts.py`):** Verified progressive clause splitting, click-free boundary continuity, Kokoro-82M warm TTFA, live RMS envelope, `< 250 ms` barge-in stop latency, and `POST /tts/stop` + `GET /state`.
+
+---
+
 ## v3.4.0-dev (Workstream B) — Neural Wake-Word Engine (`openWakeWord` + Silero VAD ONNX) (2026-12-24)
 
 ### Low-CPU ONNX Wake Detector & TTS Self-Trigger Suppression (`services/neural_wake.py`, `services/agent_bridge.py`, `native/jarvis_gpu/src/*`)

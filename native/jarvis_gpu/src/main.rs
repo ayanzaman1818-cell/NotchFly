@@ -1016,6 +1016,7 @@ fn main() {
     let mut last_ignore = true;
     let mut last_allow_act = false;
     let mut last_pure_dcomp = ui.prefs.customization.win_event_fullscreen;
+    let mut barge_speech_since: Option<Instant> = None;
 
     let mut msg: MSG = unsafe { zeroed() };
     let mut running = true;
@@ -1091,10 +1092,36 @@ fn main() {
         }
 
         // Sync hands-free "JARVIS" / "Hey JARVIS" wake-word listener (active even during voice chat!)
-        // Suppress self-triggering while recording OR while JARVIS TTS is speaking.
+        // Suppress self-triggering while recording OR while JARVIS TTS is speaking (unless barge-in is enabled).
+        let tts_now = bridge.snapshot().tts_speaking;
         wake_listener.set_enabled(ui.prefs.general.wake_word && !hw_snap.mic_muted);
         wake_listener.set_neural_mode(ui.prefs.general.neural_wake_word);
-        wake_listener.set_paused(voice_engine.is_recording() || bridge.snapshot().tts_speaking);
+        wake_listener.set_paused(voice_engine.is_recording() || tts_now);
+
+        // Echo-aware Barge-In (Workstream E): if user speaks clearly above WASAPI speaker reference
+        // for > 200ms while TTS is speaking, immediately abort TTS and switch to Listening!
+        if tts_now && ui.prefs.general.tts_barge_in && !voice_engine.is_recording() && !hw_snap.mic_muted {
+            let echo_thresh = 0.048 + hw_snap.spk_peak * 0.65;
+            if hw_snap.mic_peak > echo_thresh {
+                let since = barge_speech_since.get_or_insert_with(Instant::now);
+                if since.elapsed() >= Duration::from_millis(200) {
+                    barge_speech_since = None;
+                    local_ai::stop_tts_async();
+                    if ui.mode != ui::PanelMode::Voice {
+                        ui.start_compact_wake_listening();
+                    } else {
+                        ui.voice_listening = true;
+                        ui.voice_status_text = "Listening... (interrupted)".into();
+                    }
+                    ui.speak_next_reply = ui.prefs.general.speak_reply;
+                    voice_engine.start_vad_recording(ui.prefs.general.groq_key.clone(), ui.voice_polish_style);
+                }
+            } else {
+                barge_speech_since = None;
+            }
+        } else {
+            barge_speech_since = None;
+        }
         if wake_listener.take_wake() && !voice_engine.is_recording() {
             // Hands-free wake word opens compact music-sized Listening pill with blue icon!
             ui.start_compact_wake_listening();

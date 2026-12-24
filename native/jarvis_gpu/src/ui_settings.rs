@@ -170,7 +170,7 @@ impl NotchUi {
         // Right Card: Features & System (5 iOS switches on borderless tonal rows)
         gfx.draw_elevated_card(rcard, inner_r, al(card_bg), al(top_hl));
         gfx.draw_text(
-            Rect::new(rcard.x + 12.0, rcard.y + 11.0, rcard.w - 24.0, 14.0),
+            Rect::new(rcard.x + 12.0, rcard.y + 11.0, 124.0, 14.0),
             "FEATURES & SYSTEM",
             10.0,
             600,
@@ -180,8 +180,25 @@ impl NotchUi {
             0,
             0.06,
         );
+        // Pluggable TTS Engine cycle pill (SAPI / Kokoro-82M / Edge Opt-in)
+        let tts_lbl = format!("TTS: {}", self.prefs.general.tts_backend.label());
+        let tts_r = Rect::new(rcard.x + rcard.w - 122.0, rcard.y + 7.0, 110.0, 20.0);
+        let tts_hv = tts_r.contains(mx, my);
+        gfx.draw_rounded_rect(tts_r, 8.0, al(if tts_hv { row_hv } else { row_bg }), 0, 0.0);
+        gfx.draw_text(
+            tts_r,
+            &tts_lbl,
+            9.8,
+            600,
+            al(if tts_hv { COL_PRIMARY } else { COL_SECONDARY }),
+            AlignH::Center,
+            AlignV::Center,
+            0,
+            0.0,
+        );
+        self.hits.push(HitZone { rect: tts_r, kind: HitKind::CycleTtsBackend });
 
-        let toggles: [(&str, bool); 8] = [
+        let toggles: [(&str, bool); 9] = [
             ("\"JARVIS\" Wake Word", self.prefs.general.wake_word),
             ("Live App Notifications", self.prefs.general.live_notifs),
             ("Auto-Duck Music", self.prefs.general.duck_audio),
@@ -190,9 +207,10 @@ impl NotchUi {
             ("Streaming Agent & Stop", self.prefs.general.streaming_agent),
             ("Permission Gate (Safety)", self.prefs.general.permission_gate),
             ("Neural Wake Word (ONNX)", self.prefs.general.neural_wake_word),
+            ("TTS Voice Barge-In", self.prefs.general.tts_barge_in),
         ];
         for (i, (lbl, on)) in toggles.into_iter().enumerate() {
-            let rr = Rect::new(rcard.x + 12.0, rcard.y + 30.0 + i as f32 * 32.0, rcard.w - 24.0, 27.0);
+            let rr = Rect::new(rcard.x + 12.0, rcard.y + 32.0 + i as f32 * 30.0, rcard.w - 24.0, 25.5);
             let hv = rr.contains(mx, my);
             gfx.draw_rounded_rect(rr, 10.0, al(if hv { row_hv } else { row_bg }), 0, 0.0);
             gfx.draw_text(

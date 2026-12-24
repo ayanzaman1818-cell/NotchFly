@@ -433,6 +433,45 @@ pub fn format_vk_combo(ctrl: bool, alt: bool, shift: bool, vk: u16) -> Option<St
     Some(parts.join("+"))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub enum TtsBackend {
+    Sapi,
+    Kokoro,
+    Edge,
+}
+
+impl TtsBackend {
+    pub fn api_str(self) -> &'static str {
+        match self {
+            Self::Sapi => "sapi",
+            Self::Kokoro => "kokoro",
+            Self::Edge => "edge",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Sapi => "SAPI",
+            Self::Kokoro => "Kokoro-82M",
+            Self::Edge => "Edge (Opt-in)",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Sapi => Self::Kokoro,
+            Self::Kokoro => Self::Edge,
+            Self::Edge => Self::Sapi,
+        }
+    }
+}
+
+impl Default for TtsBackend {
+    fn default() -> Self {
+        Self::Sapi
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GeneralPrefs {
@@ -450,6 +489,8 @@ pub struct GeneralPrefs {
     pub neural_wake_word: bool,
     pub wake_threshold: f32,
     pub wake_patience: u32,
+    pub tts_backend: TtsBackend,
+    pub tts_barge_in: bool,
 }
 
 impl Default for GeneralPrefs {
@@ -469,6 +510,8 @@ impl Default for GeneralPrefs {
             neural_wake_word: false,
             wake_threshold: 0.45,
             wake_patience: 2,
+            tts_backend: TtsBackend::Sapi,
+            tts_barge_in: false,
         }
     }
 }
