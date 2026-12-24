@@ -558,13 +558,13 @@ def _select_relevant_tools_for_local(user_query: str, all_schemas: list[dict[str
         (("weather", "temperature", "rain", "forecast"), ("get_weather",)),
         (("time", "timer", "pomodoro", "countdown", "focus", "remind", "reminder", "alarm"), ("start_focus_timer", "set_reminder", "set_reminder_at", "list_reminders")),
         (("task", "todo", "to-do"), ("add_task", "list_tasks", "complete_task")),
+        (("connect", "reconnect", "authorize", "composio", "github", "notion", "slack", "discord", "trello"), ("composio_connect_app", "composio_list_connections", "composio_execute_action")),
         (("calendar", "schedule", "meeting", "event", "holiday"), ("calendar_today", "calendar_search", "calendar_prepare_event", "confirm_action")),
         (("email", "gmail", "inbox", "mail", "send"), ("gmail_search", "gmail_read", "gmail_prepare_email", "confirm_action")),
         (("drive", "doc", "file"), ("drive_search", "drive_create_text_prepare", "confirm_action")),
         (("search", "look up", "google", "news", "web", "price", "cost", "latest", "release"), ("web_search", "tech_news", "price_lookup", "read_page")),
         (("screen", "monitor", "look", "seeing", "window", "click", "type", "desktop", "open", "launch", "pc", "volume", "mute", "lock", "battery", "screenshot", "clipboard"), ("see_screen", "pc_status", "pc_screenshot", "pc_launch_app", "pc_media_control", "pc_lock", "pc_clipboard_get", "pc_clipboard_set")),
         (("spotify", "music", "song", "play", "pause", "skip", "next", "previous", "track", "resume"), ("spotify_play", "spotify_status", "pc_media_control")),
-        (("connect", "composio", "github", "notion", "slack", "discord", "trello"), ("composio_list_connections", "composio_connect_app", "composio_execute_action")),
         (("remember", "memory", "forget"), ("remember", "list_memories", "forget_memory")),
         (("note", "knowledge", "archive", "save"), ("save_note", "search_knowledge", "list_notes")),
         (("call", "phone", "speak", "voice"), ("speak", "call_me", "jarvis_voice_clip")),
@@ -643,6 +643,20 @@ async def _generate_local_openai(
 
     # Keep only recent conversation messages (6 turns) and a 100% STATIC system prompt so LM Studio hits KV prefix cache!
     recent_non_sys = [m for m in messages if m.get("role") != "system"][-6:]
+    # Prevent small local models from getting stuck in a few-shot repetition/refusal loop:
+    # drop consecutive duplicate assistant replies or stale "don't have access / less secure apps" refusals
+    deduped_recent: list[dict[str, Any]] = []
+    last_asst_norm = ""
+    for m in recent_non_sys:
+        if m.get("role") == "assistant" and not (m.get("tool_calls") or []):
+            c_txt = str(m.get("content", "") or "").strip()
+            c_low = c_txt.lower()
+            if "less secure apps" in c_low or (c_low and c_low == last_asst_norm):
+                continue
+            last_asst_norm = c_low
+        deduped_recent.append(m)
+    recent_non_sys = deduped_recent
+
     latest_user_q = next(
         (str(m.get("content", "")) for m in reversed(recent_non_sys) if m.get("role") == "user"),
         "",
@@ -726,9 +740,29 @@ async def _generate_local_openai(
         "temperature": config.LLM_TEMPERATURE,
         "max_tokens": int(getattr(config, "LOCAL_LLM_MAX_TOKENS", 384)),
     }
-    selected_tools = _select_relevant_tools_for_local(user_query, schemas()) if use_tools else []
+    all_tool_schemas = schemas() if use_tools else []
+    selected_tools = _select_relevant_tools_for_local(user_query, all_tool_schemas) if use_tools else []
+    # For short pronoun follow-ups like "can you check it now" / "try again", inherit tools from recent user turns
+    if use_tools and not selected_tools and len((user_query or "").strip()) <= 60:
+        uq_low = (user_query or "").lower()
+        if any(w in uq_low for w in ("check", "try", "again", "now", "it", "that", "still", "done", "read", "show")):
+            recent_user_text = " ".join(
+                str(m.get("content", ""))
+                for m in messages[-6:-1]
+                if m.get("role") == "user" and isinstance(m.get("content"), str)
+            )
+            if recent_user_text:
+                selected_tools = _select_relevant_tools_for_local(recent_user_text, all_tool_schemas)
     if selected_tools:
         kwargs["tools"] = selected_tools
+        if not has_tool_turn and last_user_idx >= 0:
+            tnames = ", ".join(s.get("function", {}).get("name", "") for s in selected_tools if s.get("function", {}).get("name"))
+            if tnames:
+                oai_messages[last_user_idx]["content"] = (
+                    f"{oai_messages[last_user_idx]['content']}\n\n"
+                    f"[System note: You have live access to these tools right now: {tnames}. "
+                    f"Call the matching tool to fetch live data instead of saying you lack access.]"
+                )
 
     started = time.perf_counter()
     log.info(

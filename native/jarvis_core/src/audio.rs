@@ -75,6 +75,7 @@ unsafe fn is_ignored_mic_process(pid: u32) -> bool {
             | "pythonw.exe"
             | "jarvis-notch.exe"
             | "jarvis-notch-live.exe"
+            | "jarvis-gpu.exe"
     )
 }
 
@@ -130,10 +131,10 @@ unsafe fn activate_default_endpoint(data_flow: i32, role: i32, iid: &GUID) -> *m
     }
 }
 
-/// Cached 60fps CoreAudio engine (speaker peak, mic peak, master volume, mic mute).
+/// Cached 60fps CoreAudio engine (speaker peak, all active mics peak, master volume, mic mute).
 pub struct CoreAudioEngine {
     render_meter: *mut c_void,
-    capture_meter: *mut c_void,
+    capture_meters: Vec<*mut c_void>,
     render_vol: *mut c_void,
     capture_vol: *mut c_void,
 }
@@ -142,7 +143,7 @@ impl CoreAudioEngine {
     pub fn new() -> Self {
         let mut eng = Self {
             render_meter: null_mut(),
-            capture_meter: null_mut(),
+            capture_meters: Vec::new(),
             render_vol: null_mut(),
             capture_vol: null_mut(),
         };
@@ -153,9 +154,54 @@ impl CoreAudioEngine {
     fn init(&mut self) {
         unsafe {
             self.render_meter = activate_default_endpoint(0, 0, &IID_IAUDIO_METER_INFO);
-            self.capture_meter = activate_default_endpoint(1, 2, &IID_IAUDIO_METER_INFO);
-            if self.capture_meter.is_null() {
-                self.capture_meter = activate_default_endpoint(1, 0, &IID_IAUDIO_METER_INFO);
+            // Collect peak meters for ALL active capture (microphone) endpoints so Discord/Zoom
+            // on ANY mic (headset, USB, default, or communications) lights up the green call bars!
+            let mut enum_p: *mut c_void = null_mut();
+            if CoCreateInstance(
+                &CLSID_MM_DEVICE_ENUMERATOR,
+                null_mut(),
+                CLSCTX_ALL,
+                &IID_IMM_DEVICE_ENUMERATOR,
+                &mut enum_p,
+            ) == 0
+                && !enum_p.is_null()
+            {
+                let evt = vtable(enum_p);
+                let enum_ep: extern "system" fn(*mut c_void, i32, u32, *mut *mut c_void) -> i32 =
+                    std::mem::transmute(*evt.add(3));
+                let mut col_p: *mut c_void = null_mut();
+                if enum_ep(enum_p, 1, 1, &mut col_p) == 0 && !col_p.is_null() {
+                    let cvt = vtable(col_p);
+                    let get_cnt: extern "system" fn(*mut c_void, *mut u32) -> i32 =
+                        std::mem::transmute(*cvt.add(3));
+                    let get_item: extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32 =
+                        std::mem::transmute(*cvt.add(4));
+                    let mut cnt: u32 = 0;
+                    let _ = get_cnt(col_p, &mut cnt);
+                    for i in 0..cnt.min(8) {
+                        let mut dev_p: *mut c_void = null_mut();
+                        if get_item(col_p, i, &mut dev_p) == 0 && !dev_p.is_null() {
+                            let dvt = vtable(dev_p);
+                            let act: extern "system" fn(*mut c_void, *const GUID, u32, *mut c_void, *mut *mut c_void) -> i32 =
+                                std::mem::transmute(*dvt.add(3));
+                            let mut mp: *mut c_void = null_mut();
+                            if act(dev_p, &IID_IAUDIO_METER_INFO, CLSCTX_ALL, null_mut(), &mut mp) == 0
+                                && !mp.is_null()
+                            {
+                                self.capture_meters.push(mp);
+                            }
+                            com_release(dev_p);
+                        }
+                    }
+                    com_release(col_p);
+                }
+                com_release(enum_p);
+            }
+            if self.capture_meters.is_empty() {
+                let m = activate_default_endpoint(1, 0, &IID_IAUDIO_METER_INFO);
+                if !m.is_null() {
+                    self.capture_meters.push(m);
+                }
             }
             self.render_vol = activate_default_endpoint(0, 0, &IID_IAUDIO_ENDPOINT_VOLUME);
             self.capture_vol = activate_default_endpoint(1, 2, &IID_IAUDIO_ENDPOINT_VOLUME);
@@ -170,7 +216,14 @@ impl CoreAudioEngine {
     }
 
     pub fn capture_peak(&self) -> f32 {
-        unsafe { read_meter_peak(self.capture_meter) }
+        let mut best = 0.0f32;
+        for &m in &self.capture_meters {
+            let p = unsafe { read_meter_peak(m) };
+            if p > best {
+                best = p;
+            }
+        }
+        best
     }
 
     pub fn master_volume(&self) -> (f32, bool) {
@@ -240,7 +293,9 @@ impl Drop for CoreAudioEngine {
     fn drop(&mut self) {
         unsafe {
             com_release(self.render_meter);
-            com_release(self.capture_meter);
+            for m in self.capture_meters.drain(..) {
+                com_release(m);
+            }
             com_release(self.render_vol);
             com_release(self.capture_vol);
         }
@@ -399,24 +454,76 @@ struct WaveFormatEx {
     cb_size: u16,
 }
 
-/// Lock-free real-time 3-band WASAPI Loopback analyzer (Bass 20-190Hz, Mids 190-2400Hz, Treble 2.4kHz+).
+/// Pure-Rust in-place Radix-2 Cooley-Tukey FFT (power-of-two N, zero allocations).
+fn fft_radix2(re: &mut [f32], im: &mut [f32]) {
+    let n = re.len();
+    // Bit-reversal permutation
+    let mut j = 0usize;
+    for i in 1..n {
+        let mut bit = n >> 1;
+        while (j & bit) != 0 {
+            j ^= bit;
+            bit >>= 1;
+        }
+        j ^= bit;
+        if i < j {
+            re.swap(i, j);
+            im.swap(i, j);
+        }
+    }
+    let mut len = 2usize;
+    while len <= n {
+        let half = len >> 1;
+        let ang = -2.0 * std::f32::consts::PI / (len as f32);
+        let wlen_r = ang.cos();
+        let wlen_i = ang.sin();
+        let mut i = 0usize;
+        while i < n {
+            let mut wr = 1.0f32;
+            let mut wi = 0.0f32;
+            for k in 0..half {
+                let u_r = re[i + k];
+                let u_i = im[i + k];
+                let v_r = re[i + k + half] * wr - im[i + k + half] * wi;
+                let v_i = re[i + k + half] * wi + im[i + k + half] * wr;
+                re[i + k] = u_r + v_r;
+                im[i + k] = u_i + v_i;
+                re[i + k + half] = u_r - v_r;
+                im[i + k + half] = u_i - v_i;
+                let nwr = wr * wlen_r - wi * wlen_i;
+                wi = wr * wlen_i + wi * wlen_r;
+                wr = nwr;
+            }
+            i += len;
+        }
+        len <<= 1;
+    }
+}
+
+/// Lock-free real-time 6-band WASAPI Loopback FFT analyzer with adaptive per-song dynamics & transient punch:
+///   0: Sub-Bass / Kick (45–120 Hz)
+///   1: Punchy Bass (120–280 Hz)
+///   2: Low-Mids / Warmth (280–700 Hz)
+///   3: Vocals / Lead (700–1,800 Hz)
+///   4: Upper-Mids / Snare & Synth (1,800–4,800 Hz)
+///   5: Air / Hi-Hats & Cymbals (4,800–14,000 Hz)
 pub struct LoopbackSpectrum {
-    bass: std::sync::Arc<std::sync::atomic::AtomicU32>,
-    mid: std::sync::Arc<std::sync::atomic::AtomicU32>,
-    treble: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    bands6: std::sync::Arc<[std::sync::atomic::AtomicU32; 6]>,
 }
 
 impl LoopbackSpectrum {
     pub fn start() -> Self {
         use std::sync::atomic::{AtomicU32, Ordering};
         use std::sync::Arc;
-        let bass = Arc::new(AtomicU32::new(0));
-        let mid = Arc::new(AtomicU32::new(0));
-        let treble = Arc::new(AtomicU32::new(0));
-
-        let b_bg = Arc::clone(&bass);
-        let m_bg = Arc::clone(&mid);
-        let t_bg = Arc::clone(&treble);
+        let bands6 = Arc::new([
+            AtomicU32::new(0),
+            AtomicU32::new(0),
+            AtomicU32::new(0),
+            AtomicU32::new(0),
+            AtomicU32::new(0),
+            AtomicU32::new(0),
+        ]);
+        let bg = Arc::clone(&bands6);
 
         std::thread::spawn(move || unsafe {
             let _ = CoInitializeEx(null_mut(), 0); // COINIT_MULTITHREADED
@@ -452,7 +559,7 @@ impl LoopbackSpectrum {
             let is_f32 = bits == 32 && (fmt_tag == 3 || fmt_tag == 0xFFFE);
 
             // AUDCLNT_SHAREMODE_SHARED = 0, AUDCLNT_STREAMFLAGS_LOOPBACK = 0x0002_0000
-            if !is_f32 || init_fn(client, 0, 0x0002_0000, 300_000, 0, wfx, null()) != 0 {
+            if !is_f32 || init_fn(client, 0, 0x0002_0000, 200_000, 0, wfx, null()) != 0 {
                 windows_sys::Win32::System::Com::CoTaskMemFree(wfx as *const c_void);
                 com_release(client);
                 return;
@@ -484,18 +591,40 @@ impl LoopbackSpectrum {
             let next_pkt: extern "system" fn(*mut c_void, *mut u32) -> i32 =
                 std::mem::transmute(*cap_vt.add(5));
 
-            // 1-pole IIR crossover coefficients (~190Hz bass, ~2400Hz mid/treble split)
-            let a_bass = 1.0 - (-2.0 * std::f32::consts::PI * 190.0 / sr).exp();
-            let a_mid = 1.0 - (-2.0 * std::f32::consts::PI * 2400.0 / sr).exp();
-            let mut lp_bass = 0.0f32;
-            let mut lp_mid = 0.0f32;
-            let mut sm_b = 0.0f32;
-            let mut sm_m = 0.0f32;
-            let mut sm_t = 0.0f32;
+            // 1024-point Hann-windowed FFT (~46.8 Hz bin resolution at 48 kHz -> ultra-crisp bass separation!)
+            const N: usize = 1024;
+            let mut ring = [0.0f32; N];
+            let mut ring_pos = 0usize;
+            let mut hann = [0.0f32; N];
+            for i in 0..N {
+                hann[i] = 0.5 * (1.0 - (2.0 * std::f32::consts::PI * (i as f32) / ((N - 1) as f32)).cos());
+            }
+            let mut re = [0.0f32; N];
+            let mut im = [0.0f32; N];
+
+            // Precompute FFT bin ranges: Left = Bass (0-1), Middle = Mids (2-3), Right = Vocals & Treble (4-5)
+            let hz_per_bin = sr / (N as f32);
+            let edges_hz: [f32; 7] = [38.0, 115.0, 260.0, 650.0, 1400.0, 4200.0, 14500.0];
+            let mut bin_ranges = [(1usize, 2usize); 6];
+            for b in 0..6 {
+                let lo = ((edges_hz[b] / hz_per_bin).floor() as usize).clamp(1, N / 2 - 2);
+                let hi = ((edges_hz[b + 1] / hz_per_bin).ceil() as usize).clamp(lo + 1, N / 2 - 1);
+                bin_ranges[b] = (lo, hi);
+            }
+
+            // Shared song ceiling + per-band adaptive ceiling so left/mid/right energy stays true to the mix!
+            let mut song_ceil = 0.02f32;
+            let mut env_ceil = [0.015f32; 6];
+            let mut slow_avg = [0.0f32; 6];
+            let mut out_smooth = [0.0f32; 6];
+            let mut silent_ticks = 0u32;
 
             loop {
                 let mut pkt_frames: u32 = 0;
                 let mut had_audio = false;
+                let mut pkt_energy = 0.0f32;
+                let mut pkt_count = 0usize;
+
                 while next_pkt(cap, &mut pkt_frames) == 0 && pkt_frames > 0 {
                     let mut data_ptr: *mut u8 = null_mut();
                     let mut num_frames: u32 = 0;
@@ -518,9 +647,6 @@ impl LoopbackSpectrum {
                             data_ptr as *const f32,
                             (num_frames as usize) * channels,
                         );
-                        let mut sum_b = 0.0f32;
-                        let mut sum_m = 0.0f32;
-                        let mut sum_t = 0.0f32;
                         let inv_ch = 1.0 / (channels as f32);
                         for frame in samples.chunks_exact(channels) {
                             let mut x = 0.0f32;
@@ -528,61 +654,319 @@ impl LoopbackSpectrum {
                                 x += s;
                             }
                             x *= inv_ch;
-                            lp_bass += a_bass * (x - lp_bass);
-                            lp_mid += a_mid * (x - lp_mid);
-                            let b = lp_bass;
-                            let m = lp_mid - lp_bass;
-                            let t = x - lp_mid;
-                            sum_b += b * b;
-                            sum_m += m * m;
-                            sum_t += t * t;
+                            ring[ring_pos] = x;
+                            ring_pos = (ring_pos + 1) & (N - 1);
+                            pkt_energy += x * x;
+                            pkt_count += 1;
                         }
-                        let inv_n = 1.0 / (num_frames as f32);
-                        let rms_b = (sum_b * inv_n).sqrt();
-                        let rms_m = (sum_m * inv_n).sqrt();
-                        let rms_t = (sum_t * inv_n).sqrt();
-                        // Perceptual logarithmic dB scaling compensated for music's -3dB/oct pink-noise tilt:
-                        // Bass (-42..-6 dB), Vocals/Mids (-50..-12 dB), Treble/Air (-60..-18 dB)
-                        let db_norm = |rms: f32, floor_db: f32, ceil_db: f32| -> f32 {
-                            if rms <= 1e-6 {
-                                0.0
-                            } else {
-                                let db = 20.0 * rms.log10();
-                                ((db - floor_db) / (ceil_db - floor_db)).clamp(0.0, 1.0)
-                            }
-                        };
-                        let rb = db_norm(rms_b, -42.0, -6.0);
-                        let rm = db_norm(rms_m, -50.0, -12.0);
-                        let rt = db_norm(rms_t, -60.0, -18.0);
-                        sm_b += (rb - sm_b) * if rb > sm_b { 0.55 } else { 0.18 };
-                        sm_m += (rm - sm_m) * if rm > sm_m { 0.55 } else { 0.18 };
-                        sm_t += (rt - sm_t) * if rt > sm_t { 0.62 } else { 0.22 };
                         had_audio = true;
                     }
                     let _ = rel_buf(cap, num_frames);
                 }
 
-                if !had_audio {
-                    sm_b *= 0.84;
-                    sm_m *= 0.84;
-                    sm_t *= 0.80;
+                let rms_total = if pkt_count > 0 {
+                    (pkt_energy / (pkt_count as f32)).sqrt()
+                } else {
+                    0.0
+                };
+
+                if had_audio && rms_total > 0.00025 {
+                    silent_ticks = 0;
+                    // Copy ring buffer in chronological order with Hann window
+                    for i in 0..N {
+                        let s = ring[(ring_pos + i) & (N - 1)];
+                        re[i] = s * hann[i];
+                        im[i] = 0.0;
+                    }
+                    fft_radix2(&mut re, &mut im);
+
+                    let inv_n = 2.0 / (N as f32);
+                    // Balanced perceptual tilt: Left=Bass (0-1), Middle=Mids (2-3), Right=Vocals+Treble (4-5)
+                    let tilt: [f32; 6] = [0.95, 1.02, 1.12, 1.25, 1.50, 1.85];
+
+                    let mut raw_bands = [0.0f32; 6];
+                    let mut frame_max = 0.0f32;
+                    for b in 0..6 {
+                        let (lo, hi) = bin_ranges[b];
+                        let mut sum_sq = 0.0f32;
+                        let mut peak_bin = 0.0f32;
+                        for k in lo..hi {
+                            let mag = (re[k] * re[k] + im[k] * im[k]).sqrt() * inv_n;
+                            sum_sq += mag * mag;
+                            if mag > peak_bin {
+                                peak_bin = mag;
+                            }
+                        }
+                        let band_rms = (sum_sq / ((hi - lo) as f32)).sqrt();
+                        // Blend RMS + peak bin so crisp narrow transients (kick/vocals/hi-hat) punch cleanly
+                        let raw = (band_rms * 0.58 + peak_bin * 0.42) * tilt[b];
+                        raw_bands[b] = raw;
+                        if raw > frame_max {
+                            frame_max = raw;
+                        }
+                    }
+
+                    // Track shared song-level peak so bass-only drops keep bass taller than treble, and vice versa
+                    if frame_max > song_ceil {
+                        song_ceil += (frame_max - song_ceil) * 0.28;
+                    } else {
+                        song_ceil = (song_ceil * 0.990).max(0.005);
+                    }
+
+                    for b in 0..6 {
+                        let raw = raw_bands[b];
+                        if raw > env_ceil[b] {
+                            env_ceil[b] += (raw - env_ceil[b]) * 0.28;
+                        } else {
+                            env_ceil[b] = (env_ceil[b] * 0.989).max(0.0045);
+                        }
+
+                        // Blend 55% shared song ceiling + 45% band ceiling -> true left/mid/right separation!
+                        let ref_ceil = (song_ceil * 0.55 + env_ceil[b] * 0.45).max(0.004);
+
+                        // Slow band average for true musical transient / beat-delta punch
+                        slow_avg[b] += (raw - slow_avg[b]) * 0.09;
+                        let transient = (raw - slow_avg[b]).max(0.0) / ref_ceil;
+
+                        // Balanced dynamic curve: rich bar-to-bar contrast, beats punch without brick-walling
+                        let base = (raw / (ref_ceil * 1.12)).clamp(0.0, 1.0);
+                        let shaped = (base.powf(1.02) * 0.74 + transient.clamp(0.0, 1.0) * 0.38).clamp(0.0, 1.0);
+
+                        // Snappy upward attack on beats, crisp natural release
+                        let coeff = if shaped > out_smooth[b] { 0.76 } else { 0.24 };
+                        out_smooth[b] += (shaped - out_smooth[b]) * coeff;
+                    }
+                } else {
+                    silent_ticks = silent_ticks.saturating_add(1);
+                    for b in 0..6 {
+                        out_smooth[b] *= if silent_ticks > 6 { 0.76 } else { 0.85 };
+                        if out_smooth[b] < 0.005 {
+                            out_smooth[b] = 0.0;
+                        }
+                        slow_avg[b] *= 0.92;
+                    }
                 }
-                b_bg.store(sm_b.to_bits(), Ordering::Relaxed);
-                m_bg.store(sm_m.to_bits(), Ordering::Relaxed);
-                t_bg.store(sm_t.to_bits(), Ordering::Relaxed);
-                std::thread::sleep(std::time::Duration::from_millis(12));
+
+                for b in 0..6 {
+                    bg[b].store(out_smooth[b].to_bits(), Ordering::Relaxed);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(8)); // ~125 Hz real-time DSP!
             }
         });
 
-        Self { bass, mid, treble }
+        Self { bands6 }
     }
 
-    pub fn bands(&self) -> (f32, f32, f32) {
+    /// 6 true independent FFT frequency bands (0..1): Sub-bass, Bass, Low-Mid, Vocals, High-Mid, Air.
+    pub fn bands6(&self) -> [f32; 6] {
         use std::sync::atomic::Ordering;
-        (
-            f32::from_bits(self.bass.load(Ordering::Relaxed)),
-            f32::from_bits(self.mid.load(Ordering::Relaxed)),
-            f32::from_bits(self.treble.load(Ordering::Relaxed)),
-        )
+        let mut out = [0.0f32; 6];
+        for i in 0..6 {
+            out[i] = f32::from_bits(self.bands6[i].load(Ordering::Relaxed));
+        }
+        out
+    }
+
+    /// Legacy 3-band summary (Bass, Mids, Treble) derived from the 6-band FFT.
+    pub fn bands(&self) -> (f32, f32, f32) {
+        let b = self.bands6();
+        ((b[0] + b[1]) * 0.5, (b[2] + b[3]) * 0.5, (b[4] + b[5]) * 0.5)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Apple Control Center Audio Output Device Switcher (CoreAudio + IPolicyConfig)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub struct AudioOutputDevice {
+    pub id: String,
+    pub name: String,
+    pub is_default: bool,
+}
+
+#[repr(C)]
+struct PropertyKey {
+    fmtid: GUID,
+    pid: u32,
+}
+
+// PKEY_Device_FriendlyName = {a45c254e-df1c-4efd-8020-67d146a850e0}, pid 14
+const PKEY_DEVICE_FRIENDLY_NAME: PropertyKey = PropertyKey {
+    fmtid: GUID {
+        data1: 0xA45C254E,
+        data2: 0xDF1C,
+        data3: 0x4EFD,
+        data4: [0x80, 0x20, 0x67, 0xD1, 0x46, 0xA8, 0x50, 0xE0],
+    },
+    pid: 14,
+};
+
+// CLSID_PolicyConfigClient = {870af99c-171d-4f9e-af0d-e63df40c2bc9}
+const CLSID_POLICY_CONFIG_CLIENT: GUID = GUID {
+    data1: 0x870AF99C,
+    data2: 0x171D,
+    data3: 0x4F9E,
+    data4: [0xAF, 0x0D, 0xE6, 0x3D, 0xF4, 0x0C, 0x2B, 0xC9],
+};
+
+// IID_IPolicyConfig = {f8679f50-850a-41cf-9c72-430f290290c8}
+const IID_IPOLICY_CONFIG: GUID = GUID {
+    data1: 0xF8679F50,
+    data2: 0x850A,
+    data3: 0x41CF,
+    data4: [0x9C, 0x72, 0x43, 0x0F, 0x29, 0x02, 0x90, 0xC8],
+};
+
+#[repr(C)]
+struct PropVariantRaw {
+    vt: u16,
+    r1: u16,
+    r2: u16,
+    r3: u16,
+    ptr: *mut u16,
+    pad: usize,
+}
+
+unsafe fn read_pwstr_free(p: *mut u16) -> String {
+    if p.is_null() {
+        return String::new();
+    }
+    let mut len = 0usize;
+    while len < 512 && *p.add(len) != 0 {
+        len += 1;
+    }
+    let s = String::from_utf16_lossy(std::slice::from_raw_parts(p, len));
+    windows_sys::Win32::System::Com::CoTaskMemFree(p as *const c_void);
+    s
+}
+
+/// Enumerate all active Windows playback (render) audio devices with friendly names.
+pub fn list_audio_outputs() -> Vec<AudioOutputDevice> {
+    let mut out = Vec::new();
+    unsafe {
+        let _ = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
+        let mut enum_p: *mut c_void = null_mut();
+        if CoCreateInstance(
+            &CLSID_MM_DEVICE_ENUMERATOR,
+            null_mut(),
+            CLSCTX_ALL,
+            &IID_IMM_DEVICE_ENUMERATOR,
+            &mut enum_p,
+        ) != 0
+            || enum_p.is_null()
+        {
+            return out;
+        }
+
+        let evt = vtable(enum_p);
+        let enum_ep: extern "system" fn(*mut c_void, i32, u32, *mut *mut c_void) -> i32 =
+            std::mem::transmute(*evt.add(3));
+        let get_def: extern "system" fn(*mut c_void, i32, i32, *mut *mut c_void) -> i32 =
+            std::mem::transmute(*evt.add(4));
+
+        // Read default render device ID
+        let mut def_id = String::new();
+        let mut def_dev: *mut c_void = null_mut();
+        if get_def(enum_p, 0, 0, &mut def_dev) == 0 && !def_dev.is_null() {
+            let dvt = vtable(def_dev);
+            let get_id: extern "system" fn(*mut c_void, *mut *mut u16) -> i32 =
+                std::mem::transmute(*dvt.add(5));
+            let mut id_p: *mut u16 = null_mut();
+            if get_id(def_dev, &mut id_p) == 0 {
+                def_id = read_pwstr_free(id_p);
+            }
+            com_release(def_dev);
+        }
+
+        let mut col_p: *mut c_void = null_mut();
+        if enum_ep(enum_p, 0, 1, &mut col_p) == 0 && !col_p.is_null() {
+            let cvt = vtable(col_p);
+            let get_cnt: extern "system" fn(*mut c_void, *mut u32) -> i32 =
+                std::mem::transmute(*cvt.add(3));
+            let get_item: extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32 =
+                std::mem::transmute(*cvt.add(4));
+            let mut cnt: u32 = 0;
+            let _ = get_cnt(col_p, &mut cnt);
+
+            for i in 0..cnt.min(12) {
+                let mut dev_p: *mut c_void = null_mut();
+                if get_item(col_p, i, &mut dev_p) != 0 || dev_p.is_null() {
+                    continue;
+                }
+                let dvt = vtable(dev_p);
+                let open_ps: extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32 =
+                    std::mem::transmute(*dvt.add(4));
+                let get_id: extern "system" fn(*mut c_void, *mut *mut u16) -> i32 =
+                    std::mem::transmute(*dvt.add(5));
+
+                let mut id_p: *mut u16 = null_mut();
+                let id = if get_id(dev_p, &mut id_p) == 0 {
+                    read_pwstr_free(id_p)
+                } else {
+                    String::new()
+                };
+
+                let mut name = String::new();
+                let mut ps_p: *mut c_void = null_mut();
+                if open_ps(dev_p, 0, &mut ps_p) == 0 && !ps_p.is_null() {
+                    let pvt = vtable(ps_p);
+                    let get_val: extern "system" fn(*mut c_void, *const PropertyKey, *mut PropVariantRaw) -> i32 =
+                        std::mem::transmute(*pvt.add(5));
+                    let mut pv = PropVariantRaw {
+                        vt: 0,
+                        r1: 0,
+                        r2: 0,
+                        r3: 0,
+                        ptr: null_mut(),
+                        pad: 0,
+                    };
+                    if get_val(ps_p, &PKEY_DEVICE_FRIENDLY_NAME, &mut pv) == 0 && pv.vt == 31 && !pv.ptr.is_null() {
+                        name = read_pwstr_free(pv.ptr);
+                    }
+                    com_release(ps_p);
+                }
+
+                if !id.is_empty() && !name.is_empty() {
+                    let is_default = id == def_id;
+                    out.push(AudioOutputDevice { id, name, is_default });
+                }
+                com_release(dev_p);
+            }
+            com_release(col_p);
+        }
+        com_release(enum_p);
+    }
+    out
+}
+
+/// Switch Windows default audio output device (eConsole, eMultimedia, eCommunications) in < 2ms.
+pub fn set_default_audio_output(device_id: &str) -> bool {
+    if device_id.is_empty() {
+        return false;
+    }
+    unsafe {
+        let _ = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
+        let mut pc: *mut c_void = null_mut();
+        if CoCreateInstance(
+            &CLSID_POLICY_CONFIG_CLIENT,
+            null_mut(),
+            CLSCTX_ALL,
+            &IID_IPOLICY_CONFIG,
+            &mut pc,
+        ) != 0
+            || pc.is_null()
+        {
+            return false;
+        }
+        let vt = vtable(pc);
+        let set_def: extern "system" fn(*mut c_void, *const u16, i32) -> i32 =
+            std::mem::transmute(*vt.add(13));
+        let wide: Vec<u16> = device_id.encode_utf16().chain(std::iter::once(0)).collect();
+        let ok0 = set_def(pc, wide.as_ptr(), 0) == 0;
+        let _ = set_def(pc, wide.as_ptr(), 1);
+        let _ = set_def(pc, wide.as_ptr(), 2);
+        com_release(pc);
+        ok0
     }
 }

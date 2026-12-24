@@ -33,7 +33,8 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetClassNameW, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, IsIconic,
-    IsWindowVisible, GWL_EXSTYLE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    IsWindowVisible, GWL_EXSTYLE, GWL_STYLE, WS_CAPTION, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TRANSPARENT, WS_MAXIMIZE, WS_THICKFRAME,
 };
 
 #[repr(C)]
@@ -124,6 +125,18 @@ pub fn is_primary_monitor_fullscreen(exclude_hwnd: isize) -> bool {
         // are never fullscreen games or videos.
         let fg_ex = GetWindowLongPtrW(fg, GWL_EXSTYLE) as u32;
         if (fg_ex & (WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE)) != 0 {
+            return false;
+        }
+
+        // Normal maximized desktop apps (Chrome, VS Code, Electron, Discord, Explorer) keep
+        // WS_CAPTION / WS_THICKFRAME (especially with WS_MAXIMIZE), even when taskbar is auto-hidden
+        // or their frameless rect extends slightly past the monitor bounds. True fullscreen videos
+        // (YouTube, Netflix, F11) and borderless fullscreen games strip WS_CAPTION and WS_THICKFRAME.
+        let fg_style = GetWindowLongPtrW(fg, GWL_STYLE) as u32;
+        if (fg_style & WS_CAPTION) == WS_CAPTION {
+            return false;
+        }
+        if (fg_style & WS_MAXIMIZE) != 0 && (fg_style & WS_THICKFRAME) != 0 {
             return false;
         }
 

@@ -1,0 +1,4313 @@
+//! Native Rust + C++20 Direct2D Dynamic Island HUD — Pixel-Faithful Apple HIG v2.4.1 Redesign
+//! + Native WinRT GSMTC Album Art, Dynamic Album Mesh Glow, Live WASAPI Visualizer,
+//! 4-Tab Settings Studio (General / Customize / Keybinds / Updates), VoiceOS GPU Orb,
+//! AI Dropzone, Permission Gate, Utility Hub, Quick Chat, Spotlight & Synced Lyrics.
+
+#![allow(dead_code)]
+
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use jarvis_core::audio::{AudioOutputDevice, CoreAudioEngine};
+use jarvis_core::sysinfo::{send_media_action, SystemMetrics};
+use jarvis_core::BatteryInfo;
+
+use crate::backend::{BackendBridge, BackendSnapshot};
+use crate::ffi::{rgba, with_alpha, AlignH, AlignV, GpuRenderer, Icon, Rect};
+use crate::local_ai::{self, LocalAiStatus};
+use crate::native_airdrop::QrCard;
+use crate::native_cmds::{try_execute_fast, FastCmdResult, LocalFocusTimer};
+use crate::native_lyrics::SyncedLyrics;
+use crate::native_media::GsmtcSnapshot;
+use crate::native_weather::{WeatherInfo, WeatherKind};
+use crate::prefs::{NotchPrefs, TaskItem, ThemePreset};
+use crate::spring::Spring;
+
+pub const CANVAS_W: f32 = 920.0;
+pub const CANVAS_H: f32 = 540.0;
+pub const BASE_CENTER_X: f32 = CANVAS_W * 0.5;
+
+// Apple HIG Semantic Palette
+pub(crate) const COL_PRIMARY: u32 = rgba(255, 255, 255, 255);
+pub(crate) const COL_SECONDARY: u32 = rgba(255, 255, 255, 166); // 65%
+pub(crate) const COL_MUTED: u32 = rgba(255, 255, 255, 108);     // 42%
+pub(crate) const COL_GREEN: u32 = rgba(48, 209, 88, 255);       // #30D158
+pub(crate) const COL_AMBER: u32 = rgba(255, 159, 10, 255);      // #FF9F0A
+pub(crate) const COL_RED: u32 = rgba(255, 69, 58, 255);         // #FF453A
+pub(crate) const COL_BLUE: u32 = rgba(10, 132, 255, 255);       // #0A84FF
+pub(crate) const COL_CYAN: u32 = rgba(90, 200, 250, 255);       // #5AC8FA
+pub(crate) const COL_VIOLET: u32 = rgba(175, 82, 222, 255);     // #AF52DE
+
+pub(crate) const FL_DISPLAY: u8 = 1;
+pub(crate) const FL_TABULAR: u8 = 2;
+
+pub(crate) const LYRIC_ROW_H: f32 = 31.0;
+pub(crate) const TIMER_DRUM_ROW_H: f32 = 28.0;
+pub(crate) const TIMER_DRUM_MOD: [i32; 3] = [24, 60, 60];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PanelMode {
+    Compact,
+    Hud,
+    Dropzone,
+    Permission,
+    Tools,
+    Lyrics,
+    Chat,
+    Voice,
+    Spotlight,
+    Settings,
+    Weather,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ActiveInput {
+    None,
+    QuickMemo,
+    TaskAdd,
+    Chat,
+    Spotlight,
+    Scratchpad,
+    SetName,
+    SetCity,
+    SetGemini,
+    SetGroq,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum CompactVisual {
+    Tucked,
+    Ambient,
+    LiveStrip {
+        music: bool,
+        call: bool,
+        timer: bool,
+    },
+    Voice,
+    VoiceDone,
+    HudSlider,
+    LockKey,
+    Toast,
+    Otp,
+    IncomingCall,
+    LiveActivity,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SliderKind {
+    Volume,
+    SeekMedia,
+    GlassOpacity,
+    BorderOpacity,
+    AlbumTint,
+    PillWidthScale,
+    PillHeight,
+    CornerRadius,
+    XOffset,
+}
+
+#[derive(Clone, Debug)]
+pub enum UiAction {
+    None,
+    NeedsWindowFocus(bool),
+    CycleMonitor,
+    PlayWav(&'static str),
+    CopyText(String),
+    SetVolume(f32),
+    ToggleMicMute,
+    SeekMedia(f32),
+    CheckUpdates,
+    OpenUrl(&'static str),
+    UpdateCity(String),
+    ApplyStartupBoot(bool),
+    SetAudioOutput(String),
+    OpenSendQr(String),
+    OpenReceiveQr,
+    StartVoiceRecord(bool),
+    StopVoiceRecord,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct HitZone {
+    pub rect: Rect,
+    pub kind: HitKind,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum HitKind {
+    ExpandHud,
+    Minimize,
+    SwitchMode(PanelMode),
+    TogglePin,
+    ToggleMemo,
+    SaveMemo,
+    OpenNotes,
+    AskScreen,
+    ToggleMuteVoice,
+    ToggleOnlineVoice,
+    // Focus & Study Smart Stack
+    StackPage(usize),
+    ToggleFocus,
+    OpenTimerTools,
+    ToggleTask(u64),
+    FocusInput(ActiveInput),
+    // Now Playing
+    MediaAction(&'static str),
+    SeekTrack(Rect),
+    ToggleSpeakerMute,
+    ToggleAudioPopover,
+    SelectAudioOutput(String),
+    DragSlider(SliderKind, Rect),
+    // AI Dropzone
+    SelectDropFile(usize),
+    RemoveDropFile(usize),
+    DropSummarize,
+    DropExtractTasks,
+    DropTelegram,
+    DropQr,
+    OpenReceiveQr,
+    CloseQrCard,
+    CopyQrUrl,
+    // Permission Gate
+    PermApprove,
+    PermCancel,
+    // Settings Studio
+    SettingsTab(usize),
+    SaveGeneralSettings,
+    ToggleGeneralBool(usize),
+    SelectTheme(ThemePreset),
+    SelectAccent([u8; 3]),
+    CycleAccentCustom,
+    CycleSurfaceCustom,
+    SelectAnimSpeed(usize),
+    SelectFocusMins(u32),
+    ResetCustomize,
+    ToggleCustBool(usize),
+    RecordKeybind(usize),
+    CycleHoldKey,
+    ResetKeybinds,
+    CheckUpdatesNow,
+    InstallUpdateNow,
+    ToggleAutoUpdate,
+    SetUpdateInterval(u32),
+    OpenGitHub,
+    // VoiceOS Studio
+    VoiceTab(usize),
+    ToggleVoiceOrb,
+    SetPolishStyle(usize),
+    ToggleVoiceChip(usize),
+    ClearVoiceHistory,
+    // Chat
+    ChatClear,
+    ChatSubmit,
+    ChatPromptChip(usize),
+    // Tools
+    ToolsTab(usize),
+    TimerPreset(u32),
+    TimerDrumDrag(usize, Rect),
+    TimerStart,
+    TimerReset,
+    // Lyrics
+    LyricsOffset(f32),
+    LyricsSeek(f32),
+    // Compact interactive pills
+    CopyOtp(String),
+    ToastDismiss,
+    IncomingAnswer,
+    IncomingDecline,
+    // Spotlight item click
+    SpotlightRun(usize),
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct HardwareSnapshot {
+    pub metrics: SystemMetrics,
+    pub battery: BatteryInfo,
+    pub net_online: bool,
+    pub spk_peak: f32,
+    pub mic_peak: f32,
+    pub bands: [f32; 6],
+    pub master_vol: f32,
+    pub master_muted: bool,
+    pub call_active: bool,
+    pub call_app: String,
+    pub mic_muted: bool,
+    pub monitor_index: usize,
+    pub monitor_count: usize,
+    pub time_str: String,
+    pub time_short: String,
+    pub date_str: String,
+    pub weather: WeatherInfo,
+    pub media: GsmtcSnapshot,
+    pub lyrics: SyncedLyrics,
+    pub voice_recording: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct LocalToast {
+    pub title: String,
+    pub sub: String,
+    pub accent: u32,
+    pub until: Instant,
+}
+
+#[derive(Clone, Debug)]
+pub struct ChatMessage {
+    pub is_user: bool,
+    pub text: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct DropFile {
+    pub path: String,
+    pub name: String,
+    pub ext: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct PermissionPrompt {
+    pub token: String,
+    pub title: String,
+    pub summary: String,
+    pub meta: String,
+    pub expires_at: Instant,
+}
+
+pub struct NotchUi {
+    pub prefs: NotchPrefs,
+    pub mode: PanelMode,
+    pub pinned: bool,
+    pub memo_open: bool,
+    pub stack_idx: usize,       // 0 = Focus & Study, 1 = Tasks, 2 = System & Network
+    pub settings_tab: usize,    // 0 = General, 1 = Customize, 2 = Keybinds, 3 = Updates
+    pub voice_tab: usize,       // 0 = Dictate, 1 = Agent (Orb), 2 = History
+    pub tools_tab: usize,       // 0 = File Shelf, 1 = Clipboard, 2 = Timer & Tools
+
+    // Spring physics
+    pub spr_w: Spring,
+    pub spr_h: Spring,
+    pub cur_w: f32,
+    pub cur_h: f32,
+    pub cur_ear: f32,
+    pub target_w: f32,
+    pub target_h: f32,
+    last_frame: Instant,
+    start_time: Instant,
+
+    // Hover / Tuck state
+    hover_since: Option<Instant>,
+    leave_since: Option<Instant>,
+    pub user_minimized: bool,
+    pub hovering_pill: bool,
+    last_compact_visual: CompactVisual,
+
+    // Active drag & scroll
+    dragging: Option<(SliderKind, Rect)>,
+    pub seek_scrub_frac: Option<f32>,
+    pub seek_hold: Option<(f32, Instant)>,
+    pub seek_display_pct: f32,
+    last_live_seek: Instant,
+    last_live_seek_frac: f32,
+    pub cust_scroll: f32,
+    pub chat_scroll: f32,
+
+    // Text inputs & keyboard focus
+    pub active_input: ActiveInput,
+    pub memo_input: String,
+    pub task_input: String,
+    pub chat_input: String,
+    pub spotlight_input: String,
+    pub recording_kb: Option<usize>,
+
+    // Chat & AI
+    pub chat_messages: Vec<ChatMessage>,
+    pub ai_pending: Arc<Mutex<Option<String>>>,
+    pub ai_busy: bool,
+    pub ai_status_note: String,
+    pub memo_saved_until: Option<Instant>,
+    pub settings_saved_until: Option<Instant>,
+
+    // VoiceOS state
+    pub voice_listening: bool,
+    pub voice_polish_style: usize, // 0=Raw, 1=Light, 2=Pro, 3=Code
+    pub voice_history: Vec<String>,
+    pub voice_status_text: String,
+    pub voice_reply_text: String,
+
+    // AI Dropzone & QR AirDrop
+    pub drop_files: Vec<DropFile>,
+    pub drop_selected: usize,
+    pub drop_status: String,
+    pub qr_card: QrCard,
+    pub file_drag_hover: bool,
+    drag_auto_opened: bool,
+
+    // Control Center Audio Output Switcher Popover
+    pub audio_popover_open: bool,
+    pub audio_outputs: Vec<AudioOutputDevice>,
+
+    // Permission Gate
+    pub perm_prompt: Option<PermissionPrompt>,
+
+    // Focus Timer & Utility Timer
+    pub focus_timer: LocalFocusTimer,
+    pub focus_label: String,
+    pub focus_sub: String,
+    pub timer_preset_min: u32,
+    pub timer_drum_ticks: [i32; 3],
+    pub timer_wheel_spr: [Spring; 3],
+    pub(crate) timer_drum_drag: Option<(usize, Rect, f32, i32, bool)>,
+    pub lyrics_offset: f32,
+    pub lyrics_scroll_px: Spring,
+    pub(crate) lyrics_last_key: String,
+    pub(crate) lyrics_browse_until: Option<Instant>,
+    pub(crate) lyrics_max_px: f32,
+    pub(crate) pending_wav: Option<&'static str>,
+
+    // Updates state
+    pub update_status: String,
+    pub latest_version: String,
+    pub update_available: bool,
+
+    // Live audio / visuals
+    pub vis_bars: [f32; 6],
+    pub vis_vel: [f32; 6],
+    pub call_bars: [f32; 6],
+    pub call_vel: [f32; 6],
+    pub call_started_at: Option<Instant>,
+    pub voice_bars: [f32; 6],
+    pub smooth_energy: f32,
+    pub orb_energy: f32,
+    pub orb_phase: f32,
+    pub alb_c1: u32,
+    pub alb_c2: u32,
+    pub has_alb_palette: bool,
+
+    // Transient compact pills
+    last_vol: f32,
+    last_muted: bool,
+    hud_slider_until: Option<Instant>,
+    lock_pill: Option<(String, bool, Instant)>,
+    local_toast: Option<LocalToast>,
+    native_otp: Option<(String, String, Instant)>,
+    done_anim_started: Option<Instant>,
+    last_toast_seq: u64,
+    last_perm_seq: u64,
+    last_incoming_seq: u64,
+
+    // Hit testing
+    pub(crate) hits: Vec<HitZone>,
+}
+
+impl NotchUi {
+    pub fn new() -> Self {
+        let prefs = NotchPrefs::load();
+        let initial_h = if prefs.customization.auto_hide_idle {
+            0.0
+        } else {
+            prefs.customization.pill_height
+        };
+        let initial_w = if prefs.customization.auto_hide_idle {
+            108.0 * prefs.customization.pill_width_scale
+        } else {
+            138.0 * prefs.customization.pill_width_scale
+        };
+        let mut focus_timer = LocalFocusTimer::default();
+        let init_mins = prefs.customization.focus_minutes.clamp(1, 59);
+        focus_timer.total_secs = (init_mins * 60) as f32;
+
+        Self {
+            prefs,
+            mode: PanelMode::Compact,
+            pinned: false,
+            memo_open: false,
+            stack_idx: 0,
+            settings_tab: 0,
+            voice_tab: 1, // Open right onto the GPU Voice Orb Agent tab!
+            tools_tab: 2, // Open onto Timer & Tools by default
+            spr_w: Spring::new(initial_w, Spring::OMEGA_EXPAND),
+            spr_h: Spring::new(initial_h, Spring::OMEGA_EXPAND),
+            cur_w: initial_w,
+            cur_h: initial_h,
+            cur_ear: (initial_h * 0.5).min(16.0),
+            target_w: initial_w,
+            target_h: initial_h,
+            last_frame: Instant::now(),
+            start_time: Instant::now(),
+            hover_since: None,
+            leave_since: None,
+            user_minimized: false,
+            hovering_pill: false,
+            last_compact_visual: CompactVisual::Ambient,
+            dragging: None,
+            seek_scrub_frac: None,
+            seek_hold: None,
+            seek_display_pct: 0.0,
+            last_live_seek: Instant::now() - Duration::from_secs(1),
+            last_live_seek_frac: -1.0,
+            cust_scroll: 0.0,
+            chat_scroll: 0.0,
+            active_input: ActiveInput::None,
+            memo_input: String::new(),
+            task_input: String::new(),
+            chat_input: String::new(),
+            spotlight_input: String::new(),
+            recording_kb: None,
+            chat_messages: Vec::new(),
+            ai_pending: Arc::new(Mutex::new(None)),
+            ai_busy: false,
+            ai_status_note: String::new(),
+            memo_saved_until: None,
+            settings_saved_until: None,
+            voice_listening: false,
+            voice_polish_style: 1,
+            voice_history: Vec::new(),
+            voice_status_text: "Click orb or press Ctrl+Alt+Space".into(),
+            voice_reply_text: "Ask anything or say \"explain this\" to inspect your screen.".into(),
+            drop_files: Vec::new(),
+            drop_selected: 0,
+            drop_status: String::new(),
+            qr_card: QrCard::default(),
+            file_drag_hover: false,
+            drag_auto_opened: false,
+            audio_popover_open: false,
+            audio_outputs: Vec::new(),
+            perm_prompt: None,
+            focus_timer,
+            focus_label: "Deep Work · Systems Design".into(),
+            focus_sub: "Focus session ready".into(),
+            timer_preset_min: init_mins,
+            timer_drum_ticks: [0, init_mins as i32, 0],
+            timer_wheel_spr: [
+                Spring::new(0.0, 20.0),
+                Spring::new(init_mins as f32 * TIMER_DRUM_ROW_H, 20.0),
+                Spring::new(0.0, 20.0),
+            ],
+            timer_drum_drag: None,
+            lyrics_offset: 0.0,
+            lyrics_scroll_px: Spring::new(0.0, 9.2),
+            lyrics_last_key: String::new(),
+            lyrics_browse_until: None,
+            lyrics_max_px: 0.0,
+            pending_wav: None,
+            update_status: "Up to date".into(),
+            latest_version: "v3.0.0".into(),
+            update_available: false,
+            vis_bars: [0.16; 6],
+            vis_vel: [0.0; 6],
+            call_bars: [0.16; 6],
+            call_vel: [0.0; 6],
+            call_started_at: None,
+            voice_bars: [0.24, 0.40, 0.65, 0.50, 0.72, 0.34],
+            smooth_energy: 0.14,
+            orb_energy: 0.12,
+            orb_phase: 0.0,
+            alb_c1: COL_BLUE,
+            alb_c2: COL_VIOLET,
+            has_alb_palette: false,
+            last_vol: -1.0,
+            last_muted: false,
+            hud_slider_until: None,
+            lock_pill: None,
+            local_toast: None,
+            native_otp: None,
+            done_anim_started: None,
+            last_toast_seq: 0,
+            last_perm_seq: 0,
+            last_incoming_seq: 0,
+            hits: Vec::with_capacity(96),
+        }
+    }
+
+    pub fn center_x(&self) -> f32 {
+        (BASE_CENTER_X + self.prefs.customization.x_offset).clamp(140.0, CANVAS_W - 140.0)
+    }
+
+    pub fn is_expanded(&self) -> bool {
+        self.mode != PanelMode::Compact
+    }
+
+    pub fn wants_keyboard(&self) -> bool {
+        self.active_input != ActiveInput::None || self.recording_kb.is_some()
+    }
+
+    pub fn open_hud(&mut self) {
+        self.mode = PanelMode::Hud;
+        self.user_minimized = false;
+        self.recording_kb = None;
+    }
+
+    pub fn toggle_hud(&mut self) {
+        if self.mode == PanelMode::Hud {
+            self.collapse_to_compact();
+        } else {
+            self.open_hud();
+        }
+    }
+
+    pub fn open_chat(&mut self) {
+        self.mode = PanelMode::Chat;
+        self.active_input = ActiveInput::Chat;
+        self.user_minimized = false;
+        self.recording_kb = None;
+    }
+
+    pub fn open_orb(&mut self) {
+        self.mode = PanelMode::Voice;
+        self.voice_tab = 1;
+        self.voice_listening = true;
+        self.voice_status_text = "Listening... speak or click orb to stop".into();
+        self.user_minimized = false;
+        self.recording_kb = None;
+    }
+
+    pub fn open_settings(&mut self, tab: usize) {
+        self.mode = PanelMode::Settings;
+        self.settings_tab = tab.min(3);
+        self.user_minimized = false;
+        self.recording_kb = None;
+        self.active_input = ActiveInput::None;
+    }
+
+    pub fn open_dropzone(&mut self) {
+        self.mode = PanelMode::Dropzone;
+        self.user_minimized = false;
+        self.recording_kb = None;
+        self.active_input = ActiveInput::None;
+    }
+
+    pub fn open_spotlight(&mut self) {
+        self.mode = PanelMode::Spotlight;
+        self.active_input = ActiveInput::Spotlight;
+        self.user_minimized = false;
+        self.recording_kb = None;
+    }
+
+    pub fn open_quick_memo(&mut self) {
+        self.mode = PanelMode::Hud;
+        self.memo_open = true;
+        self.active_input = ActiveInput::QuickMemo;
+        self.user_minimized = false;
+    }
+
+    pub fn collapse_to_compact(&mut self) {
+        self.mode = PanelMode::Compact;
+        self.memo_open = false;
+        self.active_input = ActiveInput::None;
+        self.recording_kb = None;
+    }
+
+    pub fn minimize_notch(&mut self) {
+        self.collapse_to_compact();
+        self.pinned = false;
+        self.user_minimized = true;
+    }
+
+    pub fn handle_esc(&mut self) {
+        if self.recording_kb.is_some() {
+            self.recording_kb = None;
+            return;
+        }
+        if self.active_input != ActiveInput::None && self.mode == PanelMode::Hud {
+            self.active_input = ActiveInput::None;
+            self.memo_open = false;
+            return;
+        }
+        if self.mode != PanelMode::Compact {
+            self.collapse_to_compact();
+        }
+    }
+
+    pub fn push_toast(&mut self, title: impl Into<String>, sub: impl Into<String>, accent: u32, secs: u64) {
+        self.local_toast = Some(LocalToast {
+            title: title.into(),
+            sub: sub.into(),
+            accent,
+            until: Instant::now() + Duration::from_secs(secs.max(2)),
+        });
+    }
+
+    pub fn push_lock_key(&mut self, label: impl Into<String>, on: bool) {
+        self.lock_pill = Some((label.into(), on, Instant::now() + Duration::from_millis(1350)));
+    }
+
+    pub fn push_native_otp(&mut self, code: String, source: String) {
+        self.native_otp = Some((code, source, Instant::now() + Duration::from_secs(16)));
+    }
+
+    pub fn on_update_result(&mut self, latest_tag: String, available: bool, msg: String) {
+        if !latest_tag.is_empty() {
+            self.latest_version = latest_tag;
+        }
+        self.update_available = available;
+        self.update_status = msg;
+    }
+
+    pub fn on_drag_hover(&mut self, hovering: bool) {
+        self.file_drag_hover = hovering;
+        if hovering {
+            self.user_minimized = false;
+            if self.mode != PanelMode::Dropzone {
+                self.drag_auto_opened = true;
+                self.open_dropzone();
+            }
+        } else if self.drag_auto_opened && self.mode == PanelMode::Dropzone && self.drop_files.is_empty() {
+            self.drag_auto_opened = false;
+            self.collapse_to_compact();
+        }
+    }
+
+    pub fn on_file_dropped(&mut self, path: String) {
+        self.file_drag_hover = false;
+        self.drag_auto_opened = false;
+        let p = Path::new(&path);
+        let name = p
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&path)
+            .to_string();
+        let ext = p
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("FILE")
+            .to_uppercase();
+        if !self.drop_files.iter().any(|f| f.path == path) {
+            self.drop_files.push(DropFile { path, name, ext });
+            self.drop_selected = self.drop_files.len().saturating_sub(1);
+        }
+        self.drop_status.clear();
+        self.mode = PanelMode::Dropzone;
+        self.user_minimized = false;
+    }
+
+    pub(crate) fn timer_drum_val(&self, u: usize) -> u32 {
+        self.timer_drum_ticks[u].rem_euclid(TIMER_DRUM_MOD[u]) as u32
+    }
+
+    pub(crate) fn step_timer_drum(&mut self, u: usize, delta: i32, with_sound: bool) {
+        if delta == 0 || u >= 3 {
+            return;
+        }
+        self.timer_drum_ticks[u] += delta;
+        self.timer_wheel_spr[u].set_target(self.timer_drum_ticks[u] as f32 * TIMER_DRUM_ROW_H, 20.0);
+        if self.timer_drum_val(0) == 0 && self.timer_drum_val(2) == 0 {
+            self.timer_preset_min = self.timer_drum_val(1);
+        } else {
+            self.timer_preset_min = 0;
+        }
+        if with_sound && self.prefs.customization.sound_effects {
+            self.pending_wav = Some("ios_wheel_tick_v2.wav");
+        }
+    }
+
+    pub(crate) fn set_timer_drum_val(&mut self, u: usize, target_val: i32, with_sound: bool) {
+        if u >= 3 {
+            return;
+        }
+        let m = TIMER_DRUM_MOD[u];
+        let cur = self.timer_drum_ticks[u].rem_euclid(m);
+        let target = target_val.rem_euclid(m);
+        let mut diff = target - cur;
+        if diff > m / 2 {
+            diff -= m;
+        }
+        if diff < -m / 2 {
+            diff += m;
+        }
+        if diff != 0 {
+            self.step_timer_drum(u, diff, with_sound);
+        }
+    }
+
+    pub fn on_scroll(&mut self, delta: i32, mx: f32, my: f32) {
+        let step = if delta > 0 { -1 } else { 1 };
+        if self.mode == PanelMode::Hud {
+            let cx = self.center_x();
+            let left = cx - self.cur_w * 0.5;
+            let focus_card = Rect::new(left + 12.0, 48.0, (self.cur_w - 34.0) * 0.5, 166.0);
+            if focus_card.contains(mx, my) {
+                self.stack_idx = ((self.stack_idx as i32 + step).rem_euclid(3)) as usize;
+                return;
+            }
+        }
+        if self.mode == PanelMode::Tools && self.tools_tab == 2 {
+            let cx = self.center_x();
+            let left = cx - self.cur_w * 0.5;
+            let body_w = self.cur_w - 24.0;
+            let lw = (body_w - 10.0) * 0.48;
+            let picker_r = Rect::new(left + 22.0, 48.0 + 30.0, lw - 20.0, 102.0);
+            if picker_r.contains(mx, my) {
+                let col = (((mx - picker_r.x) / (picker_r.w / 3.0)).floor() as usize).min(2);
+                self.step_timer_drum(col, step, true);
+                return;
+            }
+        }
+        if self.mode == PanelMode::Lyrics && self.lyrics_max_px > 0.0 {
+            let next_t = (self.lyrics_scroll_px.target + (step as f32) * LYRIC_ROW_H).clamp(0.0, self.lyrics_max_px);
+            self.lyrics_scroll_px.set_target(next_t, 12.0);
+            self.lyrics_browse_until = Some(Instant::now() + Duration::from_millis(2400));
+            return;
+        }
+        if self.mode == PanelMode::Settings && self.settings_tab == 1 {
+            self.cust_scroll = (self.cust_scroll + (step as f32) * 28.0).clamp(0.0, 82.0);
+        }
+        if self.mode == PanelMode::Chat {
+            self.chat_scroll = (self.chat_scroll + (step as f32) * 28.0).clamp(0.0, 600.0);
+        }
+    }
+
+    pub fn on_char_input(&mut self, ch: char) {
+        let target = self.active_input_mut();
+        if let Some(buf) = target {
+            if buf.len() < 320 {
+                buf.push(ch);
+            }
+        }
+    }
+
+    pub fn on_backspace(&mut self) {
+        if let Some(slot) = self.recording_kb.take() {
+            self.prefs.keybinds.set_slot(slot, "Disabled".into());
+            self.prefs.save();
+            return;
+        }
+        if let Some(buf) = self.active_input_mut() {
+            buf.pop();
+        }
+    }
+
+    pub fn on_paste(&mut self, text: &str) {
+        let clean = text.replace(['\r', '\n'], " ");
+        if let Some(buf) = self.active_input_mut() {
+            let room = 320usize.saturating_sub(buf.len());
+            if room > 0 {
+                buf.push_str(&clean.chars().take(room).collect::<String>());
+            }
+        }
+    }
+
+    pub fn on_key_combo_recorded(&mut self, combo: String) -> bool {
+        if let Some(slot) = self.recording_kb.take() {
+            self.prefs.keybinds.set_slot(slot, combo);
+            self.prefs.save();
+            return true;
+        }
+        false
+    }
+
+    pub fn on_enter(&mut self, bridge: &BackendBridge, hw: &HardwareSnapshot, audio: &CoreAudioEngine) -> UiAction {
+        match self.active_input {
+            ActiveInput::QuickMemo => {
+                let txt = self.memo_input.trim().to_string();
+                if !txt.is_empty() {
+                    self.prefs.memos.push(txt.clone());
+                    if !self.prefs.scratchpad.is_empty() {
+                        self.prefs.scratchpad.push('\n');
+                    }
+                    self.prefs.scratchpad.push_str(&format!("• {txt}"));
+                    self.prefs.save();
+                    self.memo_input.clear();
+                    self.memo_saved_until = Some(Instant::now() + Duration::from_secs(2));
+                    bridge.post_async("/memo", serde_json::json!({ "text": txt }).to_string());
+                }
+                UiAction::None
+            }
+            ActiveInput::TaskAdd => {
+                let txt = self.task_input.trim().to_string();
+                if !txt.is_empty() {
+                    let next_id = self.prefs.tasks.iter().map(|t| t.id).max().unwrap_or(0) + 1;
+                    self.prefs.tasks.insert(0, TaskItem { id: next_id, text: txt.clone(), done: false });
+                    self.prefs.save();
+                    self.task_input.clear();
+                    bridge.post_async("/task-add", serde_json::json!({ "text": txt }).to_string());
+                }
+                UiAction::None
+            }
+            ActiveInput::Chat => {
+                let q = self.chat_input.trim().to_string();
+                if !q.is_empty() {
+                    self.chat_input.clear();
+                    self.dispatch_chat_prompt(q, bridge, hw, audio);
+                }
+                UiAction::None
+            }
+            ActiveInput::Spotlight => {
+                let q = self.spotlight_input.trim().to_string();
+                if !q.is_empty() {
+                    self.run_spotlight_query(q, bridge, hw, audio)
+                } else {
+                    UiAction::None
+                }
+            }
+            ActiveInput::SetName | ActiveInput::SetCity | ActiveInput::SetGemini | ActiveInput::SetGroq => {
+                self.prefs.save();
+                self.settings_saved_until = Some(Instant::now() + Duration::from_secs(2));
+                let city = self.prefs.general.city.clone();
+                UiAction::UpdateCity(city)
+            }
+            _ => UiAction::None,
+        }
+    }
+
+    fn active_input_mut(&mut self) -> Option<&mut String> {
+        match self.active_input {
+            ActiveInput::QuickMemo => Some(&mut self.memo_input),
+            ActiveInput::TaskAdd => Some(&mut self.task_input),
+            ActiveInput::Chat => Some(&mut self.chat_input),
+            ActiveInput::Spotlight => Some(&mut self.spotlight_input),
+            ActiveInput::Scratchpad => Some(&mut self.prefs.scratchpad),
+            ActiveInput::SetName => Some(&mut self.prefs.general.user_name),
+            ActiveInput::SetCity => Some(&mut self.prefs.general.city),
+            ActiveInput::SetGemini => Some(&mut self.prefs.general.gemini_key),
+            ActiveInput::SetGroq => Some(&mut self.prefs.general.groq_key),
+            ActiveInput::None => None,
+        }
+    }
+
+    pub(crate) fn dispatch_chat_prompt(
+        &mut self,
+        prompt: String,
+        bridge: &BackendBridge,
+        hw: &HardwareSnapshot,
+        audio: &CoreAudioEngine,
+    ) {
+        self.chat_messages.push(ChatMessage { is_user: true, text: prompt.clone() });
+        match try_execute_fast(&prompt, audio, hw.metrics, hw.battery) {
+            FastCmdResult::Handled(reply) => {
+                self.chat_messages.push(ChatMessage { is_user: false, text: reply });
+                self.done_anim_started = Some(Instant::now());
+                return;
+            }
+            FastCmdResult::StartTimer(secs, lbl) => {
+                self.focus_timer.start(secs, lbl.clone());
+                self.focus_label = lbl.clone();
+                self.chat_messages.push(ChatMessage {
+                    is_user: false,
+                    text: format!("Started {lbl} ({}m), Sir.", (secs / 60).max(1)),
+                });
+                return;
+            }
+            FastCmdResult::StopTimer => {
+                self.focus_timer.stop();
+                self.chat_messages.push(ChatMessage {
+                    is_user: false,
+                    text: "Focus timer stopped, Sir.".into(),
+                });
+                return;
+            }
+            FastCmdResult::NotMatched => {}
+        }
+
+        // Dispatch asynchronously to the full 99-tool autonomous JARVIS Agent (with auto screen vision & TTS)
+        self.ai_busy = true;
+        self.ai_status_note = "Running agent...".into();
+        let speak_reply = self.mode == PanelMode::Voice && self.prefs.general.speak_reply;
+        if self.mode == PanelMode::Voice {
+            self.voice_status_text = format!("“{}” · Running agent...", prompt.chars().take(42).collect::<String>());
+        }
+        let pending = Arc::clone(&self.ai_pending);
+        let p_clone = prompt.clone();
+        std::thread::spawn(move || {
+            let reply = local_ai::agent_turn_sync(&p_clone, speak_reply).unwrap_or_else(|| {
+                "Agent offline — start `py main.py` or LM Studio (port 1234), Sir.".into()
+            });
+            if let Ok(mut g) = pending.lock() {
+                *g = Some(reply);
+            }
+        });
+        let _ = bridge;
+    }
+
+    pub(crate) fn run_spotlight_query(
+        &mut self,
+        q: String,
+        bridge: &BackendBridge,
+        hw: &HardwareSnapshot,
+        audio: &CoreAudioEngine,
+    ) -> UiAction {
+        if let Some(val) = eval_simple_math(&q) {
+            self.spotlight_input.clear();
+            self.push_toast(format!("= {val}"), "Copied result to clipboard", COL_GREEN, 3);
+            self.collapse_to_compact();
+            return UiAction::CopyText(val);
+        }
+        match try_execute_fast(&q, audio, hw.metrics, hw.battery) {
+            FastCmdResult::Handled(reply) => {
+                self.spotlight_input.clear();
+                self.push_toast("Command Executed", reply, COL_GREEN, 3);
+                self.collapse_to_compact();
+                UiAction::None
+            }
+            FastCmdResult::StartTimer(secs, lbl) => {
+                self.focus_timer.start(secs, lbl.clone());
+                self.focus_label = lbl;
+                self.spotlight_input.clear();
+                self.collapse_to_compact();
+                UiAction::None
+            }
+            FastCmdResult::StopTimer => {
+                self.focus_timer.stop();
+                self.spotlight_input.clear();
+                self.collapse_to_compact();
+                UiAction::None
+            }
+            FastCmdResult::NotMatched => {
+                self.spotlight_input.clear();
+                self.open_chat();
+                self.dispatch_chat_prompt(q, bridge, hw, audio);
+                UiAction::NeedsWindowFocus(true)
+            }
+        }
+    }
+
+    pub fn is_actively_animating(&self, hw: &HardwareSnapshot, be: &BackendSnapshot) -> bool {
+        let settling = self.spr_w.is_animating()
+            || self.spr_h.is_animating()
+            || self.lyrics_scroll_px.is_animating()
+            || self.timer_wheel_spr.iter().any(|s| s.is_animating());
+        let media_playing = hw.media.playing || be.media.playing;
+        let voice_live = self.voice_listening || hw.voice_recording || be.dictate.active || be.voice.recording;
+        let orb_visible = self.mode == PanelMode::Voice && self.voice_tab == 1;
+        settling
+            || media_playing
+            || voice_live
+            || orb_visible
+            || self.done_anim_started.is_some()
+            || self.ai_busy
+            || self.dragging.is_some()
+            || self.timer_drum_drag.is_some()
+            || self.file_drag_hover
+            || hw.call_active
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_and_render(
+        &mut self,
+        gfx: &mut GpuRenderer,
+        hw: &HardwareSnapshot,
+        be: &BackendSnapshot,
+        local_ai: &LocalAiStatus,
+        bridge: &BackendBridge,
+        audio: &CoreAudioEngine,
+        mx: f32,
+        my: f32,
+        lbtn: bool,
+        just_clicked: bool,
+        just_released: bool,
+        right_clicked: bool,
+    ) -> UiAction {
+        let now = Instant::now();
+        let dt = now.duration_since(self.last_frame).as_secs_f32().clamp(0.001, 0.05);
+        self.last_frame = now;
+        let t_sec = now.duration_since(self.start_time).as_secs_f32();
+        let mut action = UiAction::None;
+
+        // 1. Pull pending async AI reply
+        if let Ok(mut g) = self.ai_pending.lock() {
+            if let Some(reply) = g.take() {
+                self.ai_busy = false;
+                self.ai_status_note.clear();
+                if self.mode == PanelMode::Dropzone {
+                    self.drop_status = reply.chars().take(120).collect();
+                } else if self.mode == PanelMode::Voice {
+                    self.voice_reply_text = reply.clone();
+                    self.voice_status_text = "Reply ready".into();
+                    self.voice_history.insert(0, reply);
+                    self.voice_history.truncate(20);
+                } else {
+                    self.chat_messages.push(ChatMessage { is_user: false, text: reply });
+                }
+            }
+        }
+
+        // 2. Pull extracted album art palette from C++ WIC
+        if let Some((c1, c2)) = gfx.album_palette() {
+            self.alb_c1 = c1;
+            self.alb_c2 = c2;
+            self.has_alb_palette = true;
+        } else {
+            self.has_alb_palette = false;
+        }
+
+        // 3. Volume HUD transient trigger
+        if self.last_vol >= 0.0 {
+            let vol_diff = (hw.master_vol - self.last_vol).abs();
+            if vol_diff > 0.015 || hw.master_muted != self.last_muted {
+                if self.mode == PanelMode::Compact {
+                    self.hud_slider_until = Some(now + Duration::from_millis(1600));
+                }
+            }
+        }
+        self.last_vol = hw.master_vol;
+        self.last_muted = hw.master_muted;
+
+        // 4. Sync optional Python bridge events (toasts, permission gate)
+        if be.toast_seq != self.last_toast_seq && be.toast_seq > 0 {
+            self.last_toast_seq = be.toast_seq;
+            self.push_toast(be.toast_title.clone(), be.toast_body.clone(), self.prefs.customization.accent_col(), 5);
+        }
+        if let Some(ref bp) = be.permission {
+            if bp.active && bp.seq != self.last_perm_seq {
+                self.last_perm_seq = bp.seq;
+                self.perm_prompt = Some(PermissionPrompt {
+                    token: bp.token.clone(),
+                    title: bp.title.clone(),
+                    summary: bp.summary.clone(),
+                    meta: if bp.source.is_empty() {
+                        "Jarvis Agent · Action Confirmation".into()
+                    } else {
+                        bp.source.clone()
+                    },
+                    expires_at: now + Duration::from_secs(bp.expires_in.max(15) as u64),
+                });
+                self.mode = PanelMode::Permission;
+            }
+        }
+        if let Some(ref p) = self.perm_prompt {
+            if now >= p.expires_at {
+                self.perm_prompt = None;
+                if self.mode == PanelMode::Permission {
+                    self.collapse_to_compact();
+                }
+            }
+        }
+
+        // 5. Tick Focus Timer
+        let (local_t_act, _rem, local_t_frac, local_t_fmt, just_fin) = self.focus_timer.tick();
+        if let Some(lbl) = just_fin {
+            self.push_toast("Focus Complete!", format!("{lbl} finished"), COL_GREEN, 5);
+            self.done_anim_started = Some(now);
+            if self.prefs.customization.sound_effects {
+                action = UiAction::PlayWav("ping.wav");
+            }
+        }
+        let timer_active = local_t_act || be.clock.active;
+        let timer_fmt = if local_t_act {
+            local_t_fmt
+        } else if be.clock.active {
+            if be.clock.formatted.is_empty() {
+                fmt_mmss(be.clock.seconds)
+            } else {
+                be.clock.formatted.clone()
+            }
+        } else {
+            format!("{:02}:00", self.prefs.customization.focus_minutes)
+        };
+        let timer_frac = if local_t_act {
+            local_t_frac
+        } else if be.clock.active {
+            be.clock.frac.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+
+        // 6. Animate WASAPI audio bars, Voice waveform & silky continuous Orb phase integrator
+        let media_playing = hw.media.playing || be.media.playing;
+        let raw_energy = (hw.spk_peak.max(hw.mic_peak) * 1.65).clamp(0.0, 1.0);
+        self.smooth_energy += (raw_energy - self.smooth_energy) * (dt * 12.0).min(1.0);
+
+        let orb_target = if self.voice_listening || hw.voice_recording || be.voice.recording {
+            (0.22 + hw.mic_peak * 1.45 + hw.spk_peak * 0.45).clamp(0.18, 1.0)
+        } else {
+            (0.08 + hw.spk_peak * 0.55).clamp(0.08, 0.65)
+        };
+        let orb_rate = if orb_target > self.orb_energy { 5.2 } else { 2.3 };
+        self.orb_energy += (orb_target - self.orb_energy) * (dt * orb_rate).min(1.0);
+        // Monotonic phase integration — NEVER jumps or reverses when audio spikes!
+        self.orb_phase += dt * (0.95 + self.orb_energy * 1.55);
+        if self.orb_phase > 6283.185 {
+            self.orb_phase -= 6283.185;
+        }
+        // True song-faithful 6-band FFT ballistic gravity physics (zero fake sine waves!)
+        // Bar 0=Sub-Bass/Kick, 1=Bass, 2=Low-Mid, 3=Vocals/Lead, 4=Snare/Synth, 5=Hi-Hats/Air
+        for i in 0..6 {
+            let target = if media_playing {
+                (0.16 + hw.bands[i] * 0.84).clamp(0.16, 1.0)
+            } else {
+                0.15
+            };
+            let cur = self.vis_bars[i];
+            if target >= cur {
+                // Instant punchy upward attack on drum/vocal transients
+                self.vis_bars[i] = cur + (target - cur) * (dt * 38.0).min(1.0);
+                self.vis_vel[i] = 0.0;
+            } else {
+                // Natural weighted gravitational falloff (Apple Music feel)
+                self.vis_vel[i] = (self.vis_vel[i] + 4.2 * dt).min(3.1);
+                let next = cur - self.vis_vel[i] * dt;
+                if next <= target {
+                    self.vis_bars[i] = target;
+                    self.vis_vel[i] = 0.0;
+                } else {
+                    self.vis_bars[i] = next;
+                }
+            }
+        }
+        // Track call start time & animate true dual-voice call visualizer:
+        //   Left 3 bars (Green)  = Your live microphone (hw.mic_peak)
+        //   Right 3 bars (Amber) = Remote caller audio (hw.spk_peak + vocal FFT bands)
+        if hw.call_active {
+            if self.call_started_at.is_none() {
+                self.call_started_at = Some(now);
+            }
+        } else {
+            self.call_started_at = None;
+        }
+        let mic_lvl = if hw.mic_muted {
+            0.0
+        } else {
+            ((hw.mic_peak - 0.004).max(0.0) * 5.2).powf(0.62).clamp(0.0, 1.0)
+        };
+        let spk_vocal = (hw.bands[2] * 0.45 + hw.bands[3] * 0.55).clamp(0.0, 1.0);
+        let spk_lvl = ((hw.spk_peak - 0.004).max(0.0) * 3.4)
+            .powf(0.65)
+            .max(if hw.spk_peak > 0.008 { spk_vocal * 0.85 } else { 0.0 })
+            .clamp(0.0, 1.0);
+        let mic_shape: [f32; 3] = [0.76, 1.0, 0.82];
+        let spk_shape: [f32; 3] = [0.84, 1.0, 0.74];
+        for i in 0..6 {
+            let target = if hw.call_active {
+                if i < 3 {
+                    let mod_v = 0.82 + 0.18 * (t_sec * (11.0 + i as f32 * 3.1) + i as f32 * 1.7).sin();
+                    (0.15 + mic_lvl * mic_shape[i] * mod_v * 0.85).clamp(0.15, 1.0)
+                } else {
+                    let j = i - 3;
+                    let band_j = hw.bands[(j + 1).min(4)];
+                    let mix_v = spk_lvl * 0.65 + (if hw.spk_peak > 0.008 { band_j * 0.35 } else { 0.0 });
+                    let mod_v = 0.85 + 0.15 * (t_sec * (10.5 + j as f32 * 2.9) + j as f32 * 2.1).cos();
+                    (0.15 + mix_v * spk_shape[j] * mod_v * 0.85).clamp(0.15, 1.0)
+                }
+            } else {
+                0.15
+            };
+            let cur = self.call_bars[i];
+            if target >= cur {
+                self.call_bars[i] = cur + (target - cur) * (dt * 34.0).min(1.0);
+                self.call_vel[i] = 0.0;
+            } else {
+                self.call_vel[i] = (self.call_vel[i] + 4.6 * dt).min(3.2);
+                let next = cur - self.call_vel[i] * dt;
+                if next <= target {
+                    self.call_bars[i] = target;
+                    self.call_vel[i] = 0.0;
+                } else {
+                    self.call_bars[i] = next;
+                }
+            }
+        }
+
+        for (i, bar) in self.voice_bars.iter_mut().enumerate() {
+            let fi = i as f32;
+            let active = self.voice_listening || hw.voice_recording || be.dictate.active || be.voice.recording;
+            let target = if active {
+                let wave = 0.5 + 0.5 * (t_sec * (7.5 + fi * 1.1) + fi * 0.85).sin();
+                (0.24 + (0.32 + mic_lvl * 0.68) * wave).clamp(0.20, 1.0)
+            } else {
+                0.22
+            };
+            *bar += (target - *bar) * (dt * 18.0).min(1.0);
+        }
+
+        // 7. Determine Compact visual & Hover reveal (with stable hitbox + 220ms retract grace!)
+        let cx = self.center_x();
+        let pill_h_pref = self.prefs.customization.pill_height.clamp(24.0, 38.0);
+        let hover_y_limit = if self.hovering_pill {
+            (self.cur_h.max(pill_h_pref) + 14.0)
+        } else {
+            self.cur_h.max(10.0) + 8.0
+        };
+        let top_hover = (mx - cx).abs() <= (self.cur_w * 0.5 + 24.0).max(118.0)
+            && my >= -2.0
+            && my <= hover_y_limit;
+
+        if top_hover {
+            self.leave_since = None;
+            if self.hover_since.is_none() {
+                self.hover_since = Some(now);
+            }
+            if self.user_minimized && my <= 3.0 && (mx - cx).abs() <= 96.0 {
+                self.user_minimized = false;
+            }
+            self.hovering_pill = self.mode == PanelMode::Compact;
+        } else {
+            self.hover_since = None;
+            if self.leave_since.is_none() {
+                self.leave_since = Some(now);
+            }
+            let grace_active = self.hovering_pill
+                && self
+                    .leave_since
+                    .map(|ls| now.duration_since(ls) < Duration::from_millis(220))
+                    .unwrap_or(false);
+            self.hovering_pill = self.mode == PanelMode::Compact && grace_active;
+        }
+
+        // Auto-collapse expanded HUD on mouse leave if not pinned & not typing & not dragging
+        if self.mode == PanelMode::Hud
+            && !self.pinned
+            && !self.wants_keyboard()
+            && self.dragging.is_none()
+        {
+            let inside_expanded = (mx - cx).abs() <= (self.cur_w * 0.5 + 24.0)
+                && my >= -4.0
+                && my <= (self.cur_h + 24.0);
+            if !inside_expanded {
+                if let Some(ls) = self.leave_since {
+                    if now.duration_since(ls) >= Duration::from_millis(520) {
+                        self.collapse_to_compact();
+                    }
+                }
+            }
+        }
+
+        // Expire transient pills
+        if let Some(u) = self.hud_slider_until {
+            if now >= u { self.hud_slider_until = None; }
+        }
+        if let Some((_, _, u)) = self.lock_pill {
+            if now >= u { self.lock_pill = None; }
+        }
+        if let Some(ref t) = self.local_toast {
+            if now >= t.until { self.local_toast = None; }
+        }
+        if let Some((_, _, u)) = self.native_otp {
+            if now >= u { self.native_otp = None; }
+        }
+        if let Some(st) = self.done_anim_started {
+            if now.duration_since(st) >= Duration::from_millis(1350) {
+                self.done_anim_started = None;
+            }
+        }
+
+        let compact_visual = self.resolve_compact_visual(hw, be, timer_active);
+        if compact_visual != CompactVisual::Tucked {
+            self.last_compact_visual = compact_visual;
+        }
+
+        // 8. Target Dimensions (exact v2.4.1 Apple HIG proportions + live Customize scale/height!)
+        let scale_w = self.prefs.customization.pill_width_scale.clamp(0.80, 1.30);
+        let pill_h = self.prefs.customization.pill_height.clamp(24.0, 38.0);
+        let (tw, th) = match self.mode {
+            PanelMode::Hud => (616.0, if self.memo_open { 314.0 } else { 268.0 }),
+            PanelMode::Dropzone => (564.0, 246.0),
+            PanelMode::Permission => (476.0, 172.0),
+            PanelMode::Tools => (640.0, 274.0),
+            PanelMode::Lyrics => (604.0, 268.0),
+            PanelMode::Chat => (584.0, if self.chat_messages.is_empty() { 360.0 } else { 468.0 }),
+            PanelMode::Voice => (544.0, 308.0),
+            PanelMode::Spotlight => (548.0, 316.0),
+            PanelMode::Settings => match self.settings_tab {
+                0 => (636.0, 348.0),
+                1 => (636.0, 434.0),
+                2 => (636.0, 368.0),
+                _ => (636.0, 364.0),
+            },
+            PanelMode::Weather => (604.0, 276.0),
+            PanelMode::Compact => match compact_visual {
+                CompactVisual::Tucked => (108.0 * scale_w, 0.0),
+                CompactVisual::Ambient => {
+                    let w = if self.prefs.customization.show_ambient_clock {
+                        if self.hovering_pill { 150.0 } else { 138.0 }
+                    } else if self.hovering_pill {
+                        96.0
+                    } else {
+                        86.0
+                    };
+                    let h = if self.hovering_pill { pill_h + 4.0 } else { pill_h };
+                    (w * scale_w, h)
+                }
+                CompactVisual::LiveStrip { music, call, timer } => {
+                    let hov = self.hovering_pill;
+                    let extra_hr = if timer_fmt.len() > 5 { 18.0 } else { 0.0 };
+                    let (bw, bh) = match (music, call, timer) {
+                        (true, false, false) => if hov { (284.0, pill_h + 4.0) } else { (252.0, pill_h) },
+                        (false, true, false) => if hov { (198.0, pill_h + 4.0) } else { (168.0, pill_h) },
+                        (false, false, true) => if hov { (172.0 + extra_hr, pill_h + 4.0) } else { (158.0 + extra_hr, pill_h) },
+                        (true, true, false) => if hov { (422.0, pill_h + 6.0) } else { (374.0, pill_h) },
+                        (true, false, true) => if hov { (374.0, pill_h + 6.0) } else { (336.0, pill_h) },
+                        (false, true, true) => if hov { (316.0, pill_h + 6.0) } else { (280.0, pill_h) },
+                        (true, true, true) => if hov { (504.0, pill_h + 6.0) } else { (456.0, pill_h) },
+                        (false, false, false) => (138.0, pill_h),
+                    };
+                    (bw * scale_w, bh)
+                }
+                CompactVisual::Voice => {
+                    let vw = if !be.dictate.preview.is_empty() { 236.0 } else { 182.0 };
+                    (vw * scale_w, pill_h)
+                }
+                CompactVisual::VoiceDone => (68.0, pill_h),
+                CompactVisual::HudSlider => (212.0 * scale_w, (pill_h - 2.0).max(26.0)),
+                CompactVisual::LockKey => (104.0, 24.0),
+                CompactVisual::Otp => (260.0 * scale_w, pill_h),
+                CompactVisual::LiveActivity => (268.0 * scale_w, (pill_h - 2.0).max(26.0)),
+                CompactVisual::Toast => (436.0, 74.0),
+                CompactVisual::IncomingCall => (376.0, 66.0),
+            },
+        };
+        self.target_w = tw;
+        self.target_h = th;
+
+        // 9. Exact Critically Damped Spring Physics (zero bounce, live AnimSpeed omega!)
+        let (omega_open, omega_close) = self.prefs.customization.anim_speed.omegas();
+        let expanding = tw > self.cur_w || th > self.cur_h;
+        let omega = if expanding { omega_open } else { omega_close };
+        self.spr_w.set_target(tw, omega);
+        self.spr_h.set_target(th, omega);
+        self.spr_w.step(dt);
+        self.spr_h.step(dt);
+        self.cur_w = self.spr_w.value;
+        self.cur_h = self.spr_h.value;
+        self.cur_ear = (self.cur_h * 0.5).min(16.0);
+
+        // 10. Handle active slider dragging (including 144Hz smooth media scrubbing!)
+        let media_dur_now = if hw.media.dur_sec > 0.5 { hw.media.dur_sec } else { be.media.dur_sec };
+        if let Some((_, until)) = self.seek_hold {
+            if now >= until {
+                self.seek_hold = None;
+            }
+        }
+        if lbtn {
+            if let Some((sk, r)) = self.dragging {
+                let pct = ((mx - r.x) / r.w.max(1.0)).clamp(0.0, 1.0);
+                if sk == SliderKind::SeekMedia {
+                    self.seek_scrub_frac = Some(pct);
+                    // Live-seek song smoothly while scrubbing (throttled to ~160ms so Spotify stays silky)
+                    if media_dur_now > 1.0
+                        && now.duration_since(self.last_live_seek) >= Duration::from_millis(160)
+                        && (pct - self.last_live_seek_frac).abs() * media_dur_now >= 0.8
+                    {
+                        self.last_live_seek = now;
+                        self.last_live_seek_frac = pct;
+                        action = UiAction::SeekMedia(pct * media_dur_now);
+                    }
+                } else if let Some(act) = self.apply_slider_drag(sk, pct) {
+                    action = act;
+                }
+            }
+        }
+        if just_released && self.dragging.is_some() {
+            let drag_kind = self.dragging.map(|(k, _)| k);
+            self.dragging = None;
+            match drag_kind {
+                Some(SliderKind::SeekMedia) => {
+                    if let Some(frac) = self.seek_scrub_frac.take() {
+                        self.seek_hold = Some((frac, now + Duration::from_millis(700)));
+                        self.last_live_seek = now;
+                        self.last_live_seek_frac = frac;
+                        if media_dur_now > 1.0 {
+                            action = UiAction::SeekMedia(frac * media_dur_now);
+                        }
+                    }
+                }
+                Some(SliderKind::Volume) => {}
+                _ => self.prefs.save(),
+            }
+        }
+
+        // Smoothly interpolate visual seek bar fill at 144Hz (zero snapping or jitter!)
+        let target_seek_pct = if let Some(f) = self.seek_scrub_frac {
+            f
+        } else if let Some((f, _)) = self.seek_hold {
+            f
+        } else if media_dur_now > 1.0 {
+            let live_p = if hw.media.dur_sec > 0.5 { hw.media.live_pos_sec() } else { be.media.pos_sec };
+            (live_p / media_dur_now).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let seek_rate = if self.seek_scrub_frac.is_some() { 42.0 } else { 18.0 };
+        self.seek_display_pct += (target_seek_pct - self.seek_display_pct) * (dt * seek_rate).min(1.0);
+
+        // Smoothly step 3-drum iOS timer wheel springs + vertical drum dragging
+        if lbtn {
+            if let Some((u, r, start_my, start_ticks, mut moved)) = self.timer_drum_drag {
+                let dy = start_my - my;
+                if dy.abs() > 4.0 {
+                    moved = true;
+                }
+                let steps = (dy / 22.0).round() as i32;
+                let desired = start_ticks + steps;
+                if desired != self.timer_drum_ticks[u] {
+                    let d = desired - self.timer_drum_ticks[u];
+                    self.step_timer_drum(u, d, true);
+                }
+                self.timer_drum_drag = Some((u, r, start_my, start_ticks, moved));
+            }
+        }
+        if just_released {
+            if let Some((u, r, _start_my, _start_ticks, moved)) = self.timer_drum_drag.take() {
+                if !moved {
+                    let mid_y = r.y + r.h * 0.5;
+                    if my < mid_y - 14.0 {
+                        self.step_timer_drum(u, -1, true);
+                    } else if my > mid_y + 14.0 {
+                        self.step_timer_drum(u, 1, true);
+                    }
+                }
+            }
+        }
+        for spr in &mut self.timer_wheel_spr {
+            spr.step(dt);
+        }
+
+        // Smoothly step Apple Music-style synced lyrics scroll spring (sub-pixel 144Hz glide!)
+        if let Some(until) = self.lyrics_browse_until {
+            if now >= until {
+                self.lyrics_browse_until = None;
+            }
+        }
+        if !hw.lyrics.lines.is_empty() {
+            self.lyrics_max_px = ((hw.lyrics.lines.len().saturating_sub(1)) as f32) * LYRIC_ROW_H;
+            let live_t = hw.media.live_pos_sec() + self.lyrics_offset;
+            let active_idx = hw.lyrics.active_index(live_t).unwrap_or(0);
+            let target_px = (active_idx as f32) * LYRIC_ROW_H;
+            if hw.lyrics.key != self.lyrics_last_key {
+                self.lyrics_last_key = hw.lyrics.key.clone();
+                self.lyrics_browse_until = None;
+                self.lyrics_scroll_px = Spring::new(target_px, 9.2);
+            } else if self.lyrics_browse_until.is_none() {
+                // Critically damped glide: ~0.45s smooth Apple Music transition with zero overshoot
+                self.lyrics_scroll_px.set_target(target_px, 8.8);
+            }
+            self.lyrics_scroll_px.step(dt);
+        } else {
+            self.lyrics_max_px = 0.0;
+            if hw.lyrics.key != self.lyrics_last_key {
+                self.lyrics_last_key = hw.lyrics.key.clone();
+                self.lyrics_scroll_px = Spring::new(0.0, 9.2);
+            }
+        }
+
+        // 11. Handle clicks & right-clicks against previous frame's hit zones
+        if just_clicked && self.dragging.is_none() && self.timer_drum_drag.is_none() {
+            if let Some(hit) = self.hits.iter().rev().find(|z| z.rect.contains(mx, my)).cloned() {
+                action = self.handle_hit(hit.kind, mx, my, bridge, hw, audio);
+            } else if self.mode == PanelMode::Compact
+                && self.cur_h > 10.0
+                && (mx - cx).abs() <= self.cur_w * 0.5
+                && my >= 0.0
+                && my <= self.cur_h
+            {
+                self.open_hud();
+            } else if self.mode != PanelMode::Compact && self.active_input != ActiveInput::None {
+                self.active_input = ActiveInput::None;
+            }
+        }
+        if right_clicked {
+            if let Some(hit) = self.hits.iter().rev().find(|z| z.rect.contains(mx, my)).cloned() {
+                match hit.kind {
+                    HitKind::SwitchMode(PanelMode::Chat) => {
+                        self.open_orb();
+                    }
+                    HitKind::SwitchMode(PanelMode::Tools) => {
+                        self.open_spotlight();
+                        action = UiAction::NeedsWindowFocus(true);
+                    }
+                    HitKind::ToggleSpeakerMute | HitKind::ToggleAudioPopover => {
+                        action = UiAction::SetVolume(if hw.master_muted { 0.5 } else { 0.0 });
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // 12. Render GPU Frame
+        self.hits.clear();
+        if !gfx.begin_frame() {
+            return action;
+        }
+
+        if self.cur_h > 0.6 {
+            let max_r = self.prefs.customization.corner_radius.clamp(16.0, 36.0);
+            let corner_r = if self.cur_h <= 42.0 {
+                self.cur_h * 0.5
+            } else {
+                let t = ((self.cur_h - 42.0) / 140.0).clamp(0.0, 1.0);
+                (21.0 + (max_r - 21.0) * t).min(self.cur_h * 0.45)
+            };
+
+            let fill_col = self.prefs.customization.surface_col();
+            let rim_col = self.prefs.customization.rim_col();
+
+            gfx.draw_notch_shell(
+                cx,
+                self.cur_w,
+                self.cur_h,
+                corner_r,
+                self.cur_ear,
+                fill_col,
+                rim_col,
+                0,
+                0.0,
+            );
+
+            // Subtle 3-lobe ambient album mesh glow (controlled by Customize: show_album_glow & album_tint!)
+            if self.prefs.customization.show_album_glow
+                && self.prefs.customization.album_tint > 0.02
+                && self.cur_h >= 24.0
+                && (media_playing || self.mode == PanelMode::Voice)
+            {
+                let (mc1, mc2) = if self.mode == PanelMode::Voice {
+                    (self.prefs.customization.accent_col(), COL_VIOLET)
+                } else if self.has_alb_palette {
+                    (self.alb_c1, self.alb_c2)
+                } else {
+                    (self.prefs.customization.accent_col(), COL_GREEN)
+                };
+                gfx.draw_notch_mesh_glow(
+                    cx,
+                    self.cur_w,
+                    self.cur_h,
+                    corner_r,
+                    self.cur_ear,
+                    mc1,
+                    mc2,
+                    self.prefs.customization.album_tint,
+                    t_sec,
+                );
+            }
+
+            gfx.push_notch_clip(cx, self.cur_w, self.cur_h, corner_r, self.cur_ear);
+
+            // Smooth progressive content crossfade (smoothstep on BOTH width & height,
+            // and graceful fade-out while tucking back into the top bezel!)
+            let ref_w = if self.target_h <= 1.0 {
+                (138.0 * scale_w).max(1.0)
+            } else {
+                self.target_w.max(1.0)
+            };
+            let ref_h = if self.target_h <= 1.0 {
+                pill_h.max(1.0)
+            } else {
+                self.target_h.max(1.0)
+            };
+            let prog_w = (self.cur_w / ref_w).clamp(0.0, 1.0);
+            let prog_h = (self.cur_h / ref_h).clamp(0.0, 1.0);
+            let raw_alpha = if self.mode == PanelMode::Compact {
+                ((prog_w.min(prog_h) - 0.52) / 0.48).clamp(0.0, 1.0)
+            } else {
+                ((prog_w.min(prog_h) - 0.58) / 0.42).clamp(0.0, 1.0)
+            };
+            let content_alpha = raw_alpha * raw_alpha * (3.0 - 2.0 * raw_alpha);
+
+            if content_alpha > 0.02 {
+                match self.mode {
+                    PanelMode::Compact => {
+                        let draw_vis = if compact_visual == CompactVisual::Tucked {
+                            self.last_compact_visual
+                        } else {
+                            compact_visual
+                        };
+                        self.draw_compact_pill(
+                            gfx,
+                            draw_vis,
+                            content_alpha,
+                            hw,
+                            be,
+                            timer_active,
+                            &timer_fmt,
+                            timer_frac,
+                            t_sec,
+                            mx,
+                            my,
+                        );
+                    }
+                    PanelMode::Hud => {
+                        self.draw_expanded_hud(
+                            gfx,
+                            content_alpha,
+                            hw,
+                            be,
+                            local_ai,
+                            timer_active,
+                            &timer_fmt,
+                            timer_frac,
+                            t_sec,
+                            mx,
+                            my,
+                        );
+                    }
+                    PanelMode::Dropzone => self.draw_dropzone(gfx, content_alpha, mx, my),
+                    PanelMode::Permission => self.draw_permission_gate(gfx, content_alpha, mx, my),
+                    PanelMode::Settings => self.draw_settings_studio(gfx, content_alpha, mx, my),
+                    PanelMode::Voice => self.draw_voice_studio(gfx, content_alpha, t_sec, mx, my),
+                    PanelMode::Chat => self.draw_chat_page(gfx, content_alpha, local_ai, mx, my),
+                    PanelMode::Tools => self.draw_tools_page(gfx, content_alpha, mx, my),
+                    PanelMode::Spotlight => self.draw_spotlight_page(gfx, content_alpha, mx, my),
+                    PanelMode::Lyrics => self.draw_lyrics_page(gfx, content_alpha, hw, be, mx, my),
+                    PanelMode::Weather => self.draw_weather_page(gfx, content_alpha, hw, mx, my),
+                }
+            }
+
+            gfx.pop_clip();
+        }
+
+        gfx.end_frame(true);
+        if matches!(action, UiAction::None) {
+            if let Some(wav) = self.pending_wav.take() {
+                action = UiAction::PlayWav(wav);
+            }
+        }
+        action
+    }
+
+    fn resolve_compact_visual(
+        &self,
+        hw: &HardwareSnapshot,
+        be: &BackendSnapshot,
+        timer_active: bool,
+    ) -> CompactVisual {
+        if self.done_anim_started.is_some() {
+            return CompactVisual::VoiceDone;
+        }
+        if be.incoming_call.as_ref().map(|ic| ic.active).unwrap_or(false) {
+            return CompactVisual::IncomingCall;
+        }
+        if self.voice_listening || hw.voice_recording || be.dictate.active || be.voice.recording {
+            return CompactVisual::Voice;
+        }
+        if self.native_otp.is_some() {
+            return CompactVisual::Otp;
+        }
+        if self.lock_pill.is_some() {
+            return CompactVisual::LockKey;
+        }
+        if self.local_toast.is_some() {
+            return CompactVisual::Toast;
+        }
+        if self.hud_slider_until.is_some() {
+            return CompactVisual::HudSlider;
+        }
+        let music_live = hw.media.playing || be.media.playing;
+        if music_live || hw.call_active || timer_active {
+            return CompactVisual::LiveStrip {
+                music: music_live,
+                call: hw.call_active,
+                timer: timer_active,
+            };
+        }
+        if !be.live_activities.is_empty() {
+            return CompactVisual::LiveActivity;
+        }
+        if self.user_minimized || (self.prefs.customization.auto_hide_idle && !self.hovering_pill) {
+            return CompactVisual::Tucked;
+        }
+        CompactVisual::Ambient
+    }
+
+    fn apply_slider_drag(&mut self, kind: SliderKind, pct: f32) -> Option<UiAction> {
+        match kind {
+            SliderKind::Volume => Some(UiAction::SetVolume(pct)),
+            SliderKind::SeekMedia => None,
+            SliderKind::GlassOpacity => {
+                self.prefs.customization.glass_opacity = (0.70 + pct * 0.30).clamp(0.70, 1.0);
+                None
+            }
+            SliderKind::BorderOpacity => {
+                self.prefs.customization.border_opacity = (pct * 0.30).clamp(0.0, 0.30);
+                None
+            }
+            SliderKind::AlbumTint => {
+                self.prefs.customization.album_tint = (pct * 20.0).round() / 20.0;
+                None
+            }
+            SliderKind::PillWidthScale => {
+                self.prefs.customization.pill_width_scale = 0.80 + (pct * 25.0).round() * 0.02;
+                None
+            }
+            SliderKind::PillHeight => {
+                self.prefs.customization.pill_height = 24.0 + (pct * 14.0).round();
+                None
+            }
+            SliderKind::CornerRadius => {
+                self.prefs.customization.corner_radius = 16.0 + (pct * 20.0).round();
+                None
+            }
+            SliderKind::XOffset => {
+                let raw = -300.0 + pct * 600.0;
+                self.prefs.customization.x_offset = (raw / 10.0).round() * 10.0;
+                None
+            }
+        }
+    }
+
+    fn handle_hit(
+        &mut self,
+        kind: HitKind,
+        mx: f32,
+        my: f32,
+        bridge: &BackendBridge,
+        hw: &HardwareSnapshot,
+        audio: &CoreAudioEngine,
+    ) -> UiAction {
+        match kind {
+            HitKind::ExpandHud => {
+                self.open_hud();
+                UiAction::None
+            }
+            HitKind::Minimize => {
+                self.minimize_notch();
+                UiAction::None
+            }
+            HitKind::SwitchMode(m) => {
+                match m {
+                    PanelMode::Compact => self.collapse_to_compact(),
+                    PanelMode::Hud => self.open_hud(),
+                    PanelMode::Chat => {
+                        self.open_chat();
+                        return UiAction::NeedsWindowFocus(true);
+                    }
+                    PanelMode::Spotlight => {
+                        self.open_spotlight();
+                        return UiAction::NeedsWindowFocus(true);
+                    }
+                    PanelMode::Voice => {
+                        self.open_orb();
+                        return UiAction::StartVoiceRecord(false);
+                    }
+                    PanelMode::Settings => self.open_settings(self.settings_tab),
+                    PanelMode::Dropzone => self.open_dropzone(),
+                    other => {
+                        self.mode = other;
+                        self.active_input = ActiveInput::None;
+                    }
+                }
+                UiAction::None
+            }
+            HitKind::TogglePin => {
+                self.pinned = !self.pinned;
+                UiAction::None
+            }
+            HitKind::ToggleMemo => {
+                self.memo_open = !self.memo_open;
+                if self.memo_open {
+                    self.active_input = ActiveInput::QuickMemo;
+                    UiAction::NeedsWindowFocus(true)
+                } else {
+                    self.active_input = ActiveInput::None;
+                    UiAction::None
+                }
+            }
+            HitKind::SaveMemo => {
+                let prev = self.active_input;
+                self.active_input = ActiveInput::QuickMemo;
+                let a = self.on_enter(bridge, hw, audio);
+                self.active_input = prev;
+                a
+            }
+            HitKind::OpenNotes => {
+                self.mode = PanelMode::Tools;
+                self.tools_tab = 2;
+                self.active_input = ActiveInput::Scratchpad;
+                UiAction::NeedsWindowFocus(true)
+            }
+            HitKind::AskScreen => {
+                self.open_chat();
+                self.dispatch_chat_prompt(
+                    "Look at my screen right now and tell me what you see, Sir.".into(),
+                    bridge,
+                    hw,
+                    audio,
+                );
+                UiAction::NeedsWindowFocus(true)
+            }
+            HitKind::ToggleMuteVoice => UiAction::ToggleMicMute,
+            HitKind::ToggleOnlineVoice => {
+                self.voice_listening = !self.voice_listening;
+                bridge.post_async("/voice-toggle", "{}".into());
+                if self.voice_listening && self.prefs.customization.sound_effects {
+                    UiAction::PlayWav("ping.wav")
+                } else {
+                    UiAction::None
+                }
+            }
+            HitKind::StackPage(idx) => {
+                self.stack_idx = idx.min(2);
+                self.active_input = ActiveInput::None;
+                UiAction::None
+            }
+            HitKind::ToggleFocus => {
+                if self.focus_timer.active {
+                    self.focus_timer.stop();
+                    self.focus_sub = "Focus session paused".into();
+                } else {
+                    let secs = self.prefs.customization.focus_minutes * 60;
+                    self.focus_timer.start(secs, self.focus_label.clone());
+                    self.focus_sub = format!("{}m focus block active", self.prefs.customization.focus_minutes);
+                }
+                UiAction::None
+            }
+            HitKind::OpenTimerTools => {
+                self.mode = PanelMode::Tools;
+                self.tools_tab = 2;
+                self.active_input = ActiveInput::None;
+                UiAction::None
+            }
+            HitKind::ToggleTask(id) => {
+                if let Some(t) = self.prefs.tasks.iter_mut().find(|t| t.id == id) {
+                    t.done = !t.done;
+                    self.prefs.save();
+                }
+                UiAction::None
+            }
+            HitKind::FocusInput(inp) => {
+                self.active_input = inp;
+                UiAction::NeedsWindowFocus(true)
+            }
+            HitKind::MediaAction(cmd) => {
+                send_media_action(cmd);
+                UiAction::None
+            }
+            HitKind::SeekTrack(r) => {
+                let dur = hw.media.dur_sec;
+                if dur > 1.0 {
+                    let frac = ((mx - r.x) / r.w.max(1.0)).clamp(0.0, 1.0);
+                    return UiAction::SeekMedia(frac * dur);
+                }
+                UiAction::None
+            }
+            HitKind::ToggleSpeakerMute => {
+                UiAction::SetVolume(if hw.master_muted || hw.master_vol < 0.01 { 0.5 } else { 0.0 })
+            }
+            HitKind::ToggleAudioPopover => {
+                self.audio_popover_open = !self.audio_popover_open;
+                if self.audio_popover_open {
+                    self.audio_outputs = jarvis_core::audio::list_audio_outputs();
+                }
+                UiAction::None
+            }
+            HitKind::SelectAudioOutput(dev_id) => {
+                self.audio_popover_open = false;
+                UiAction::SetAudioOutput(dev_id)
+            }
+            HitKind::DragSlider(sk, r) => {
+                self.dragging = Some((sk, r));
+                let pct = ((mx - r.x) / r.w.max(1.0)).clamp(0.0, 1.0);
+                if sk == SliderKind::SeekMedia {
+                    self.seek_scrub_frac = Some(pct);
+                    let dur = hw.media.dur_sec;
+                    if dur > 1.0 {
+                        self.last_live_seek = Instant::now();
+                        self.last_live_seek_frac = pct;
+                        return UiAction::SeekMedia(pct * dur);
+                    }
+                    return UiAction::None;
+                }
+                self.apply_slider_drag(sk, pct).unwrap_or(UiAction::None)
+            }
+            HitKind::SelectDropFile(idx) => {
+                if idx < self.drop_files.len() {
+                    self.drop_selected = idx;
+                }
+                UiAction::None
+            }
+            HitKind::RemoveDropFile(idx) => {
+                if idx < self.drop_files.len() {
+                    self.drop_files.remove(idx);
+                    if self.drop_selected >= self.drop_files.len() {
+                        self.drop_selected = self.drop_files.len().saturating_sub(1);
+                    }
+                }
+                UiAction::None
+            }
+            HitKind::DropSummarize => {
+                if let Some(f) = self.drop_files.get(self.drop_selected).cloned() {
+                    let snippet = std::fs::read_to_string(&f.path)
+                        .map(|s| s.chars().take(2400).collect::<String>())
+                        .unwrap_or_else(|_| format!("File path: {}", f.path));
+                    let prompt = format!("Summarize `{}` in 2 crisp bullet points:\n\n{}", f.name, snippet);
+                    self.drop_status = format!("Summarizing {}...", f.name);
+                    self.ai_busy = true;
+                    let pending = Arc::clone(&self.ai_pending);
+                    std::thread::spawn(move || {
+                        let out = local_ai::chat_completion_sync(&prompt)
+                            .unwrap_or_else(|| "Connect LM Studio to summarize local files.".into());
+                        if let Ok(mut g) = pending.lock() {
+                            *g = Some(out);
+                        }
+                    });
+                }
+                UiAction::None
+            }
+            HitKind::DropExtractTasks => {
+                if let Some(f) = self.drop_files.get(self.drop_selected).cloned() {
+                    let next_id = self.prefs.tasks.iter().map(|t| t.id).max().unwrap_or(0) + 1;
+                    self.prefs.tasks.insert(0, TaskItem {
+                        id: next_id,
+                        text: format!("Review {}", f.name),
+                        done: false,
+                    });
+                    self.prefs.save();
+                    self.drop_status = format!("Added task for {} to Focus Tasks", f.name);
+                }
+                UiAction::None
+            }
+            HitKind::DropTelegram => {
+                if let Some(f) = self.drop_files.get(self.drop_selected).cloned() {
+                    bridge.post_async("/drop-telegram", serde_json::json!({ "path": f.path }).to_string());
+                    self.drop_status = format!("Queued {} for Telegram", f.name);
+                }
+                UiAction::None
+            }
+            HitKind::DropQr => {
+                if let Some(f) = self.drop_files.get(self.drop_selected).cloned() {
+                    return UiAction::OpenSendQr(f.path);
+                }
+                UiAction::OpenReceiveQr
+            }
+            HitKind::OpenReceiveQr => UiAction::OpenReceiveQr,
+            HitKind::CloseQrCard => {
+                self.qr_card.active = false;
+                UiAction::None
+            }
+            HitKind::CopyQrUrl => {
+                let u = self.qr_card.url.clone();
+                self.drop_status = "Copied AirDrop URL".into();
+                UiAction::CopyText(u)
+            }
+            HitKind::PermApprove => {
+                if let Some(p) = self.perm_prompt.take() {
+                    bridge.post_async("/permission-respond", serde_json::json!({ "token": p.token, "approved": true }).to_string());
+                }
+                self.done_anim_started = Some(Instant::now());
+                self.collapse_to_compact();
+                UiAction::None
+            }
+            HitKind::PermCancel => {
+                if let Some(p) = self.perm_prompt.take() {
+                    bridge.post_async("/permission-respond", serde_json::json!({ "token": p.token, "approved": false }).to_string());
+                }
+                self.collapse_to_compact();
+                UiAction::None
+            }
+            HitKind::SettingsTab(t) => {
+                self.settings_tab = t.min(3);
+                self.active_input = ActiveInput::None;
+                self.recording_kb = None;
+                UiAction::None
+            }
+            HitKind::SaveGeneralSettings => {
+                self.prefs.save();
+                self.settings_saved_until = Some(Instant::now() + Duration::from_secs(2));
+                UiAction::UpdateCity(self.prefs.general.city.clone())
+            }
+            HitKind::ToggleGeneralBool(idx) => {
+                let mut act = UiAction::None;
+                match idx {
+                    0 => self.prefs.general.wake_word = !self.prefs.general.wake_word,
+                    1 => self.prefs.general.live_notifs = !self.prefs.general.live_notifs,
+                    2 => self.prefs.general.duck_audio = !self.prefs.general.duck_audio,
+                    3 => self.prefs.general.speak_reply = !self.prefs.general.speak_reply,
+                    4 => {
+                        self.prefs.general.startup_boot = !self.prefs.general.startup_boot;
+                        act = UiAction::ApplyStartupBoot(self.prefs.general.startup_boot);
+                    }
+                    _ => {}
+                }
+                self.prefs.save();
+                act
+            }
+            HitKind::SelectTheme(preset) => {
+                self.prefs.customization.apply_theme(preset);
+                self.prefs.save();
+                UiAction::None
+            }
+            HitKind::SelectAccent(rgb) => {
+                self.prefs.customization.accent_rgb = rgb;
+                self.prefs.save();
+                UiAction::None
+            }
+            HitKind::CycleAccentCustom => {
+                let extras: [[u8; 3]; 4] = [
+                    [191, 90, 242], // Purple
+                    [100, 210, 255], // Sky
+                    [255, 214, 10], // Yellow
+                    [48, 209, 88],  // Mint
+                ];
+                let idx = extras.iter().position(|&c| c == self.prefs.customization.accent_rgb).map(|i| (i + 1) % extras.len()).unwrap_or(0);
+                self.prefs.customization.accent_rgb = extras[idx];
+                self.prefs.save();
+                UiAction::None
+            }
+            HitKind::CycleSurfaceCustom => {
+                let tints: [[u8; 3]; 5] = [
+                    [11, 11, 13],
+                    [5, 5, 7],
+                    [13, 16, 26],
+                    [18, 14, 22],
+                    [12, 18, 16],
+                ];
+                let idx = tints.iter().position(|&c| c == self.prefs.customization.surface_rgb).map(|i| (i + 1) % tints.len()).unwrap_or(0);
+                self.prefs.customization.surface_rgb = tints[idx];
+                self.prefs.save();
+                UiAction::None
+            }
+            HitKind::SelectAnimSpeed(idx) => {
+                if let Some(&spd) = crate::prefs::AnimSpeed::ALL.get(idx) {
+                    self.prefs.customization.anim_speed = spd;
+                    self.prefs.save();
+                }
+                UiAction::None
+            }
+            HitKind::SelectFocusMins(m) => {
+                self.prefs.customization.focus_minutes = m;
+                if !self.focus_timer.active {
+                    self.focus_timer.total_secs = (m * 60) as f32;
+                }
+                self.prefs.save();
+                UiAction::None
+            }
+            HitKind::ResetCustomize => {
+                self.prefs.customization = crate::prefs::CustomizationPrefs::default();
+                self.prefs.save();
+                UiAction::None
+            }
+            HitKind::ToggleCustBool(idx) => {
+                let c = &mut self.prefs.customization;
+                match idx {
+                    0 => c.clock_24h = !c.clock_24h,
+                    1 => c.show_weather = !c.show_weather,
+                    2 => c.show_ambient_clock = !c.show_ambient_clock,
+                    3 => c.show_album_glow = !c.show_album_glow,
+                    4 => c.fullscreen_hide = !c.fullscreen_hide,
+                    5 => c.auto_hide_idle = !c.auto_hide_idle,
+                    6 => c.sound_effects = !c.sound_effects,
+                    _ => {}
+                }
+                self.prefs.save();
+                UiAction::None
+            }
+            HitKind::RecordKeybind(slot) => {
+                self.recording_kb = Some(slot);
+                self.active_input = ActiveInput::None;
+                UiAction::NeedsWindowFocus(true)
+            }
+            HitKind::CycleHoldKey => {
+                self.prefs.keybinds.dictate_hold = self.prefs.keybinds.dictate_hold.next();
+                self.prefs.save();
+                UiAction::None
+            }
+            HitKind::ResetKeybinds => {
+                self.prefs.keybinds = crate::prefs::KeybindPrefs::default();
+                self.recording_kb = None;
+                self.prefs.save();
+                UiAction::None
+            }
+            HitKind::CheckUpdatesNow => {
+                self.update_status = "Checking GitHub...".into();
+                UiAction::CheckUpdates
+            }
+            HitKind::InstallUpdateNow => {
+                UiAction::OpenUrl("https://github.com/ayanzaman1818-cell/The-J.A.R.V.I.S-Notch/releases/latest")
+            }
+            HitKind::ToggleAutoUpdate => {
+                self.prefs.updates.auto_update = !self.prefs.updates.auto_update;
+                self.prefs.save();
+                UiAction::None
+            }
+            HitKind::SetUpdateInterval(sec) => {
+                self.prefs.updates.interval_sec = sec;
+                self.prefs.save();
+                UiAction::None
+            }
+            HitKind::OpenGitHub => {
+                UiAction::OpenUrl("https://github.com/ayanzaman1818-cell/The-J.A.R.V.I.S-Notch/releases")
+            }
+            HitKind::VoiceTab(t) => {
+                self.voice_tab = t.min(2);
+                UiAction::None
+            }
+            HitKind::ToggleVoiceOrb => {
+                self.voice_listening = !self.voice_listening;
+                self.voice_status_text = if self.voice_listening {
+                    "Listening... speak naturally".into()
+                } else {
+                    "Processing speech...".into()
+                };
+                bridge.post_async("/voice-toggle", "{}".into());
+                if self.voice_listening {
+                    UiAction::StartVoiceRecord(false)
+                } else {
+                    UiAction::StopVoiceRecord
+                }
+            }
+            HitKind::SetPolishStyle(idx) => {
+                self.voice_polish_style = idx.min(3);
+                UiAction::None
+            }
+            HitKind::ToggleVoiceChip(idx) => {
+                match idx {
+                    0 => self.prefs.general.wake_word = !self.prefs.general.wake_word,
+                    1 => self.prefs.general.duck_audio = !self.prefs.general.duck_audio,
+                    2 => self.prefs.general.speak_reply = !self.prefs.general.speak_reply,
+                    _ => {}
+                }
+                self.prefs.save();
+                UiAction::None
+            }
+            HitKind::ClearVoiceHistory => {
+                self.voice_history.clear();
+                UiAction::None
+            }
+            HitKind::ChatClear => {
+                self.chat_messages.clear();
+                self.chat_scroll = 0.0;
+                UiAction::None
+            }
+            HitKind::ChatSubmit => {
+                let prev = self.active_input;
+                self.active_input = ActiveInput::Chat;
+                let a = self.on_enter(bridge, hw, audio);
+                self.active_input = prev;
+                a
+            }
+            HitKind::ChatPromptChip(idx) => {
+                let prompts = [
+                    "Look at my screen right now and tell me what you see, Sir.",
+                    "Give me a concise briefing of my tasks and weather today, Sir.",
+                    "Run a quick PC health check on my CPU and RAM usage.",
+                    "Start a 25 minute focus timer.",
+                ];
+                if let Some(&p) = prompts.get(idx) {
+                    self.dispatch_chat_prompt(p.into(), bridge, hw, audio);
+                }
+                UiAction::None
+            }
+            HitKind::ToolsTab(t) => {
+                self.tools_tab = t.min(2);
+                self.active_input = ActiveInput::None;
+                UiAction::None
+            }
+            HitKind::TimerPreset(m) => {
+                self.timer_preset_min = m;
+                self.set_timer_drum_val(0, 0, false);
+                self.set_timer_drum_val(1, m as i32, true);
+                self.set_timer_drum_val(2, 0, false);
+                UiAction::None
+            }
+            HitKind::TimerDrumDrag(u, r) => {
+                if u < 3 {
+                    self.timer_drum_drag = Some((u, r, my, self.timer_drum_ticks[u], false));
+                }
+                UiAction::None
+            }
+            HitKind::TimerStart => {
+                let hr = self.timer_drum_val(0);
+                let min = self.timer_drum_val(1);
+                let sec = self.timer_drum_val(2);
+                let total_secs = (hr * 3600 + min * 60 + sec).max(5);
+                let lbl = if hr > 0 && min > 0 {
+                    format!("{hr}h {min}m Timer")
+                } else if hr > 0 {
+                    format!("{hr}h Timer")
+                } else if min > 0 && sec > 0 {
+                    format!("{min}m {sec}s Timer")
+                } else if min > 0 {
+                    format!("{min}m Timer")
+                } else {
+                    format!("{sec}s Timer")
+                };
+                self.focus_timer.start(total_secs, lbl.clone());
+                self.focus_label = lbl;
+                self.open_hud();
+                if self.prefs.customization.sound_effects {
+                    UiAction::PlayWav("ping.wav")
+                } else {
+                    UiAction::None
+                }
+            }
+            HitKind::TimerReset => {
+                self.focus_timer.stop();
+                let def_m = self.prefs.customization.focus_minutes.clamp(1, 59);
+                self.timer_preset_min = def_m;
+                self.set_timer_drum_val(0, 0, false);
+                self.set_timer_drum_val(1, def_m as i32, true);
+                self.set_timer_drum_val(2, 0, false);
+                UiAction::None
+            }
+            HitKind::LyricsOffset(delta) => {
+                self.lyrics_offset = (self.lyrics_offset + delta).clamp(-5.0, 5.0);
+                self.lyrics_browse_until = None;
+                UiAction::None
+            }
+            HitKind::LyricsSeek(ts) => {
+                self.lyrics_browse_until = None;
+                let target = (ts - self.lyrics_offset).max(0.0);
+                UiAction::SeekMedia(target)
+            }
+            HitKind::CopyOtp(code) => {
+                self.native_otp = None;
+                self.done_anim_started = Some(Instant::now());
+                UiAction::CopyText(code)
+            }
+            HitKind::ToastDismiss => {
+                self.local_toast = None;
+                UiAction::None
+            }
+            HitKind::IncomingAnswer => {
+                bridge.post_async("/incoming-call-action", serde_json::json!({ "action": "answer" }).to_string());
+                UiAction::None
+            }
+            HitKind::IncomingDecline => {
+                bridge.post_async("/incoming-call-action", serde_json::json!({ "action": "decline" }).to_string());
+                UiAction::None
+            }
+            HitKind::SpotlightRun(idx) => {
+                let cmds = [
+                    "Start a 25 minute focus timer",
+                    "Mute audio",
+                    "Pause music",
+                    "Open settings",
+                ];
+                if idx == 3 {
+                    self.open_settings(1);
+                    return UiAction::None;
+                }
+                if let Some(&c) = cmds.get(idx) {
+                    return self.run_spotlight_query(c.into(), bridge, hw, audio);
+                }
+                UiAction::None
+            }
+        }
+    }
+
+    // ==================== COLLAPSED PILL LAYER ====================
+    #[allow(clippy::too_many_arguments)]
+    fn draw_compact_pill(
+        &mut self,
+        gfx: &mut GpuRenderer,
+        visual: CompactVisual,
+        a: f32,
+        hw: &HardwareSnapshot,
+        be: &BackendSnapshot,
+        _timer_active: bool,
+        timer_fmt: &str,
+        timer_frac: f32,
+        t_sec: f32,
+        mx: f32,
+        my: f32,
+    ) {
+        let cx = self.center_x();
+        let w = self.cur_w;
+        let h = self.cur_h;
+        let left = cx - w * 0.5;
+        let right = cx + w * 0.5;
+        let cy = h * 0.5;
+        let al = move |c: u32| with_alpha(c, a);
+        let accent = self.prefs.customization.accent_col();
+
+        match visual {
+            CompactVisual::Tucked => {}
+            // Tightened Idle / Ambient pill (compact desktop layout, zero dead camera gap)
+            CompactVisual::Ambient => {
+                let dot_col = if hw.net_online { COL_GREEN } else { COL_AMBER };
+                gfx.draw_circle(left + 15.0, cy, 3.2, al(dot_col), 0, 0.0);
+                let mic_col = if hw.mic_muted {
+                    COL_RED
+                } else if self.voice_listening {
+                    accent
+                } else {
+                    COL_SECONDARY
+                };
+                gfx.draw_icon(
+                    if hw.mic_muted { Icon::MicOff } else { Icon::Mic },
+                    left + 31.0,
+                    cy,
+                    12.0,
+                    al(mic_col),
+                );
+
+                // Right side: crisp tabular clock + wifi icon
+                let wifi_col = if hw.net_online { COL_SECONDARY } else { COL_AMBER };
+                gfx.draw_icon(Icon::Wifi, right - 16.0, cy, 12.0, al(wifi_col));
+                if self.prefs.customization.show_ambient_clock {
+                    gfx.draw_text(
+                        Rect::new(right - 80.0, 0.0, 53.0, h),
+                        &hw.time_short,
+                        12.0,
+                        600,
+                        al(COL_PRIMARY),
+                        AlignH::Right,
+                        AlignV::Center,
+                        FL_DISPLAY | FL_TABULAR,
+                        -0.02,
+                    );
+                }
+            }
+            // Composable Multi-Activity Dynamic Island: Music, Call, and Focus Timer coexist cleanly!
+            CompactVisual::LiveStrip { music, call, timer } => {
+                // Solo Focus Timer: tightened center gap + high-contrast glanceable countdown
+                if !music && !call && timer {
+                    gfx.draw_ring(
+                        left + 17.0,
+                        cy,
+                        6.8,
+                        2.2,
+                        timer_frac.max(0.08),
+                        al(rgba(255, 255, 255, 52)),
+                        al(COL_GREEN),
+                    );
+                    gfx.draw_text(
+                        Rect::new(left + 30.0, 0.0, 74.0, h),
+                        timer_fmt,
+                        13.0,
+                        700,
+                        al(rgba(56, 224, 102, 255)),
+                        AlignH::Left,
+                        AlignV::Center,
+                        FL_DISPLAY | FL_TABULAR,
+                        -0.02,
+                    );
+                    gfx.draw_text(
+                        Rect::new(right - 64.0, 0.0, 50.0, h),
+                        &hw.time_short,
+                        11.5,
+                        500,
+                        al(rgba(255, 255, 255, 192)),
+                        AlignH::Right,
+                        AlignV::Center,
+                        FL_DISPLAY | FL_TABULAR,
+                        -0.02,
+                    );
+                } else {
+                    // Allocate clean right-to-left segments with 1px hairline dividers between active modules
+                    let pad_x = 12.0;
+                    let mut seg_right = right - pad_x;
+
+                    // --- RIGHT WING: FOCUS TIMER MODULE (when combined with Music or Call) ---
+                    if timer {
+                        let tw = 74.0;
+                        let tx = seg_right - tw;
+                        gfx.draw_ring(
+                            tx + 12.0,
+                            cy,
+                            6.0,
+                            1.8,
+                            timer_frac.max(0.08),
+                            al(rgba(255, 255, 255, 36)),
+                            al(COL_GREEN),
+                        );
+                        gfx.draw_text(
+                            Rect::new(tx + 22.0, 0.0, tw - 22.0, h),
+                            timer_fmt,
+                            11.5,
+                            600,
+                            al(COL_GREEN),
+                            AlignH::Left,
+                            AlignV::Center,
+                            FL_DISPLAY | FL_TABULAR,
+                            -0.02,
+                        );
+                        seg_right = tx - 8.0;
+                        if music || call {
+                            gfx.draw_line(
+                                seg_right + 4.0,
+                                cy - 7.0,
+                                seg_right + 4.0,
+                                cy + 7.0,
+                                1.0,
+                                al(rgba(255, 255, 255, 40)),
+                            );
+                        }
+                    }
+
+                    // --- CALL MODULE (solo OR paired beside Music / Timer) ---
+                    if call {
+                        let cw = if !music {
+                            (seg_right - (left + pad_x)).max(120.0)
+                        } else if self.hovering_pill {
+                            148.0
+                        } else {
+                            126.0
+                        };
+                        let cx_left = seg_right - cw;
+                        let dur_sec = self
+                            .call_started_at
+                            .map(|s| s.elapsed().as_secs_f32())
+                            .unwrap_or(0.0);
+                        let dur_txt = fmt_mmss(dur_sec);
+
+                        gfx.draw_icon(Icon::Phone, cx_left + 7.0, cy, 11.5, al(COL_GREEN));
+                        gfx.draw_text(
+                            Rect::new(cx_left + 17.0, 0.0, 48.0, h),
+                            &dur_txt,
+                            11.5,
+                            600,
+                            al(COL_GREEN),
+                            AlignH::Left,
+                            AlignV::Center,
+                            FL_DISPLAY | FL_TABULAR,
+                            -0.02,
+                        );
+
+                        // Dual-Voice Bars: 3 Green (your mic) + 3 Amber (caller)
+                        let bars_r = seg_right;
+                        gfx.draw_waveform(
+                            Rect::new(bars_r - 36.0, cy - 6.5, 16.0, 13.0),
+                            &self.call_bars[0..3],
+                            al(if hw.mic_muted { COL_MUTED } else { COL_GREEN }),
+                            al(if hw.mic_muted { COL_MUTED } else { COL_GREEN }),
+                        );
+                        gfx.draw_waveform(
+                            Rect::new(bars_r - 17.0, cy - 6.5, 16.0, 13.0),
+                            &self.call_bars[3..6],
+                            al(COL_AMBER),
+                            al(COL_AMBER),
+                        );
+
+                        // Hover quick Mic Mute button right beside the bars
+                        if self.hovering_pill && cw >= 138.0 {
+                            let mb = Rect::new(bars_r - 60.0, cy - 9.5, 19.0, 19.0);
+                            let mhv = mb.contains(mx, my);
+                            gfx.draw_circle(
+                                mb.x + 9.5,
+                                mb.y + 9.5,
+                                9.5,
+                                al(if hw.mic_muted {
+                                    with_alpha(COL_RED, 0.24)
+                                } else if mhv {
+                                    rgba(255, 255, 255, 48)
+                                } else {
+                                    rgba(255, 255, 255, 24)
+                                }),
+                                0,
+                                0.0,
+                            );
+                            gfx.draw_icon(
+                                if hw.mic_muted { Icon::MicOff } else { Icon::Mic },
+                                mb.x + 9.5,
+                                mb.y + 9.5,
+                                9.5,
+                                al(if hw.mic_muted { COL_RED } else { COL_PRIMARY }),
+                            );
+                            self.hits.push(HitZone { rect: mb, kind: HitKind::ToggleMuteVoice });
+                        }
+
+                        seg_right = cx_left - 8.0;
+                        if music {
+                            gfx.draw_line(
+                                seg_right + 4.0,
+                                cy - 7.0,
+                                seg_right + 4.0,
+                                cy + 7.0,
+                                1.0,
+                                al(rgba(255, 255, 255, 40)),
+                            );
+                        }
+                    }
+
+                    // --- LEFT WING: MUSIC MODULE (Album Cover + Track/Controls + Progress + 6-Bar Album FFT) ---
+                    if music {
+                        let mx_left = left + pad_x;
+                        let mw = (seg_right - mx_left).max(110.0);
+
+                        let art_r = Rect::new(mx_left, cy - 9.0, 18.0, 18.0);
+                        if !gfx.draw_album_art(art_r, 5.0, a) {
+                            gfx.draw_rounded_rect(
+                                art_r,
+                                5.0,
+                                al(rgba(28, 28, 34, 255)),
+                                al(rgba(255, 255, 255, 26)),
+                                1.0,
+                            );
+                            gfx.draw_icon(Icon::MusicNote, art_r.x + 9.0, art_r.y + 9.0, 9.5, al(COL_SECONDARY));
+                        }
+
+                        let c1 = if self.has_alb_palette { self.alb_c1 } else { accent };
+                        let c2 = if self.has_alb_palette { self.alb_c2 } else { COL_CYAN };
+                        let vis_w = 33.0;
+                        gfx.draw_waveform(
+                            Rect::new(seg_right - vis_w, cy - 7.25, vis_w, 14.5),
+                            &self.vis_bars[..6],
+                            al(c1),
+                            al(c2),
+                        );
+
+                        let mid_x = mx_left + 24.0;
+                        let mid_w = (mw - 24.0 - vis_w - 8.0).max(40.0);
+                        if self.hovering_pill {
+                            let bsz = 20.0;
+                            let gap = 6.0;
+                            let gx = mid_x + (mid_w - (bsz * 3.0 + gap * 2.0)) * 0.5;
+                            let btns = [
+                                (Icon::Prev, "prev_track"),
+                                (if hw.media.playing { Icon::Pause } else { Icon::Play }, "play_pause"),
+                                (Icon::Next, "next_track"),
+                            ];
+                            for (i, (ico, cmd)) in btns.iter().enumerate() {
+                                let br = Rect::new(gx + i as f32 * (bsz + gap), cy - 10.0, bsz, 18.0);
+                                if br.contains(mx, my) {
+                                    gfx.draw_rounded_rect(br, 6.0, al(rgba(255, 255, 255, 34)), 0, 0.0);
+                                }
+                                gfx.draw_icon(*ico, br.x + br.w * 0.5, br.y + br.h * 0.5, 10.5, al(COL_PRIMARY));
+                                self.hits.push(HitZone { rect: br, kind: HitKind::MediaAction(cmd) });
+                            }
+                        } else {
+                            let title = if !hw.media.song.is_empty() {
+                                hw.media.song.as_str()
+                            } else if !be.media.song.is_empty() {
+                                be.media.song.as_str()
+                            } else {
+                                "Now Playing"
+                            };
+                            gfx.draw_text(
+                                Rect::new(mid_x, 2.0, mid_w, h - 8.0),
+                                title,
+                                11.0,
+                                500,
+                                al(COL_PRIMARY),
+                                AlignH::Center,
+                                AlignV::Center,
+                                0,
+                                0.0,
+                            );
+                        }
+
+                        gfx.draw_capsule_bar(
+                            Rect::new(mid_x + 2.0, h - 4.5, mid_w - 4.0, 2.0),
+                            self.seek_display_pct.clamp(0.0, 1.0),
+                            al(rgba(255, 255, 255, 30)),
+                            al(c1),
+                            false,
+                        );
+                    }
+                }
+            }
+            // Tightened Voice Listening pill
+            CompactVisual::Voice => {
+                let pulse = 1.0 + 0.14 * (t_sec * 5.0).sin();
+                gfx.draw_circle(left + 18.0, cy, 3.5 * pulse, al(accent), 0, 0.0);
+                gfx.draw_waveform(
+                    Rect::new(left + 30.0, cy - 6.5, 32.0, 13.0),
+                    &self.voice_bars,
+                    al(accent),
+                    al(COL_CYAN),
+                );
+                let txt = if !be.dictate.preview.is_empty() {
+                    be.dictate.preview.as_str()
+                } else {
+                    "Listening..."
+                };
+                gfx.draw_text(
+                    Rect::new(left + 70.0, 0.0, (w - 84.0).max(64.0), h),
+                    txt,
+                    12.0,
+                    600,
+                    al(COL_PRIMARY),
+                    AlignH::Left,
+                    AlignV::Center,
+                    0,
+                    -0.01,
+                );
+            }
+            // Animated green tickmark completion pill
+            CompactVisual::VoiceDone => {
+                let p = self
+                    .done_anim_started
+                    .map(|s| (s.elapsed().as_secs_f32() / 0.42).clamp(0.0, 1.0))
+                    .unwrap_or(1.0);
+                gfx.draw_checkmark(cx, cy, 9.0, p, al(rgba(48, 209, 88, 38)), al(COL_GREEN));
+            }
+            CompactVisual::HudSlider => {
+                let muted = hw.master_muted || hw.master_vol < 0.01;
+                gfx.draw_icon(
+                    if muted { Icon::SpeakerMute } else { Icon::Speaker },
+                    left + 18.0,
+                    cy,
+                    12.5,
+                    al(if muted { COL_RED } else { COL_PRIMARY }),
+                );
+                gfx.draw_capsule_bar(
+                    Rect::new(left + 34.0, cy - 2.5, w - 78.0, 5.0),
+                    if muted { 0.0 } else { hw.master_vol },
+                    al(rgba(255, 255, 255, 34)),
+                    al(if muted { COL_RED } else { accent }),
+                    false,
+                );
+                let pct = format!("{}%", (hw.master_vol * 100.0).round() as u32);
+                gfx.draw_text(
+                    Rect::new(right - 42.0, 0.0, 30.0, h),
+                    &pct,
+                    11.0,
+                    600,
+                    al(COL_PRIMARY),
+                    AlignH::Right,
+                    AlignV::Center,
+                    FL_DISPLAY | FL_TABULAR,
+                    -0.02,
+                );
+            }
+            CompactVisual::LockKey => {
+                if let Some((ref lbl, on, _)) = self.lock_pill {
+                    let dot_col = if on { accent } else { COL_MUTED };
+                    gfx.draw_circle(left + 16.0, cy, 3.0, al(dot_col), 0, 0.0);
+                    gfx.draw_text(
+                        Rect::new(left + 24.0, 0.0, w - 34.0, h),
+                        lbl,
+                        10.5,
+                        600,
+                        al(if on { COL_PRIMARY } else { COL_SECONDARY }),
+                        AlignH::Center,
+                        AlignV::Center,
+                        FL_DISPLAY,
+                        0.02,
+                    );
+                }
+            }
+            CompactVisual::Otp => {
+                if let Some((code, src, _)) = self.native_otp.clone() {
+                    gfx.draw_circle(left + 16.0, cy, 3.4, al(COL_GREEN), 0, 0.0);
+                    gfx.draw_text(
+                        Rect::new(left + 26.0, 0.0, 54.0, h),
+                        &src,
+                        10.5,
+                        500,
+                        al(COL_SECONDARY),
+                        AlignH::Left,
+                        AlignV::Center,
+                        0,
+                        0.0,
+                    );
+                    gfx.draw_text(
+                        Rect::new(left + 80.0, 0.0, 110.0, h),
+                        &code,
+                        13.0,
+                        700,
+                        al(COL_PRIMARY),
+                        AlignH::Center,
+                        AlignV::Center,
+                        FL_DISPLAY | FL_TABULAR,
+                        0.06,
+                    );
+                    let btn = Rect::new(right - 54.0, cy - 10.0, 44.0, 20.0);
+                    gfx.draw_rounded_rect(btn, 10.0, al(with_alpha(accent, 0.20)), al(with_alpha(accent, 0.40)), 1.0);
+                    gfx.draw_text(btn, "Copy", 10.0, 600, al(COL_CYAN), AlignH::Center, AlignV::Center, 0, 0.0);
+                    self.hits.push(HitZone { rect: btn, kind: HitKind::CopyOtp(code) });
+                }
+            }
+            CompactVisual::LiveActivity => {
+                if let Some(la) = be.live_activities.first() {
+                    gfx.draw_circle(left + 16.0, cy, 3.4, al(accent), 0, 0.0);
+                    gfx.draw_text(
+                        Rect::new(left + 26.0, 0.0, w - 82.0, h),
+                        &la.left_text,
+                        11.0,
+                        500,
+                        al(COL_PRIMARY),
+                        AlignH::Left,
+                        AlignV::Center,
+                        0,
+                        0.0,
+                    );
+                    gfx.draw_text(
+                        Rect::new(right - 56.0, 0.0, 44.0, h),
+                        &la.right_text,
+                        11.5,
+                        600,
+                        al(accent),
+                        AlignH::Right,
+                        AlignV::Center,
+                        FL_DISPLAY | FL_TABULAR,
+                        -0.02,
+                    );
+                }
+            }
+            CompactVisual::Toast => {
+                if let Some(ref t) = self.local_toast {
+                    let badge = Rect::new(left + 14.0, cy - 17.0, 34.0, 34.0);
+                    gfx.draw_rounded_rect(badge, 10.0, al(with_alpha(t.accent, 0.22)), al(with_alpha(t.accent, 0.42)), 1.0);
+                    gfx.draw_text(badge, "J", 14.0, 700, al(t.accent), AlignH::Center, AlignV::Center, FL_DISPLAY, 0.0);
+                    gfx.draw_text(
+                        Rect::new(left + 58.0, cy - 17.0, w - 134.0, 18.0),
+                        &t.title,
+                        12.5,
+                        600,
+                        al(COL_PRIMARY),
+                        AlignH::Left,
+                        AlignV::Center,
+                        FL_DISPLAY,
+                        -0.015,
+                    );
+                    gfx.draw_text(
+                        Rect::new(left + 58.0, cy + 2.0, w - 134.0, 16.0),
+                        &t.sub,
+                        11.0,
+                        400,
+                        al(COL_SECONDARY),
+                        AlignH::Left,
+                        AlignV::Center,
+                        0,
+                        0.0,
+                    );
+                    let dm = Rect::new(right - 68.0, cy - 13.0, 54.0, 26.0);
+                    gfx.draw_rounded_rect(dm, 10.0, al(rgba(255, 255, 255, if dm.contains(mx, my) { 30 } else { 16 })), 0, 0.0);
+                    gfx.draw_text(dm, "Dismiss", 10.5, 600, al(COL_PRIMARY), AlignH::Center, AlignV::Center, 0, 0.0);
+                    self.hits.push(HitZone { rect: dm, kind: HitKind::ToastDismiss });
+                }
+            }
+            CompactVisual::IncomingCall => {
+                let caller = be
+                    .incoming_call
+                    .as_ref()
+                    .filter(|ic| !ic.caller.is_empty())
+                    .map(|ic| ic.caller.as_str())
+                    .unwrap_or("Incoming Call");
+                let av = Rect::new(left + 14.0, cy - 19.0, 38.0, 38.0);
+                gfx.draw_circle(av.x + 19.0, av.y + 19.0, 19.0, al(with_alpha(accent, 0.28)), al(rgba(255, 255, 255, 45)), 1.0);
+                let init = caller.chars().next().unwrap_or('C').to_uppercase().to_string();
+                gfx.draw_text(av, &init, 15.0, 700, al(COL_PRIMARY), AlignH::Center, AlignV::Center, FL_DISPLAY, 0.0);
+                gfx.draw_text(
+                    Rect::new(left + 62.0, cy - 16.0, w - 160.0, 18.0),
+                    caller,
+                    14.0,
+                    700,
+                    al(COL_PRIMARY),
+                    AlignH::Left,
+                    AlignV::Center,
+                    FL_DISPLAY,
+                    -0.02,
+                );
+                gfx.draw_text(
+                    Rect::new(left + 62.0, cy + 3.0, w - 160.0, 15.0),
+                    "incoming call",
+                    11.0,
+                    500,
+                    al(COL_MUTED),
+                    AlignH::Left,
+                    AlignV::Center,
+                    0,
+                    0.0,
+                );
+                let dec = Rect::new(right - 88.0, cy - 17.0, 34.0, 34.0);
+                let ans = Rect::new(right - 46.0, cy - 17.0, 34.0, 34.0);
+                gfx.draw_circle(dec.x + 17.0, dec.y + 17.0, 17.0, al(COL_RED), 0, 0.0);
+                gfx.draw_icon(Icon::PhoneDecline, dec.x + 17.0, dec.y + 17.0, 15.0, al(COL_PRIMARY));
+                gfx.draw_circle(ans.x + 17.0, ans.y + 17.0, 17.0, al(COL_GREEN), 0, 0.0);
+                gfx.draw_icon(Icon::Phone, ans.x + 17.0, ans.y + 17.0, 14.0, al(COL_PRIMARY));
+                self.hits.push(HitZone { rect: dec, kind: HitKind::IncomingDecline });
+                self.hits.push(HitZone { rect: ans, kind: HitKind::IncomingAnswer });
+            }
+        }
+    }
+
+    // ==================== PAGE 0: EXACT APPLE HIG EXPANDED HUD CARD ====================
+    // Matches assets/screenshots/notch-expanded-hud.png & notch-expanded-memo.png!
+    #[allow(clippy::too_many_arguments)]
+    fn draw_expanded_hud(
+        &mut self,
+        gfx: &mut GpuRenderer,
+        a: f32,
+        hw: &HardwareSnapshot,
+        be: &BackendSnapshot,
+        _local_ai: &LocalAiStatus,
+        timer_active: bool,
+        timer_fmt: &str,
+        timer_frac: f32,
+        _t_sec: f32,
+        mx: f32,
+        my: f32,
+    ) {
+        let cx = self.center_x();
+        let w = self.cur_w;
+        let left = cx - w * 0.5;
+        let right = cx + w * 0.5;
+        let pad = 12.0;
+        let inner_r = (self.prefs.customization.corner_radius - pad).clamp(10.0, 22.0);
+        let card_bg = self.prefs.customization.card_col();
+        let top_hl = self.prefs.customization.top_highlight_col();
+        let rim = self.prefs.customization.rim_col();
+        let accent = self.prefs.customization.accent_col();
+        let al = move |c: u32| with_alpha(c, a);
+
+        // --- 1. HEADER BAR: "Jarvis" + Status Pill | Weather + Clock + borderless utility icons ---
+        let hdr_y = pad;
+        gfx.draw_text(
+            Rect::new(left + pad + 2.0, hdr_y, 56.0, 26.0),
+            "Jarvis",
+            16.0,
+            600,
+            al(COL_PRIMARY),
+            AlignH::Left,
+            AlignV::Center,
+            FL_DISPLAY,
+            -0.02,
+        );
+
+        let listening = self.voice_listening || be.dictate.active || be.voice.recording;
+        let (st_txt, st_col, st_w) = if listening {
+            ("Listening", accent, 76.0)
+        } else if hw.net_online {
+            ("Online", COL_GREEN, 64.0)
+        } else {
+            ("Offline", COL_AMBER, 64.0)
+        };
+        let st_rect = Rect::new(left + pad + 58.0, hdr_y + 3.0, st_w, 20.0);
+        gfx.draw_rounded_rect(
+            st_rect,
+            10.0,
+            al(with_alpha(st_col, if st_rect.contains(mx, my) { 0.22 } else { 0.14 })),
+            al(if listening { with_alpha(st_col, 0.40) } else { 0 }),
+            if listening { 1.0 } else { 0.0 },
+        );
+        gfx.draw_circle(st_rect.x + 10.0, st_rect.y + 10.0, 3.0, al(st_col), 0, 0.0);
+        gfx.draw_text(
+            Rect::new(st_rect.x + 17.0, st_rect.y, st_rect.w - 20.0, st_rect.h),
+            st_txt,
+            10.5,
+            500,
+            al(st_col),
+            AlignH::Left,
+            AlignV::Center,
+            0,
+            0.0,
+        );
+        self.hits.push(HitZone { rect: st_rect, kind: HitKind::ToggleOnlineVoice });
+
+        // Header right icons: borderless tonal hover pills (crisp ring strictly on active states)
+        let nav_icons: [(Icon, HitKind, bool); 6] = [
+            (Icon::Spark4, HitKind::SwitchMode(PanelMode::Chat), false),
+            (Icon::DropFile, HitKind::SwitchMode(PanelMode::Dropzone), false),
+            (Icon::Bento, HitKind::SwitchMode(PanelMode::Tools), false),
+            (Icon::Hub, HitKind::SwitchMode(PanelMode::Voice), listening),
+            (Icon::Gear, HitKind::SwitchMode(PanelMode::Settings), false),
+            (Icon::Pin, HitKind::TogglePin, self.pinned),
+        ];
+        let ico_sz = 26.0;
+        let ico_gap = 4.0;
+        let total_ico_w = nav_icons.len() as f32 * ico_sz + (nav_icons.len() - 1) as f32 * ico_gap;
+        let ico_start_x = right - pad - total_ico_w;
+        for (i, (ico, hk, active)) in nav_icons.into_iter().enumerate() {
+            let r = Rect::new(ico_start_x + i as f32 * (ico_sz + ico_gap), hdr_y, ico_sz, ico_sz);
+            let hv = r.contains(mx, my);
+            let is_pin = matches!(hk, HitKind::TogglePin);
+            let (bg, bd, bw, ic) = if active && is_pin {
+                (with_alpha(COL_AMBER, 0.18), with_alpha(COL_AMBER, 0.42), 1.0, COL_AMBER)
+            } else if active {
+                (with_alpha(accent, 0.18), with_alpha(accent, 0.42), 1.0, accent)
+            } else if hv {
+                (rgba(255, 255, 255, 26), 0, 0.0, COL_PRIMARY)
+            } else {
+                (0, 0, 0.0, COL_SECONDARY)
+            };
+            if bg != 0 || bw > 0.0 {
+                gfx.draw_rounded_rect(r, 9.0, al(bg), al(bd), bw);
+            }
+            gfx.draw_icon(ico, r.x + r.w * 0.5, r.y + r.h * 0.5, 12.5, al(ic));
+            self.hits.push(HitZone { rect: r, kind: hk });
+        }
+
+        // Clock & Weather directly to the left of the header icons
+        let clk_r = Rect::new(ico_start_x - 68.0, hdr_y, 60.0, 26.0);
+        gfx.draw_text(
+            clk_r,
+            &hw.time_str,
+            12.0,
+            500,
+            al(COL_SECONDARY),
+            AlignH::Right,
+            AlignV::Center,
+            FL_DISPLAY | FL_TABULAR,
+            -0.02,
+        );
+        if self.prefs.customization.show_weather && hw.weather.ok {
+            let wx = clk_r.x - 50.0;
+            let wr = Rect::new(wx - 2.0, hdr_y + 1.0, 50.0, 24.0);
+            if wr.contains(mx, my) {
+                gfx.draw_rounded_rect(wr, 8.0, al(rgba(255, 255, 255, 22)), 0, 0.0);
+            }
+            let (w_ico, w_col) = match hw.weather.kind {
+                WeatherKind::Sun => (Icon::Sun, COL_AMBER),
+                WeatherKind::Rain => (Icon::Rain, COL_BLUE),
+                WeatherKind::Cloud => (Icon::Cloud, rgba(203, 213, 225, 255)),
+            };
+            gfx.draw_icon(w_ico, wx + 8.0, hdr_y + 13.0, 13.0, al(w_col));
+            gfx.draw_text(
+                Rect::new(wx + 16.0, hdr_y, 32.0, 26.0),
+                &format!("{}°", hw.weather.temp_c),
+                12.0,
+                500,
+                al(if wr.contains(mx, my) { COL_PRIMARY } else { COL_SECONDARY }),
+                AlignH::Left,
+                AlignV::Center,
+                FL_DISPLAY | FL_TABULAR,
+                -0.02,
+            );
+            self.hits.push(HitZone { rect: wr, kind: HitKind::SwitchMode(PanelMode::Weather) });
+        }
+
+        // --- 2. TWO-COLUMN CONCENTRIC BENTO GRID (r = 16px inside r = 28px outer + 12px pad) ---
+        let grid_y = 48.0;
+        let card_h = 166.0;
+        let gap = 10.0;
+        let card_w = (w - pad * 2.0 - gap) * 0.5;
+        let left_card = Rect::new(left + pad, grid_y, card_w, card_h);
+        let right_card = Rect::new(left + pad + card_w + gap, grid_y, card_w, card_h);
+
+        // ========== CARD 1: FOCUS & STUDY (SMART STACK: Focus | Tasks | System) ==========
+        gfx.draw_elevated_card(left_card, inner_r, al(card_bg), al(top_hl));
+
+        let stack_title = match self.stack_idx {
+            0 => "Focus & Study",
+            1 => "Quick Tasks",
+            _ => "System & Network",
+        };
+        gfx.draw_text(
+            Rect::new(left_card.x + 12.0, left_card.y + 10.0, 108.0, 18.0),
+            stack_title,
+            11.0,
+            500,
+            al(COL_SECONDARY),
+            AlignH::Left,
+            AlignV::Center,
+            0,
+            0.01,
+        );
+        if self.stack_idx == 0 {
+            let pill_x = left_card.x + 92.0;
+            let pill_r = Rect::new(pill_x, left_card.y + 10.0, if timer_active { 44.0 } else { 44.0 }, 17.0);
+            let (pb, pt, ptxt) = if timer_active {
+                (with_alpha(COL_GREEN, 0.16), COL_GREEN, "Active")
+            } else {
+                (rgba(255, 255, 255, 15), COL_MUTED, "Ready")
+            };
+            gfx.draw_rounded_rect(pill_r, 8.5, al(pb), 0, 0.0);
+            gfx.draw_text(pill_r, ptxt, 10.0, 500, al(pt), AlignH::Center, AlignV::Center, 0, 0.0);
+        }
+
+        // Smart Stack pager dots ([===] · ·) top-right
+        let mut dx = left_card.x + left_card.w - 42.0;
+        for idx in 0..3 {
+            let dw = if self.stack_idx == idx { 14.0 } else { 5.0 };
+            let dr = Rect::new(dx, left_card.y + 16.0, dw, 5.0);
+            let col = if self.stack_idx == idx {
+                rgba(255, 255, 255, 218)
+            } else {
+                rgba(255, 255, 255, 52)
+            };
+            gfx.draw_rounded_rect(dr, 2.5, al(col), 0, 0.0);
+            self.hits.push(HitZone {
+                rect: Rect::new(dx - 3.0, left_card.y + 9.0, dw + 6.0, 19.0),
+                kind: HitKind::StackPage(idx),
+            });
+            dx += dw + 4.0;
+        }
+
+        match self.stack_idx {
+            0 => {
+                // Focus Ring (56x56) + 24px Tabular Countdown + Study Label + 3 bottom controls
+                let ring_cx = left_card.x + 40.0;
+                let ring_cy = left_card.y + 72.0;
+                let ring_pct = if timer_active { timer_frac.max(0.04) } else { 0.0 };
+                gfx.draw_ring(
+                    ring_cx,
+                    ring_cy,
+                    25.0,
+                    4.0,
+                    ring_pct,
+                    al(rgba(255, 255, 255, 24)),
+                    al(COL_GREEN),
+                );
+                let ring_txt = if timer_active {
+                    format!("{}%", (timer_frac * 100.0).round() as u32)
+                } else {
+                    format!("{}m", self.prefs.customization.focus_minutes)
+                };
+                gfx.draw_text(
+                    Rect::new(ring_cx - 22.0, ring_cy - 10.0, 44.0, 20.0),
+                    &ring_txt,
+                    11.0,
+                    600,
+                    al(COL_SECONDARY),
+                    AlignH::Center,
+                    AlignV::Center,
+                    FL_DISPLAY | FL_TABULAR,
+                    -0.02,
+                );
+
+                let mx_text = left_card.x + 80.0;
+                let mw_text = left_card.w - 92.0;
+                gfx.draw_text(
+                    Rect::new(mx_text, left_card.y + 42.0, mw_text, 28.0),
+                    timer_fmt,
+                    24.0,
+                    600,
+                    al(COL_PRIMARY),
+                    AlignH::Left,
+                    AlignV::Center,
+                    FL_DISPLAY | FL_TABULAR,
+                    -0.02,
+                );
+                gfx.draw_text(
+                    Rect::new(mx_text, left_card.y + 71.0, mw_text, 16.0),
+                    &self.focus_label,
+                    11.5,
+                    500,
+                    al(COL_SECONDARY),
+                    AlignH::Left,
+                    AlignV::Center,
+                    0,
+                    0.0,
+                );
+                gfx.draw_text(
+                    Rect::new(mx_text, left_card.y + 88.0, mw_text, 15.0),
+                    &self.focus_sub,
+                    10.5,
+                    400,
+                    al(COL_MUTED),
+                    AlignH::Left,
+                    AlignV::Center,
+                    0,
+                    0.0,
+                );
+
+                // Bottom row: [◎ Start/Stop Focus] [⏱ Timer] [☑ 2]
+                let by = left_card.y + left_card.h - 40.0;
+                let bh = 28.0;
+                let tasks_w = 46.0;
+                let timer_w = 66.0;
+                let focus_w = left_card.w - 24.0 - tasks_w - timer_w - 12.0;
+
+                let focus_btn = Rect::new(left_card.x + 12.0, by, focus_w, bh);
+                let timer_btn = Rect::new(focus_btn.x + focus_w + 6.0, by, timer_w, bh);
+                let tasks_btn = Rect::new(timer_btn.x + timer_w + 6.0, by, tasks_w, bh);
+
+                let fhv = focus_btn.contains(mx, my);
+                let (fbg, fbd, fbw, ffg, fico, flbl) = if timer_active {
+                    // Muted rose stop/end control — unmistakable destructive/end intent
+                    (
+                        rgba(255, 69, 58, if fhv { 54 } else { 32 }),
+                        if fhv { rgba(255, 105, 97, 84) } else { 0 },
+                        if fhv { 1.0 } else { 0.0 },
+                        if fhv { COL_RED } else { rgba(255, 130, 122, 255) },
+                        Icon::Stop,
+                        "End Focus",
+                    )
+                } else {
+                    (
+                        rgba(255, 255, 255, if fhv { 38 } else { 22 }),
+                        0,
+                        0.0,
+                        COL_PRIMARY,
+                        Icon::Focus,
+                        "Start Focus",
+                    )
+                };
+                gfx.draw_rounded_rect(focus_btn, 10.0, al(fbg), al(fbd), fbw);
+                let fest = flbl.len() as f32 * 5.8;
+                let fgx = focus_btn.x + (focus_btn.w - (16.0 + fest)) * 0.5;
+                gfx.draw_icon(fico, fgx + 5.0, by + 14.0, if timer_active { 9.0 } else { 11.0 }, al(ffg));
+                gfx.draw_text(
+                    Rect::new(fgx + 15.0, by, fest + 14.0, bh),
+                    flbl,
+                    11.0,
+                    600,
+                    al(ffg),
+                    AlignH::Left,
+                    AlignV::Center,
+                    0,
+                    0.0,
+                );
+                self.hits.push(HitZone { rect: focus_btn, kind: HitKind::ToggleFocus });
+
+                let thv = timer_btn.contains(mx, my);
+                gfx.draw_rounded_rect(
+                    timer_btn,
+                    10.0,
+                    al(rgba(255, 255, 255, if thv { 26 } else { 12 })),
+                    0,
+                    0.0,
+                );
+                gfx.draw_icon(Icon::Timer, timer_btn.x + 15.0, by + 14.0, 11.0, al(if thv { COL_PRIMARY } else { COL_SECONDARY }));
+                gfx.draw_text(
+                    Rect::new(timer_btn.x + 25.0, by, timer_btn.w - 28.0, bh),
+                    "Timer",
+                    11.0,
+                    500,
+                    al(if thv { COL_PRIMARY } else { COL_SECONDARY }),
+                    AlignH::Left,
+                    AlignV::Center,
+                    0,
+                    0.0,
+                );
+                self.hits.push(HitZone { rect: timer_btn, kind: HitKind::OpenTimerTools });
+
+                let open_cnt = self.prefs.tasks.iter().filter(|t| !t.done).count();
+                let khv = tasks_btn.contains(mx, my);
+                gfx.draw_rounded_rect(
+                    tasks_btn,
+                    10.0,
+                    al(rgba(255, 255, 255, if khv { 26 } else { 12 })),
+                    0,
+                    0.0,
+                );
+                gfx.draw_icon(Icon::Tasks, tasks_btn.x + 15.0, by + 14.0, 11.0, al(if khv { COL_PRIMARY } else { COL_SECONDARY }));
+                gfx.draw_text(
+                    Rect::new(tasks_btn.x + 25.0, by, 18.0, bh),
+                    &open_cnt.to_string(),
+                    11.0,
+                    500,
+                    al(if khv { COL_PRIMARY } else { COL_SECONDARY }),
+                    AlignH::Left,
+                    AlignV::Center,
+                    FL_DISPLAY | FL_TABULAR,
+                    0.0,
+                );
+                self.hits.push(HitZone { rect: tasks_btn, kind: HitKind::StackPage(1) });
+            }
+            1 => {
+                // Quick Tasks stack pane
+                let inp_r = Rect::new(left_card.x + 12.0, left_card.y + 34.0, left_card.w - 24.0, 26.0);
+                let focused = self.active_input == ActiveInput::TaskAdd;
+                gfx.draw_rounded_rect(
+                    inp_r,
+                    9.0,
+                    al(rgba(0, 0, 0, 88)),
+                    al(if focused { with_alpha(accent, 0.78) } else { 0 }),
+                    if focused { 1.1 } else { 0.0 },
+                );
+                let show_txt = if self.task_input.is_empty() && !focused {
+                    "Add study task + Enter..."
+                } else {
+                    self.task_input.as_str()
+                };
+                gfx.draw_text(
+                    Rect::new(inp_r.x + 9.0, inp_r.y, inp_r.w - 18.0, inp_r.h),
+                    show_txt,
+                    11.0,
+                    400,
+                    al(if self.task_input.is_empty() && !focused { COL_MUTED } else { COL_PRIMARY }),
+                    AlignH::Left,
+                    AlignV::Center,
+                    0,
+                    0.0,
+                );
+                self.hits.push(HitZone { rect: inp_r, kind: HitKind::FocusInput(ActiveInput::TaskAdd) });
+
+                let tasks_snap = self.prefs.tasks.clone();
+                if tasks_snap.is_empty() {
+                    gfx.draw_text(
+                        Rect::new(left_card.x + 12.0, left_card.y + 78.0, left_card.w - 24.0, 44.0),
+                        "All clear — add a task above",
+                        11.0,
+                        500,
+                        al(COL_MUTED),
+                        AlignH::Center,
+                        AlignV::Center,
+                        0,
+                        0.0,
+                    );
+                } else {
+                    for (i, t) in tasks_snap.iter().take(4).enumerate() {
+                        let rr = Rect::new(left_card.x + 12.0, left_card.y + 66.0 + i as f32 * 23.0, left_card.w - 24.0, 21.0);
+                        if rr.contains(mx, my) {
+                            gfx.draw_rounded_rect(rr, 7.0, al(rgba(255, 255, 255, 18)), 0, 0.0);
+                        }
+                        let ccx = rr.x + 10.0;
+                        let ccy = rr.y + 10.5;
+                        if t.done {
+                            gfx.draw_circle(ccx, ccy, 6.5, al(COL_GREEN), 0, 0.0);
+                            gfx.draw_icon(Icon::Check, ccx, ccy, 8.0, al(rgba(11, 11, 13, 255)));
+                        } else {
+                            gfx.draw_circle(ccx, ccy, 6.5, 0, al(rgba(255, 255, 255, 76)), 1.4);
+                        }
+                        gfx.draw_text(
+                            Rect::new(rr.x + 23.0, rr.y, rr.w - 26.0, rr.h),
+                            &t.text,
+                            11.5,
+                            400,
+                            al(if t.done { COL_MUTED } else { COL_PRIMARY }),
+                            AlignH::Left,
+                            AlignV::Center,
+                            0,
+                            0.0,
+                        );
+                        self.hits.push(HitZone { rect: rr, kind: HitKind::ToggleTask(t.id) });
+                    }
+                }
+            }
+            _ => {
+                // System & Network Telemetry stack pane
+                let rows = [
+                    ("CPU", hw.metrics.cpu_pct, accent),
+                    ("RAM", hw.metrics.ram_pct, COL_GREEN),
+                    ("DISK", hw.metrics.disk_pct, COL_AMBER),
+                ];
+                for (i, (lbl, pct, col)) in rows.iter().enumerate() {
+                    let ry = left_card.y + 42.0 + i as f32 * 30.0;
+                    gfx.draw_text(
+                        Rect::new(left_card.x + 12.0, ry, 34.0, 18.0),
+                        lbl,
+                        10.0,
+                        600,
+                        al(COL_SECONDARY),
+                        AlignH::Left,
+                        AlignV::Center,
+                        0,
+                        0.02,
+                    );
+                    gfx.draw_capsule_bar(
+                        Rect::new(left_card.x + 50.0, ry + 6.5, left_card.w - 102.0, 5.0),
+                        (*pct as f32 / 100.0).clamp(0.0, 1.0),
+                        al(rgba(255, 255, 255, 26)),
+                        al(*col),
+                        false,
+                    );
+                    gfx.draw_text(
+                        Rect::new(left_card.x + left_card.w - 46.0, ry, 34.0, 18.0),
+                        &format!("{pct}%"),
+                        11.0,
+                        500,
+                        al(COL_PRIMARY),
+                        AlignH::Right,
+                        AlignV::Center,
+                        FL_DISPLAY | FL_TABULAR,
+                        0.0,
+                    );
+                }
+                let net_txt = if hw.net_online { "● Connected" } else { "● Offline" };
+                let batt_txt = if hw.battery.present != 0 {
+                    format!(
+                        "{}%{}",
+                        hw.battery.percent,
+                        if hw.battery.charging != 0 { " · Charging" } else { "" }
+                    )
+                } else {
+                    "AC Power".into()
+                };
+                gfx.draw_text(
+                    Rect::new(left_card.x + 12.0, left_card.y + card_h - 26.0, 120.0, 16.0),
+                    net_txt,
+                    10.5,
+                    500,
+                    al(if hw.net_online { COL_GREEN } else { COL_AMBER }),
+                    AlignH::Left,
+                    AlignV::Center,
+                    0,
+                    0.0,
+                );
+                gfx.draw_text(
+                    Rect::new(left_card.x + left_card.w - 132.0, left_card.y + card_h - 26.0, 120.0, 16.0),
+                    &batt_txt,
+                    10.5,
+                    500,
+                    al(COL_MUTED),
+                    AlignH::Right,
+                    AlignV::Center,
+                    FL_DISPLAY | FL_TABULAR,
+                    0.0,
+                );
+            }
+        }
+
+        // ========== CARD 2: NOW PLAYING / MEDIA MODULE + INTEGRATED VOLUME CONTROL ==========
+        let media_playing = hw.media.playing || be.media.playing;
+        let media_song = if !hw.media.song.is_empty() {
+            hw.media.song.as_str()
+        } else if !be.media.song.is_empty() {
+            be.media.song.as_str()
+        } else {
+            "Not Playing"
+        };
+        let media_artist = if !hw.media.artist.is_empty() {
+            hw.media.artist.as_str()
+        } else if !be.media.artist.is_empty() {
+            be.media.artist.as_str()
+        } else {
+            "Play media to control here"
+        };
+        let media_src = if !hw.media.source_app.is_empty() {
+            hw.media.source_app.as_str()
+        } else if media_playing {
+            "Media"
+        } else {
+            "Standby"
+        };
+
+        gfx.draw_elevated_card(right_card, inner_r, al(card_bg), al(top_hl));
+
+        // Subtle album-art radial glow inside Now Playing card when playing!
+        if media_playing && self.prefs.customization.show_album_glow && self.prefs.customization.album_tint > 0.02 {
+            let glow_col = if self.has_alb_palette { self.alb_c1 } else { accent };
+            gfx.draw_ambient_glow(
+                right_card,
+                inner_r,
+                right_card.x + 42.0,
+                right_card.y + 66.0,
+                148.0,
+                al(glow_col),
+                0.24 * self.prefs.customization.album_tint,
+            );
+        }
+
+        gfx.draw_text(
+            Rect::new(right_card.x + 12.0, right_card.y + 10.0, 92.0, 18.0),
+            "Now Playing",
+            11.0,
+            500,
+            al(COL_SECONDARY),
+            AlignH::Left,
+            AlignV::Center,
+            0,
+            0.01,
+        );
+        // Live album-colored WASAPI visualizer beside the source label when playing!
+        if media_playing {
+            let vc1 = if self.has_alb_palette { self.alb_c1 } else { accent };
+            let vc2 = if self.has_alb_palette { self.alb_c2 } else { COL_GREEN };
+            gfx.draw_waveform(
+                Rect::new(right_card.x + right_card.w - 115.0, right_card.y + 11.0, 35.0, 15.0),
+                &self.vis_bars[..6],
+                al(vc1),
+                al(vc2),
+            );
+        }
+        gfx.draw_text(
+            Rect::new(right_card.x + right_card.w - 78.0, right_card.y + 10.0, 66.0, 18.0),
+            media_src,
+            10.5,
+            400,
+            al(COL_MUTED),
+            AlignH::Right,
+            AlignV::Center,
+            0,
+            0.0,
+        );
+
+        // 52x52 Album Cover + Bottom-Right Spotify/Player Badge
+        let cov_r = Rect::new(right_card.x + 12.0, right_card.y + 34.0, 52.0, 52.0);
+        if !gfx.draw_album_art(cov_r, 12.0, a) {
+            gfx.draw_rounded_rect(cov_r, 12.0, al(rgba(255, 255, 255, 12)), 0, 0.0);
+            gfx.draw_icon(Icon::MusicNote, cov_r.x + 26.0, cov_r.y + 26.0, 18.0, al(COL_MUTED));
+        }
+        self.hits.push(HitZone { rect: cov_r, kind: HitKind::SwitchMode(PanelMode::Lyrics) });
+
+        if media_playing || !hw.media.song.is_empty() {
+            let badge_r = Rect::new(cov_r.x + cov_r.w - 16.0, cov_r.y + cov_r.h - 16.0, 19.0, 19.0);
+            gfx.draw_rounded_rect(badge_r, 6.0, al(rgba(11, 11, 13, 250)), 0, 0.0);
+            let b_ico = if media_src.eq_ignore_ascii_case("Spotify") {
+                Icon::Spotify
+            } else {
+                Icon::MusicNote
+            };
+            gfx.draw_icon(b_ico, badge_r.x + 9.5, badge_r.y + 9.5, 12.0, al(COL_GREEN));
+        }
+
+        // Track Title + Artist + 4 Transport Buttons (Play/Pause solid primary; Prev/Next/Queue borderless)
+        let info_x = cov_r.x + cov_r.w + 11.0;
+        let info_w = right_card.x + right_card.w - 12.0 - info_x;
+        gfx.draw_text(
+            Rect::new(info_x, right_card.y + 32.0, info_w, 18.0),
+            media_song,
+            13.5,
+            600,
+            al(COL_PRIMARY),
+            AlignH::Left,
+            AlignV::Center,
+            FL_DISPLAY,
+            -0.02,
+        );
+        gfx.draw_text(
+            Rect::new(info_x, right_card.y + 49.0, info_w, 15.0),
+            media_artist,
+            11.0,
+            400,
+            al(COL_SECONDARY),
+            AlignH::Left,
+            AlignV::Center,
+            0,
+            0.0,
+        );
+
+        let tr_y = right_card.y + 66.0;
+        let tr_btns: [(Icon, HitKind, bool); 4] = [
+            (Icon::Prev, HitKind::MediaAction("prev_track"), false),
+            (if media_playing { Icon::Pause } else { Icon::Play }, HitKind::MediaAction("play_pause"), true),
+            (Icon::Next, HitKind::MediaAction("next_track"), false),
+            (Icon::Lyrics, HitKind::SwitchMode(PanelMode::Lyrics), false),
+        ];
+        let mut bx = info_x;
+        for (ico, hk, primary) in tr_btns {
+            let bw = if primary { 34.0 } else { 28.0 };
+            let br = Rect::new(bx, tr_y, bw, 25.0);
+            let hv = br.contains(mx, my);
+            if primary {
+                gfx.draw_rounded_rect(
+                    br,
+                    10.0,
+                    al(rgba(255, 255, 255, if hv { 255 } else { 236 })),
+                    0,
+                    0.0,
+                );
+                gfx.draw_icon(ico, br.x + br.w * 0.5, br.y + br.h * 0.5, 11.5, al(rgba(11, 11, 13, 255)));
+            } else {
+                if hv {
+                    gfx.draw_rounded_rect(br, 8.0, al(rgba(255, 255, 255, 24)), 0, 0.0);
+                }
+                gfx.draw_icon(ico, br.x + br.w * 0.5, br.y + br.h * 0.5, 11.5, al(if hv { COL_PRIMARY } else { COL_SECONDARY }));
+            }
+            self.hits.push(HitZone { rect: br, kind: hk });
+            bx += bw + 5.0;
+        }
+
+        // Smooth Interactive Scrub Bar + Live Timestamps (01:52 / 04:03)
+        let seek_r = Rect::new(right_card.x + 12.0, right_card.y + 100.0, right_card.w - 24.0, 4.0);
+        let dur_s = if hw.media.dur_sec > 0.5 { hw.media.dur_sec } else { be.media.dur_sec };
+        let pos_s = if let Some(f) = self.seek_scrub_frac {
+            f * dur_s
+        } else if let Some((f, _)) = self.seek_hold {
+            f * dur_s
+        } else if hw.media.dur_sec > 0.5 {
+            hw.media.live_pos_sec()
+        } else {
+            be.media.pos_sec
+        };
+        let scrubbing = self.seek_scrub_frac.is_some();
+        self.draw_smooth_seek_bar(gfx, seek_r, a, mx, my);
+
+        gfx.draw_text(
+            Rect::new(right_card.x + 12.0, right_card.y + 107.0, 54.0, 14.0),
+            &fmt_mmss(pos_s),
+            9.5,
+            if scrubbing { 600 } else { 500 },
+            al(if scrubbing { COL_PRIMARY } else { COL_MUTED }),
+            AlignH::Left,
+            AlignV::Center,
+            FL_TABULAR,
+            0.0,
+        );
+        gfx.draw_text(
+            Rect::new(right_card.x + right_card.w - 66.0, right_card.y + 107.0, 54.0, 14.0),
+            &fmt_mmss(dur_s),
+            9.5,
+            500,
+            al(COL_MUTED),
+            AlignH::Right,
+            AlignV::Center,
+            FL_TABULAR,
+            0.0,
+        );
+
+        // Integrated Horizontal Volume Control
+        let vol_y = right_card.y + card_h - 34.0;
+        let spk_r = Rect::new(right_card.x + 12.0, vol_y, 24.0, 22.0);
+        let muted = hw.master_muted || hw.master_vol < 0.01;
+        let spk_hv = spk_r.contains(mx, my);
+        if self.audio_popover_open {
+            gfx.draw_rounded_rect(spk_r, 7.0, al(with_alpha(accent, 0.18)), al(with_alpha(accent, 0.42)), 1.0);
+        } else if spk_hv {
+            gfx.draw_rounded_rect(spk_r, 7.0, al(rgba(255, 255, 255, 24)), 0, 0.0);
+        }
+        gfx.draw_icon(
+            if muted { Icon::SpeakerMute } else { Icon::Speaker },
+            spk_r.x + 12.0,
+            spk_r.y + 11.0,
+            12.0,
+            al(if muted { COL_RED } else if self.audio_popover_open { accent } else { COL_SECONDARY }),
+        );
+        self.hits.push(HitZone { rect: spk_r, kind: HitKind::ToggleAudioPopover });
+
+        let vbar_r = Rect::new(spk_r.x + 32.0, vol_y + 8.0, right_card.w - 92.0, 6.0);
+        gfx.draw_capsule_bar(
+            vbar_r,
+            if muted { 0.0 } else { hw.master_vol },
+            al(rgba(255, 255, 255, 26)),
+            al(if muted { COL_RED } else { rgba(255, 255, 255, 218) }),
+            false,
+        );
+        self.hits.push(HitZone {
+            rect: Rect::new(vbar_r.x, vol_y, vbar_r.w, 22.0),
+            kind: HitKind::DragSlider(SliderKind::Volume, vbar_r),
+        });
+
+        let vol_pct = format!("{}%", (hw.master_vol * 100.0).round() as u32);
+        gfx.draw_text(
+            Rect::new(right_card.x + right_card.w - 44.0, vol_y, 32.0, 22.0),
+            &vol_pct,
+            10.5,
+            500,
+            al(COL_SECONDARY),
+            AlignH::Right,
+            AlignV::Center,
+            FL_DISPLAY | FL_TABULAR,
+            0.0,
+        );
+
+        // --- 3. INLINE QUICK MEMO BAR ---
+        let mut actions_y = grid_y + card_h + 10.0;
+        if self.memo_open {
+            let memo_r = Rect::new(left + pad, actions_y, w - pad * 2.0, 36.0);
+            let focused = self.active_input == ActiveInput::QuickMemo;
+            if focused {
+                gfx.draw_rounded_rect(memo_r, 14.0, al(card_bg), al(with_alpha(accent, 0.78)), 1.2);
+            } else {
+                gfx.draw_elevated_card(memo_r, 14.0, al(card_bg), al(top_hl));
+            }
+            gfx.draw_icon(Icon::Memo, memo_r.x + 18.0, memo_r.y + 18.0, 12.5, al(COL_SECONDARY));
+
+            let show_memo = if self.memo_input.is_empty() {
+                "Capture a quick memo + Enter..."
+            } else {
+                self.memo_input.as_str()
+            };
+            gfx.draw_text(
+                Rect::new(memo_r.x + 32.0, memo_r.y, memo_r.w - 154.0, memo_r.h),
+                show_memo,
+                12.0,
+                400,
+                al(if self.memo_input.is_empty() { COL_MUTED } else { COL_PRIMARY }),
+                AlignH::Left,
+                AlignV::Center,
+                0,
+                0.0,
+            );
+            self.hits.push(HitZone {
+                rect: Rect::new(memo_r.x, memo_r.y, memo_r.w - 116.0, memo_r.h),
+                kind: HitKind::FocusInput(ActiveInput::QuickMemo),
+            });
+
+            if let Some(until) = self.memo_saved_until {
+                if Instant::now() < until {
+                    gfx.draw_text(
+                        Rect::new(memo_r.x + memo_r.w - 156.0, memo_r.y, 44.0, memo_r.h),
+                        "Saved",
+                        10.5,
+                        500,
+                        al(COL_GREEN),
+                        AlignH::Right,
+                        AlignV::Center,
+                        0,
+                        0.0,
+                    );
+                }
+            }
+
+            let save_r = Rect::new(memo_r.x + memo_r.w - 108.0, memo_r.y + 6.0, 46.0, 24.0);
+            let notes_r = Rect::new(memo_r.x + memo_r.w - 56.0, memo_r.y + 6.0, 48.0, 24.0);
+            gfx.draw_rounded_rect(
+                save_r,
+                9.0,
+                al(if save_r.contains(mx, my) { accent } else { with_alpha(accent, 0.88) }),
+                0,
+                0.0,
+            );
+            gfx.draw_text(save_r, "Save", 10.5, 600, al(COL_PRIMARY), AlignH::Center, AlignV::Center, 0, 0.0);
+            self.hits.push(HitZone { rect: save_r, kind: HitKind::SaveMemo });
+
+            gfx.draw_rounded_rect(
+                notes_r,
+                9.0,
+                al(rgba(255, 255, 255, if notes_r.contains(mx, my) { 28 } else { 15 })),
+                0,
+                0.0,
+            );
+            gfx.draw_text(notes_r, "Notes", 10.5, 500, al(COL_SECONDARY), AlignH::Center, AlignV::Center, 0, 0.0);
+            self.hits.push(HitZone { rect: notes_r, kind: HitKind::OpenNotes });
+
+            actions_y += 46.0;
+        }
+
+        // --- 4. BOTTOM ROW: Unified Primary Action Group (Quick Memo | Ask Screen | Mute Voice) + Ghost Minimize ---
+        let qa_h = 34.0;
+        let min_w = 104.0;
+        let sep_gap = 12.0;
+        let grp_r = Rect::new(left + pad, actions_y, w - pad * 2.0 - min_w - sep_gap, qa_h);
+        gfx.draw_elevated_card(grp_r, 14.0, al(card_bg), al(top_hl));
+
+        let primary_items: [(Icon, &str, HitKind, u8); 3] = [
+            (Icon::Memo, "Quick Memo", HitKind::ToggleMemo, if self.memo_open { 1 } else { 0 }),
+            (Icon::Monitor, "Ask Screen", HitKind::AskScreen, 2),
+            (
+                if hw.mic_muted { Icon::MicOff } else { Icon::Mic },
+                if hw.mic_muted { "Unmute Voice" } else { "Mute Voice" },
+                HitKind::ToggleMuteVoice,
+                if hw.mic_muted { 3 } else { 0 },
+            ),
+        ];
+        let seg_pad = 3.0;
+        let seg_gap = 3.0;
+        let seg_w = (grp_r.w - seg_pad * 2.0 - seg_gap * 2.0) / 3.0;
+        let seg_h = qa_h - seg_pad * 2.0;
+        for (i, (ico, lbl, hk, style)) in primary_items.into_iter().enumerate() {
+            let r = Rect::new(grp_r.x + seg_pad + i as f32 * (seg_w + seg_gap), grp_r.y + seg_pad, seg_w, seg_h);
+            let hv = r.contains(mx, my);
+            let (bg, bd, bw, fg) = match style {
+                3 => (
+                    with_alpha(COL_RED, if hv { 0.26 } else { 0.16 }),
+                    with_alpha(COL_RED, 0.42),
+                    1.0,
+                    COL_RED,
+                ),
+                1 => (
+                    rgba(255, 255, 255, if hv { 34 } else { 26 }),
+                    rgba(255, 255, 255, 48),
+                    1.0,
+                    COL_PRIMARY,
+                ),
+                2 if hv => (with_alpha(accent, 0.18), 0, 0.0, COL_CYAN),
+                _ if hv => (rgba(255, 255, 255, 20), 0, 0.0, COL_PRIMARY),
+                _ => (0, 0, 0.0, COL_PRIMARY),
+            };
+            if bg != 0 || bw > 0.0 {
+                gfx.draw_rounded_rect(r, 11.0, al(bg), al(bd), bw);
+            }
+            if i < 2 && bg == 0 {
+                let div_x = r.x + r.w + seg_gap * 0.5;
+                gfx.draw_line(div_x, grp_r.y + 9.0, div_x, grp_r.y + qa_h - 9.0, 1.0, al(rgba(255, 255, 255, 16)));
+            }
+            let est_txt_w = lbl.len() as f32 * 5.9;
+            let grp_x = r.x + (r.w - (17.0 + est_txt_w)) * 0.5;
+            gfx.draw_icon(ico, grp_x + 5.5, r.y + seg_h * 0.5, 12.0, al(fg));
+            gfx.draw_text(
+                Rect::new(grp_x + 16.0, r.y, est_txt_w + 16.0, seg_h),
+                lbl,
+                11.5,
+                500,
+                al(fg),
+                AlignH::Left,
+                AlignV::Center,
+                0,
+                0.0,
+            );
+            self.hits.push(HitZone { rect: r, kind: hk });
+        }
+
+        // Separate low-emphasis ghost Minimize button on the right
+        let min_r = Rect::new(right - pad - min_w, actions_y, min_w, qa_h);
+        let min_hv = min_r.contains(mx, my);
+        if min_hv {
+            gfx.draw_rounded_rect(min_r, 13.0, al(rgba(255, 255, 255, 16)), 0, 0.0);
+        }
+        let min_fg = if min_hv { COL_SECONDARY } else { COL_MUTED };
+        let min_est = "Minimize".len() as f32 * 5.8;
+        let min_gx = min_r.x + (min_r.w - (16.0 + min_est)) * 0.5;
+        gfx.draw_icon(Icon::Minimize, min_gx + 5.0, min_r.y + qa_h * 0.5, 11.5, al(min_fg));
+        gfx.draw_text(
+            Rect::new(min_gx + 15.0, min_r.y, min_est + 12.0, qa_h),
+            "Minimize",
+            11.0,
+            500,
+            al(min_fg),
+            AlignH::Left,
+            AlignV::Center,
+            0,
+            0.0,
+        );
+        self.hits.push(HitZone { rect: min_r, kind: HitKind::Minimize });
+
+        // Apple Control Center Audio Output Switcher Popover (drawn on top of HUD cards when open!)
+        if self.audio_popover_open {
+            let count = self.audio_outputs.len().clamp(1, 5);
+            let pop_h = 28.0 + count as f32 * 26.0;
+            let pop_w = 236.0;
+            let pop_r = Rect::new(right_card.x + 10.0, right_card.y + card_h - 38.0 - pop_h, pop_w, pop_h);
+            gfx.draw_rounded_rect(pop_r, 14.0, al(rgba(16, 16, 20, 250)), al(rim), 1.0);
+            gfx.draw_text(
+                Rect::new(pop_r.x + 10.0, pop_r.y + 6.0, pop_w - 20.0, 14.0),
+                "OUTPUT DEVICE",
+                9.5,
+                600,
+                al(COL_MUTED),
+                AlignH::Left,
+                AlignV::Center,
+                0,
+                0.06,
+            );
+            let devs = self.audio_outputs.clone();
+            if devs.is_empty() {
+                gfx.draw_text(
+                    Rect::new(pop_r.x + 10.0, pop_r.y + 24.0, pop_w - 20.0, 22.0),
+                    "No audio devices found",
+                    11.0,
+                    400,
+                    al(COL_MUTED),
+                    AlignH::Left,
+                    AlignV::Center,
+                    0,
+                    0.0,
+                );
+            } else {
+                for (i, d) in devs.iter().take(5).enumerate() {
+                    let dr = Rect::new(pop_r.x + 6.0, pop_r.y + 24.0 + i as f32 * 26.0, pop_w - 12.0, 23.0);
+                    let hv = dr.contains(mx, my);
+                    let bg = if d.is_default {
+                        with_alpha(accent, 0.22)
+                    } else if hv {
+                        rgba(255, 255, 255, 24)
+                    } else {
+                        0
+                    };
+                    if bg != 0 {
+                        gfx.draw_rounded_rect(dr, 8.0, al(bg), 0, 0.0);
+                    }
+                    if d.is_default {
+                        gfx.draw_icon(Icon::Check, dr.x + 12.0, dr.y + 11.5, 10.0, al(accent));
+                    }
+                    gfx.draw_text(
+                        Rect::new(dr.x + 22.0, dr.y, dr.w - 28.0, dr.h),
+                        &d.name,
+                        11.0,
+                        500,
+                        al(if d.is_default { accent } else if hv { COL_PRIMARY } else { COL_SECONDARY }),
+                        AlignH::Left,
+                        AlignV::Center,
+                        0,
+                        0.0,
+                    );
+                    self.hits.push(HitZone { rect: dr, kind: HitKind::SelectAudioOutput(d.id.clone()) });
+                }
+            }
+        }
+    }
+
+    // ==================== INTERACTIVE OVERLAY: AI DROPZONE (564 x 246) ====================
+    fn draw_dropzone(&mut self, gfx: &mut GpuRenderer, a: f32, mx: f32, my: f32) {
+        let cx = self.center_x();
+        let w = self.cur_w;
+        let h = self.cur_h;
+        let left = cx - w * 0.5;
+        let right = cx + w * 0.5;
+        let pad = 12.0;
+        let inner_r = (self.prefs.customization.corner_radius - pad).clamp(10.0, 20.0);
+        let card_bg = self.prefs.customization.card_col();
+        let top_hl = self.prefs.customization.top_highlight_col();
+        let accent = self.prefs.customization.accent_col();
+        let al = move |c: u32| with_alpha(c, a);
+
+        // Header: < Home | AI Dropzone [N files] [Selected target] | File Shelf | ×
+        self.draw_home_pill(gfx, left + pad, pad, a, mx, my);
+        gfx.draw_text(
+            Rect::new(left + pad + 74.0, pad, 92.0, 26.0),
+            "AI Dropzone",
+            13.5,
+            700,
+            al(COL_PRIMARY),
+            AlignH::Left,
+            AlignV::Center,
+            FL_DISPLAY,
+            -0.02,
+        );
+        let cnt_txt = format!(
+            "{} {}",
+            self.drop_files.len(),
+            if self.drop_files.len() == 1 { "file" } else { "files" }
+        );
+        let cnt_r = Rect::new(left + pad + 164.0, pad + 4.0, 48.0, 18.0);
+        gfx.draw_rounded_rect(cnt_r, 9.0, al(rgba(255, 255, 255, 14)), 0, 0.0);
+        gfx.draw_text(cnt_r, &cnt_txt, 10.0, 500, al(COL_MUTED), AlignH::Center, AlignV::Center, FL_TABULAR, 0.0);
+
+        if self.drop_files.len() > 1 {
+            if let Some(sel_f) = self.drop_files.get(self.drop_selected) {
+                let targ_x = cnt_r.x + cnt_r.w + 8.0;
+                let targ_w = (right - pad - 108.0 - targ_x).max(40.0);
+                gfx.draw_text(
+                    Rect::new(targ_x, pad, targ_w, 26.0),
+                    &format!("Target: {}", sel_f.name),
+                    10.5,
+                    500,
+                    al(COL_SECONDARY),
+                    AlignH::Left,
+                    AlignV::Center,
+                    0,
+                    0.0,
+                );
+            }
+        }
+
+        let shelf_r = Rect::new(right - pad - 102.0, pad, 70.0, 26.0);
+        gfx.draw_rounded_rect(
+            shelf_r,
+            13.0,
+            al(rgba(255, 255, 255, if shelf_r.contains(mx, my) { 28 } else { 14 })),
+            0,
+            0.0,
+        );
+        gfx.draw_text(shelf_r, "File Shelf", 11.0, 600, al(COL_SECONDARY), AlignH::Center, AlignV::Center, 0, 0.0);
+        self.hits.push(HitZone { rect: shelf_r, kind: HitKind::SwitchMode(PanelMode::Tools) });
+        self.draw_close_circle(gfx, right - pad - 26.0, pad, a, mx, my);
+
+        // Drop Area (tonal elevated card; subtle dashed affordance when empty)
+        let drop_r = Rect::new(left + pad, 48.0, w - pad * 2.0, h - 104.0);
+        if self.qr_card.active && self.qr_card.dim > 0 {
+            gfx.draw_elevated_card(drop_r, inner_r, al(card_bg), al(top_hl));
+            let qsz = (drop_r.h - 18.0).clamp(86.0, 124.0);
+            let qx = drop_r.x + 18.0;
+            let qy = drop_r.y + (drop_r.h - qsz) * 0.5;
+            gfx.draw_qr_matrix(qx, qy, qsz, &self.qr_card.modules, self.qr_card.dim, a);
+
+            let tx = qx + qsz + 18.0;
+            let tw = drop_r.x + drop_r.w - 16.0 - tx;
+            gfx.draw_text(Rect::new(tx, qy + 6.0, tw, 20.0), &self.qr_card.label, 14.0, 600, al(COL_PRIMARY), AlignH::Left, AlignV::Center, FL_DISPLAY, -0.02);
+            gfx.draw_text(Rect::new(tx, qy + 28.0, tw, 16.0), &self.qr_card.sub, 11.0, 400, al(COL_SECONDARY), AlignH::Left, AlignV::Center, 0, 0.0);
+            gfx.draw_text(Rect::new(tx, qy + 48.0, tw, 16.0), &self.qr_card.url, 10.5, 500, al(accent), AlignH::Left, AlignV::Center, FL_DISPLAY, 0.0);
+
+            let cp = Rect::new(tx, qy + qsz - 28.0, 82.0, 26.0);
+            let dn = Rect::new(tx + 90.0, qy + qsz - 28.0, 64.0, 26.0);
+            gfx.draw_rounded_rect(cp, 9.0, al(if cp.contains(mx, my) { accent } else { with_alpha(accent, 0.88) }), 0, 0.0);
+            gfx.draw_text(cp, "Copy URL", 10.5, 600, al(COL_PRIMARY), AlignH::Center, AlignV::Center, 0, 0.0);
+            self.hits.push(HitZone { rect: cp, kind: HitKind::CopyQrUrl });
+
+            gfx.draw_rounded_rect(dn, 9.0, al(rgba(255, 255, 255, if dn.contains(mx, my) { 28 } else { 15 })), 0, 0.0);
+            gfx.draw_text(dn, "Done", 10.5, 600, al(COL_SECONDARY), AlignH::Center, AlignV::Center, 0, 0.0);
+            self.hits.push(HitZone { rect: dn, kind: HitKind::CloseQrCard });
+        } else if self.drop_files.is_empty() || self.file_drag_hover {
+            let drag_hl = self.file_drag_hover;
+            gfx.draw_dashed_rounded_rect(
+                drop_r,
+                inner_r,
+                al(if drag_hl { with_alpha(accent, 0.12) } else { card_bg }),
+                al(if drag_hl { accent } else { rgba(255, 255, 255, 26) }),
+                if drag_hl { 1.8 } else { 1.4 },
+            );
+            let ico_r = Rect::new(cx - 17.0, drop_r.y + 24.0, 34.0, 34.0);
+            gfx.draw_rounded_rect(ico_r, 11.0, al(with_alpha(accent, if drag_hl { 0.28 } else { 0.16 })), 0, 0.0);
+            gfx.draw_icon(Icon::DropFile, cx, ico_r.y + 17.0, 15.0, al(if drag_hl { COL_PRIMARY } else { accent }));
+            gfx.draw_text(
+                Rect::new(drop_r.x + 12.0, ico_r.y + 40.0, drop_r.w - 24.0, 20.0),
+                if drag_hl {
+                    "Release to drop into J.A.R.V.I.S"
+                } else {
+                    "Drop files, PDFs, or screenshots here"
+                },
+                13.5,
+                600,
+                al(if drag_hl { COL_PRIMARY } else { COL_PRIMARY }),
+                AlignH::Center,
+                AlignV::Center,
+                FL_DISPLAY,
+                -0.02,
+            );
+            gfx.draw_text(
+                Rect::new(drop_r.x + 12.0, ico_r.y + 60.0, drop_r.w - 24.0, 16.0),
+                if drag_hl {
+                    "Drop one or more files to summarize, extract tasks, or AirDrop"
+                } else {
+                    "Or click QR Drop below to AirDrop from your iPad / iPhone"
+                },
+                11.0,
+                400,
+                al(if drag_hl { COL_CYAN } else { COL_SECONDARY }),
+                AlignH::Center,
+                AlignV::Center,
+                0,
+                0.0,
+            );
+        } else {
+            gfx.draw_elevated_card(drop_r, inner_r, al(card_bg), al(top_hl));
+            let files = self.drop_files.clone();
+            let multi = files.len() > 1;
+            let row_h = 38.0;
+            let total_h = (files.len().min(3) as f32) * row_h + (files.len().min(3).saturating_sub(1) as f32) * 7.0;
+            let start_y = drop_r.y + ((drop_r.h - total_h) * 0.5).max(10.0);
+            for (i, f) in files.iter().take(3).enumerate() {
+                let rr = Rect::new(drop_r.x + 12.0, start_y + i as f32 * (row_h + 7.0), drop_r.w - 24.0, row_h);
+                // Only show explicit selection ring/badge when multiple files are present
+                let sel = multi && i == self.drop_selected;
+                let hv = rr.contains(mx, my);
+                let (bg, bd, bw) = if sel {
+                    (with_alpha(accent, 0.14), with_alpha(accent, 0.56), 1.1)
+                } else {
+                    (rgba(255, 255, 255, if hv { 20 } else { 10 }), 0, 0.0)
+                };
+                gfx.draw_rounded_rect(rr, 12.0, al(bg), al(bd), bw);
+
+                let ext_r = Rect::new(rr.x + 10.0, rr.y + 9.0, 34.0, 20.0);
+                gfx.draw_rounded_rect(ext_r, 6.0, al(rgba(255, 255, 255, 18)), 0, 0.0);
+                gfx.draw_text(ext_r, &f.ext, 9.5, 600, al(COL_SECONDARY), AlignH::Center, AlignV::Center, 0, 0.02);
+
+                let name_right_pad = if sel { 104.0 } else { 42.0 };
+                gfx.draw_text(
+                    Rect::new(ext_r.x + ext_r.w + 10.0, rr.y, rr.w - 54.0 - name_right_pad, row_h),
+                    &f.name,
+                    12.0,
+                    500,
+                    al(COL_PRIMARY),
+                    AlignH::Left,
+                    AlignV::Center,
+                    0,
+                    0.0,
+                );
+
+                if sel {
+                    let sb = Rect::new(rr.x + rr.w - 94.0, rr.y + 10.0, 56.0, 18.0);
+                    gfx.draw_rounded_rect(sb, 9.0, al(with_alpha(accent, 0.22)), 0, 0.0);
+                    gfx.draw_text(sb, "Selected", 9.5, 600, al(COL_CYAN), AlignH::Center, AlignV::Center, 0, 0.0);
+                }
+
+                let rem_r = Rect::new(rr.x + rr.w - 30.0, rr.y + 9.0, 20.0, 20.0);
+                let rhv = rem_r.contains(mx, my);
+                if rhv {
+                    gfx.draw_circle(rem_r.x + 10.0, rem_r.y + 10.0, 10.0, al(with_alpha(COL_RED, 0.24)), 0, 0.0);
+                }
+                gfx.draw_icon(Icon::Close, rem_r.x + 10.0, rem_r.y + 10.0, 9.5, al(if rhv { COL_RED } else { COL_MUTED }));
+
+                self.hits.push(HitZone { rect: Rect::new(rr.x, rr.y, rr.w - 34.0, row_h), kind: HitKind::SelectDropFile(i) });
+                self.hits.push(HitZone { rect: rem_r, kind: HitKind::RemoveDropFile(i) });
+            }
+        }
+
+        if !self.drop_status.is_empty() {
+            let sr = Rect::new(drop_r.x + 14.0, drop_r.y + drop_r.h - 24.0, drop_r.w - 28.0, 18.0);
+            gfx.draw_text(sr, &self.drop_status, 10.5, 500, al(COL_GREEN), AlignH::Center, AlignV::Center, 0, 0.0);
+        }
+
+        // Bottom 4 Action Chips: Strong solid Summarize primary; subtle Extract Tasks; toned-down Telegram & QR Drop
+        let chip_y = h - pad - 34.0;
+        let chip_gap = 8.0;
+        let chip_w = (w - pad * 2.0 - chip_gap * 3.0) / 4.0;
+        let has_files = !self.drop_files.is_empty();
+        let chips: [(Icon, &str, HitKind, u8); 4] = [
+            (Icon::Spark4, "Summarize", HitKind::DropSummarize, 1),
+            (Icon::Tasks, "Extract Tasks", HitKind::DropExtractTasks, 2),
+            (Icon::Send, "Send to Telegram", HitKind::DropTelegram, 0),
+            (Icon::Qr, "QR Drop", HitKind::DropQr, 0),
+        ];
+        for (i, (ico, lbl, hk, style)) in chips.into_iter().enumerate() {
+            let r = Rect::new(left + pad + i as f32 * (chip_w + chip_gap), chip_y, chip_w, 34.0);
+            let hv = r.contains(mx, my);
+            let (bg, ico_col, txt_col, wt) = match style {
+                1 => {
+                    // Unmistakable solid primary AI action
+                    let fill = if has_files {
+                        if hv { accent } else { with_alpha(accent, 0.90) }
+                    } else if hv {
+                        with_alpha(accent, 0.56)
+                    } else {
+                        with_alpha(accent, 0.42)
+                    };
+                    (fill, COL_PRIMARY, COL_PRIMARY, 600)
+                }
+                2 => {
+                    // Secondary AI action (borderless tonal + semantic green icon)
+                    let fill = if hv { with_alpha(COL_GREEN, 0.20) } else { card_bg };
+                    (fill, COL_GREEN, COL_PRIMARY, 500)
+                }
+                _ => {
+                    // Toned-down utility actions (low-emphasis borderless tonal)
+                    let fill = rgba(255, 255, 255, if hv { 22 } else { 11 });
+                    let fg = if hv { COL_PRIMARY } else { COL_SECONDARY };
+                    (fill, fg, fg, 500)
+                }
+            };
+            gfx.draw_rounded_rect(r, 14.0, al(bg), 0, 0.0);
+            let est = lbl.len() as f32 * 5.8;
+            let gx = r.x + (r.w - (16.0 + est)) * 0.5;
+            gfx.draw_icon(ico, gx + 5.0, r.y + 17.0, 11.5, al(ico_col));
+            gfx.draw_text(Rect::new(gx + 15.0, r.y, est + 14.0, 34.0), lbl, 11.0, wt, al(txt_col), AlignH::Left, AlignV::Center, 0, 0.0);
+            self.hits.push(HitZone { rect: r, kind: hk });
+        }
+    }
+
+    // ==================== INTERACTIVE OVERLAY: PERMISSION GATE (476 x 172) ====================
+    fn draw_permission_gate(&mut self, gfx: &mut GpuRenderer, a: f32, mx: f32, my: f32) {
+        let cx = self.center_x();
+        let w = self.cur_w;
+        let h = self.cur_h;
+        let left = cx - w * 0.5;
+        let right = cx + w * 0.5;
+        let pad = 12.0;
+        let card_bg = self.prefs.customization.card_col();
+        let top_hl = self.prefs.customization.top_highlight_col();
+        let al = move |c: u32| with_alpha(c, a);
+
+        let (title, summary, meta, rem_s) = if let Some(ref p) = self.perm_prompt {
+            let rem = p.expires_at.saturating_duration_since(Instant::now()).as_secs();
+            (p.title.as_str(), p.summary.as_str(), p.meta.as_str(), rem)
+        } else {
+            ("Permission Required", "Jarvis wants to perform a protected action.", "Jarvis Agent · Action Confirmation", 90)
+        };
+
+        // Header: Amber Shield + Title + Pending Pill | 84s
+        let sh_r = Rect::new(left + pad, pad, 24.0, 24.0);
+        gfx.draw_rounded_rect(sh_r, 8.0, al(with_alpha(COL_AMBER, 0.16)), 0, 0.0);
+        gfx.draw_icon(Icon::Shield, sh_r.x + 12.0, sh_r.y + 12.0, 12.5, al(COL_AMBER));
+
+        gfx.draw_text(
+            Rect::new(sh_r.x + 32.0, pad, 180.0, 24.0),
+            title,
+            14.0,
+            600,
+            al(COL_PRIMARY),
+            AlignH::Left,
+            AlignV::Center,
+            FL_DISPLAY,
+            -0.02,
+        );
+        let title_w = (title.len() as f32 * 7.8).clamp(80.0, 195.0);
+        let pend_r = Rect::new(sh_r.x + 36.0 + title_w, pad + 2.0, 56.0, 20.0);
+        gfx.draw_rounded_rect(pend_r, 10.0, al(with_alpha(COL_AMBER, 0.15)), 0, 0.0);
+        gfx.draw_text(pend_r, "Pending", 10.0, 600, al(COL_AMBER), AlignH::Center, AlignV::Center, 0, 0.0);
+
+        gfx.draw_text(
+            Rect::new(right - pad - 42.0, pad, 42.0, 24.0),
+            &format!("{rem_s}s"),
+            11.0,
+            500,
+            al(COL_MUTED),
+            AlignH::Right,
+            AlignV::Center,
+            FL_DISPLAY | FL_TABULAR,
+            0.0,
+        );
+
+        // Elevated Summary Card (tonal elevation, no hairline border)
+        let card_r = Rect::new(left + pad, 46.0, w - pad * 2.0, h - 102.0);
+        gfx.draw_elevated_card(card_r, 14.0, al(card_bg), al(top_hl));
+        gfx.draw_text(
+            Rect::new(card_r.x + 12.0, card_r.y + 10.0, card_r.w - 24.0, 38.0),
+            summary,
+            12.5,
+            500,
+            al(COL_PRIMARY),
+            AlignH::Left,
+            AlignV::Top,
+            0,
+            0.0,
+        );
+        gfx.draw_text(
+            Rect::new(card_r.x + 12.0, card_r.y + card_r.h - 22.0, card_r.w - 24.0, 16.0),
+            meta,
+            10.5,
+            400,
+            al(COL_MUTED),
+            AlignH::Left,
+            AlignV::Center,
+            0,
+            0.0,
+        );
+
+        // Bottom 2 buttons: Neutral ghost/tonal Cancel | Solid high-contrast Approve
+        let by = h - pad - 34.0;
+        let bw = (w - pad * 2.0 - 8.0) * 0.5;
+        let can_r = Rect::new(left + pad, by, bw, 34.0);
+        let app_r = Rect::new(left + pad + bw + 8.0, by, bw, 34.0);
+
+        let chv = can_r.contains(mx, my);
+        gfx.draw_rounded_rect(
+            can_r,
+            13.0,
+            al(rgba(255, 255, 255, if chv { 24 } else { 12 })),
+            0,
+            0.0,
+        );
+        gfx.draw_text(
+            can_r,
+            "Cancel",
+            12.0,
+            500,
+            al(if chv { COL_PRIMARY } else { COL_SECONDARY }),
+            AlignH::Center,
+            AlignV::Center,
+            0,
+            0.0,
+        );
+        self.hits.push(HitZone { rect: can_r, kind: HitKind::PermCancel });
+
+        let ahv = app_r.contains(mx, my);
+        gfx.draw_rounded_rect(
+            app_r,
+            13.0,
+            al(if ahv { rgba(64, 224, 104, 255) } else { COL_GREEN }),
+            0,
+            0.0,
+        );
+        gfx.draw_text(
+            app_r,
+            "Approve",
+            12.0,
+            700,
+            al(rgba(11, 11, 13, 255)),
+            AlignH::Center,
+            AlignV::Center,
+            0,
+            0.0,
+        );
+        self.hits.push(HitZone { rect: app_r, kind: HitKind::PermApprove });
+    }
+
+    // ==================== SHARED UI HELPERS ====================
+    pub(crate) fn draw_smooth_seek_bar(&mut self, gfx: &mut GpuRenderer, base_r: Rect, a: f32, mx: f32, my: f32) {
+        let al = move |c: u32| with_alpha(c, a);
+        let hit_r = Rect::new(base_r.x - 4.0, base_r.y - 7.0, base_r.w + 8.0, 18.0);
+        let scrubbing = matches!(self.dragging, Some((SliderKind::SeekMedia, _)));
+        let active = scrubbing || hit_r.contains(mx, my);
+        let bar_h = if active { 6.0 } else { base_r.h };
+        let bar_y = base_r.y + (base_r.h - bar_h) * 0.5;
+        let bar_r = Rect::new(base_r.x, bar_y, base_r.w, bar_h);
+        let pct = self.seek_display_pct.clamp(0.0, 1.0);
+
+        gfx.draw_capsule_bar(
+            bar_r,
+            pct,
+            al(rgba(255, 255, 255, if active { 38 } else { 26 })),
+            al(COL_PRIMARY),
+            false,
+        );
+        if active {
+            let tx = bar_r.x + pct * bar_r.w;
+            let ty = bar_r.y + bar_h * 0.5;
+            let tr = if scrubbing { 5.5 } else { 4.4 };
+            gfx.draw_circle(tx, ty, tr + 2.2, al(rgba(255, 255, 255, 42)), 0, 0.0);
+            gfx.draw_circle(tx, ty, tr, al(COL_PRIMARY), 0, 0.0);
+        }
+        self.hits.push(HitZone {
+            rect: hit_r,
+            kind: HitKind::DragSlider(SliderKind::SeekMedia, base_r),
+        });
+    }
+
+    pub(crate) fn draw_home_pill(&mut self, gfx: &mut GpuRenderer, x: f32, y: f32, a: f32, mx: f32, my: f32) {
+        let r = Rect::new(x, y, 66.0, 26.0);
+        let hv = r.contains(mx, my);
+        let al = move |c: u32| with_alpha(c, a);
+        gfx.draw_rounded_rect(
+            r,
+            13.0,
+            al(rgba(255, 255, 255, if hv { 30 } else { 14 })),
+            0,
+            0.0,
+        );
+        gfx.draw_icon(Icon::Back, r.x + 14.0, r.y + 13.0, 10.5, al(if hv { COL_PRIMARY } else { COL_SECONDARY }));
+        gfx.draw_text(
+            Rect::new(r.x + 22.0, r.y, 40.0, 26.0),
+            "Home",
+            11.0,
+            600,
+            al(if hv { COL_PRIMARY } else { COL_SECONDARY }),
+            AlignH::Left,
+            AlignV::Center,
+            0,
+            0.0,
+        );
+        self.hits.push(HitZone { rect: r, kind: HitKind::SwitchMode(PanelMode::Hud) });
+    }
+
+    pub(crate) fn draw_close_circle(&mut self, gfx: &mut GpuRenderer, x: f32, y: f32, a: f32, mx: f32, my: f32) {
+        let r = Rect::new(x, y, 26.0, 26.0);
+        let hv = r.contains(mx, my);
+        let al = move |c: u32| with_alpha(c, a);
+        gfx.draw_circle(
+            r.x + 13.0,
+            r.y + 13.0,
+            13.0,
+            al(rgba(255, 255, 255, if hv { 32 } else { 14 })),
+            0,
+            0.0,
+        );
+        gfx.draw_icon(Icon::Close, r.x + 13.0, r.y + 13.0, 10.5, al(if hv { COL_PRIMARY } else { COL_SECONDARY }));
+        self.hits.push(HitZone { rect: r, kind: HitKind::SwitchMode(PanelMode::Compact) });
+    }
+
+    pub(crate) fn draw_ios_switch(&self, gfx: &mut GpuRenderer, x: f32, y: f32, on: bool, a: f32) {
+        let al = move |c: u32| with_alpha(c, a);
+        let track = Rect::new(x, y, 28.0, 16.0);
+        gfx.draw_rounded_rect(
+            track,
+            8.0,
+            al(if on { COL_GREEN } else { rgba(255, 255, 255, 46) }),
+            0,
+            0.0,
+        );
+        let knob_cx = if on { x + 20.0 } else { x + 8.0 };
+        gfx.draw_circle(knob_cx, y + 8.0, 6.0, al(COL_PRIMARY), 0, 0.0);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draw_labeled_slider(
+        &mut self,
+        gfx: &mut GpuRenderer,
+        x: f32,
+        y: f32,
+        w: f32,
+        label: &str,
+        val_txt: &str,
+        pct: f32,
+        kind: SliderKind,
+        a: f32,
+    ) {
+        let al = move |c: u32| with_alpha(c, a);
+        let accent = self.prefs.customization.accent_col();
+        gfx.draw_text(
+            Rect::new(x, y, w - 48.0, 15.0),
+            label,
+            11.0,
+            500,
+            al(COL_SECONDARY),
+            AlignH::Left,
+            AlignV::Center,
+            0,
+            0.0,
+        );
+        gfx.draw_text(
+            Rect::new(x + w - 50.0, y, 50.0, 15.0),
+            val_txt,
+            10.5,
+            600,
+            al(COL_PRIMARY),
+            AlignH::Right,
+            AlignV::Center,
+            FL_DISPLAY | FL_TABULAR,
+            0.0,
+        );
+
+        let track = Rect::new(x, y + 20.0, w, 4.0);
+        gfx.draw_rounded_rect(track, 2.0, al(rgba(255, 255, 255, 36)), 0, 0.0);
+        let p = pct.clamp(0.0, 1.0);
+        let thumb_x = track.x + p * track.w;
+        if p > 0.01 {
+            gfx.draw_rounded_rect(Rect::new(track.x, track.y, (thumb_x - track.x).max(4.0), 4.0), 2.0, al(with_alpha(accent, 0.55)), 0, 0.0);
+        }
+        // Crisp white thumb with accent ring (exact match to notch-settings-customize.png!)
+        gfx.draw_circle(thumb_x, track.y + 2.0, 6.5, al(COL_PRIMARY), al(accent), 2.0);
+        self.hits.push(HitZone {
+            rect: Rect::new(track.x - 4.0, track.y - 8.0, track.w + 8.0, 20.0),
+            kind: HitKind::DragSlider(kind, track),
+        });
+    }
+}
+
+pub(crate) fn fmt_mmss(sec: f32) -> String {
+    let s = sec.max(0.0).floor() as u32;
+    let h = s / 3600;
+    let m = (s % 3600) / 60;
+    let r = s % 60;
+    if h > 0 {
+        format!("{h}:{m:02}:{r:02}")
+    } else {
+        format!("{m:02}:{r:02}")
+    }
+}
+
+fn eval_simple_math(raw: &str) -> Option<String> {
+    let s = raw.trim().to_lowercase();
+    // Support "15% of 4800"
+    if let Some((l, r)) = s.split_once("% of ") {
+        let a: f64 = l.trim().parse().ok()?;
+        let b: f64 = r.trim().parse().ok()?;
+        let res = (a / 100.0) * b;
+        return Some(format_num(res));
+    }
+    for (op, ch) in [('+', '+'), ('-', '-'), ('*', '*'), ('/', '/')] {
+        if let Some((l, r)) = s.split_once(ch) {
+            let a: f64 = l.trim().parse().ok()?;
+            let b: f64 = r.trim().parse().ok()?;
+            let res = match op {
+                '+' => a + b,
+                '-' => a - b,
+                '*' => a * b,
+                '/' if b.abs() > 1e-9 => a / b,
+                _ => return None,
+            };
+            return Some(format_num(res));
+        }
+    }
+    None
+}
+
+fn format_num(v: f64) -> String {
+    if (v - v.round()).abs() < 1e-6 {
+        format!("{}", v.round() as i64)
+    } else {
+        format!("{v:.2}")
+    }
+}
