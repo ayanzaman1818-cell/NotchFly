@@ -18,6 +18,14 @@ pub enum AgentStreamEvent {
     RunStarted { run_id: String },
     StepStarted { step_id: String, tool: String, label: String },
     StepFinished { step_id: String, ok: bool, summary: String },
+    ApprovalRequired {
+        token: String,
+        tool: String,
+        title: String,
+        human_summary: String,
+        details: String,
+        expires_in: u64,
+    },
     Token { text: String },
     RunFinished { final_text: String },
     RunCancelled,
@@ -91,15 +99,16 @@ pub fn detect_local_endpoint() -> Option<LocalAiStatus> {
 /// 1) Warm localhost Agent Bridge (`127.0.0.1:18765/agent`, 0ms cold start when `main.py` runs)
 /// 2) Direct Python `brain.agent.respond(...)` subprocess fallback (standalone mode)
 /// 3) Direct LM Studio / llama.cpp chat completion fallback
-pub fn agent_turn_sync(user_prompt: &str, speak: bool) -> Option<String> {
+pub fn agent_turn_sync(user_prompt: &str, speak: bool, permission_gate: bool) -> Option<String> {
     let body = serde_json::json!({
         "prompt": user_prompt,
         "with_screen": false,
         "speak": speak,
+        "permission_gate": permission_gate,
     })
     .to_string();
 
-    if let Some(resp) = raw_http("127.0.0.1:18765", "POST", "/agent", Some(body.as_bytes()), 115000) {
+    if let Some(resp) = raw_http("127.0.0.1:18765", "POST", "/agent", Some(body.as_bytes()), 175000) {
         if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&resp) {
             if let Some(reply) = val.get("reply").and_then(|v| v.as_str()) {
                 let clean = reply.trim();
@@ -152,6 +161,7 @@ print(json.dumps(res, ensure_ascii=False))
 pub fn start_agent_stream(
     user_prompt: String,
     speak: bool,
+    permission_gate: bool,
     sink: Arc<Mutex<Vec<AgentStreamEvent>>>,
 ) {
     thread::spawn(move || {
@@ -165,6 +175,7 @@ pub fn start_agent_stream(
             "prompt": user_prompt,
             "with_screen": false,
             "speak": speak,
+            "permission_gate": permission_gate,
         })
         .to_string();
 
@@ -173,7 +184,7 @@ pub fn start_agent_stream(
             .and_then(|v| v.get("run_id").and_then(|r| r.as_str()).map(|s| s.to_string()));
 
         let Some(run_id) = run_id else {
-            let reply = agent_turn_sync(&user_prompt, speak).unwrap_or_else(|| {
+            let reply = agent_turn_sync(&user_prompt, speak, permission_gate).unwrap_or_else(|| {
                 "Agent offline — start `py main.py` or LM Studio (port 1234), Sir.".into()
             });
             push(AgentStreamEvent::RunFinished { final_text: reply });
@@ -250,6 +261,22 @@ pub fn start_agent_stream(
                                     let summary = val.get("summary").and_then(|v| v.as_str()).unwrap_or("").to_string();
                                     push(AgentStreamEvent::StepFinished { step_id, ok, summary });
                                 }
+                                "approval_required" => {
+                                    let token = val.get("token").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                                    let tool = val.get("tool").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                                    let title = val.get("title").and_then(|v| v.as_str()).unwrap_or("Permission Required").to_string();
+                                    let human_summary = val.get("human_summary").and_then(|v| v.as_str()).unwrap_or("Approve protected action?").to_string();
+                                    let details = val.get("details").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                                    let expires_in = val.get("expires_in").and_then(|v| v.as_u64()).unwrap_or(60);
+                                    push(AgentStreamEvent::ApprovalRequired {
+                                        token,
+                                        tool,
+                                        title,
+                                        human_summary,
+                                        details,
+                                        expires_in,
+                                    });
+                                }
                                 "token" => {
                                     if let Some(txt) = val.get("text").and_then(|v| v.as_str()) {
                                         if !txt.is_empty() {
@@ -292,6 +319,19 @@ pub fn cancel_agent_run_async(run_id: String) {
     thread::spawn(move || {
         let path = format!("/runs/{run_id}/cancel");
         let _ = raw_http("127.0.0.1:18765", "POST", &path, Some(b"{}"), 3000);
+    });
+}
+
+/// Send an interactive Permission Gate decision (`approved` / `session_allow`) to `127.0.0.1:18765`.
+pub fn respond_permission_async(token: String, approved: bool, session_allow: bool) {
+    thread::spawn(move || {
+        let body = serde_json::json!({
+            "token": token,
+            "approved": approved,
+            "session_allow": session_allow,
+        })
+        .to_string();
+        let _ = raw_http("127.0.0.1:18765", "POST", "/permission-respond", Some(body.as_bytes()), 3000);
     });
 }
 

@@ -187,6 +187,8 @@ pub(crate) enum HitKind {
     // Permission Gate
     PermApprove,
     PermCancel,
+    PermToggleDetails,
+    PermToggleSessionAllow,
     // Settings Studio
     SettingsTab(usize),
     SaveGeneralSettings,
@@ -284,10 +286,15 @@ pub struct DropFile {
 #[derive(Clone, Debug)]
 pub struct PermissionPrompt {
     pub token: String,
+    pub tool: String,
     pub title: String,
     pub summary: String,
+    pub details: String,
     pub meta: String,
     pub expires_at: Instant,
+    pub details_expanded: bool,
+    pub session_allow: bool,
+    pub return_mode: PanelMode,
 }
 
 pub struct NotchUi {
@@ -555,7 +562,9 @@ impl NotchUi {
     }
 
     pub fn wants_keyboard(&self) -> bool {
-        self.active_input != ActiveInput::None || self.recording_kb.is_some()
+        self.active_input != ActiveInput::None
+            || self.recording_kb.is_some()
+            || (self.mode == PanelMode::Permission && self.perm_prompt.is_some())
     }
 
     pub fn open_hud(&mut self) {
@@ -647,9 +656,60 @@ impl NotchUi {
         }
     }
 
+    pub fn resolve_permission(&mut self, approved: bool) {
+        if let Some(p) = self.perm_prompt.take() {
+            let allow_sess = approved && p.session_allow;
+            local_ai::respond_permission_async(p.token, approved, allow_sess);
+            if approved {
+                self.done_anim_started = Some(Instant::now());
+            }
+            if matches!(p.return_mode, PanelMode::Voice | PanelMode::Chat) && self.ai_busy {
+                self.mode = p.return_mode;
+            } else {
+                self.collapse_to_compact();
+            }
+        } else if self.mode == PanelMode::Permission {
+            self.collapse_to_compact();
+        }
+    }
+
+    /// Voice-path confirmation handler: requires explicit "confirm"/"approve" or "cancel"/"deny".
+    /// Never auto-approves arbitrary speech!
+    pub fn try_voice_permission_command(&mut self, text: &str, _bridge: &BackendBridge) -> bool {
+        if self.perm_prompt.is_none() {
+            return false;
+        }
+        let norm = text
+            .trim()
+            .to_lowercase()
+            .trim_matches(|c: char| !c.is_alphanumeric() && c != ' ')
+            .to_string();
+        if matches!(
+            norm.as_str(),
+            "confirm" | "approve" | "yes confirm" | "yes approve" | "allow" | "allow it" | "confirm action"
+        ) {
+            self.voice_status_text = "Approved via voice".into();
+            self.resolve_permission(true);
+            return true;
+        }
+        if matches!(
+            norm.as_str(),
+            "cancel" | "deny" | "reject" | "no" | "stop" | "don't" | "dont" | "cancel action"
+        ) {
+            self.voice_status_text = "Denied via voice".into();
+            self.resolve_permission(false);
+            return true;
+        }
+        false
+    }
+
     pub fn handle_esc(&mut self) {
         if self.recording_kb.is_some() {
             self.recording_kb = None;
+            return;
+        }
+        if self.mode == PanelMode::Permission && self.perm_prompt.is_some() {
+            self.resolve_permission(false);
             return;
         }
         if self.active_run_id.is_some()
@@ -807,6 +867,19 @@ impl NotchUi {
     }
 
     pub fn on_char_input(&mut self, ch: char) {
+        if self.mode == PanelMode::Permission && self.perm_prompt.is_some() {
+            match ch {
+                'y' | 'Y' => {
+                    self.resolve_permission(true);
+                    return;
+                }
+                'n' | 'N' => {
+                    self.resolve_permission(false);
+                    return;
+                }
+                _ => return,
+            }
+        }
         let target = self.active_input_mut();
         if let Some(buf) = target {
             if buf.len() < 320 {
@@ -846,6 +919,10 @@ impl NotchUi {
     }
 
     pub fn on_enter(&mut self, bridge: &BackendBridge, hw: &HardwareSnapshot, audio: &CoreAudioEngine) -> UiAction {
+        if self.mode == PanelMode::Permission && self.perm_prompt.is_some() {
+            self.resolve_permission(true);
+            return UiAction::None;
+        }
         match self.active_input {
             ActiveInput::QuickMemo => {
                 let txt = self.memo_input.trim().to_string();
@@ -950,6 +1027,7 @@ impl NotchUi {
 
         // Dispatch asynchronously to the full 99-tool autonomous JARVIS Agent (with auto screen vision & TTS)
         let speak_reply = self.mode == PanelMode::Voice && self.prefs.general.speak_reply;
+        let perm_gate = self.prefs.general.permission_gate;
         if self.prefs.general.streaming_agent {
             if self.active_run_id.is_some() {
                 self.cancel_active_run();
@@ -966,7 +1044,7 @@ impl NotchUi {
                 self.voice_status_text = format!("“{}”", prompt.chars().take(46).collect::<String>());
                 self.voice_reply_text.clear();
             }
-            local_ai::start_agent_stream(prompt, speak_reply, Arc::clone(&self.agent_stream_events));
+            local_ai::start_agent_stream(prompt, speak_reply, perm_gate, Arc::clone(&self.agent_stream_events));
         } else {
             self.ai_busy = true;
             self.ai_status_note = "Running agent...".into();
@@ -976,7 +1054,7 @@ impl NotchUi {
             let pending = Arc::clone(&self.ai_pending);
             let p_clone = prompt.clone();
             std::thread::spawn(move || {
-                let reply = local_ai::agent_turn_sync(&p_clone, speak_reply).unwrap_or_else(|| {
+                let reply = local_ai::agent_turn_sync(&p_clone, speak_reply, perm_gate).unwrap_or_else(|| {
                     "Agent offline — start `py main.py` or LM Studio (port 1234), Sir.".into()
                 });
                 if let Ok(mut g) = pending.lock() {
@@ -1122,6 +1200,34 @@ impl NotchUi {
                         s.state = if ok { AgentStepState::Done } else { AgentStepState::Failed };
                     }
                 }
+                AgentStreamEvent::ApprovalRequired {
+                    token,
+                    tool,
+                    title,
+                    human_summary,
+                    details,
+                    expires_in,
+                } => {
+                    let ret = if self.mode == PanelMode::Permission {
+                        self.perm_prompt.as_ref().map(|p| p.return_mode).unwrap_or(PanelMode::Voice)
+                    } else {
+                        self.mode
+                    };
+                    self.perm_prompt = Some(PermissionPrompt {
+                        token,
+                        tool,
+                        title,
+                        summary: human_summary,
+                        details,
+                        meta: "Say \"confirm\" or press Enter / Esc".into(),
+                        expires_at: now + Duration::from_secs(expires_in.max(10)),
+                        details_expanded: false,
+                        session_allow: false,
+                        return_mode: ret,
+                    });
+                    self.mode = PanelMode::Permission;
+                    action = UiAction::NeedsWindowFocus(true);
+                }
                 AgentStreamEvent::Token { text } => {
                     if self.stream_for_voice {
                         self.voice_reply_text.push_str(&text);
@@ -1219,20 +1325,36 @@ impl NotchUi {
             self.push_toast(be.toast_title.clone(), be.toast_body.clone(), self.prefs.customization.accent_col(), 5);
         }
         if let Some(ref bp) = be.permission {
-            if bp.active && bp.seq != self.last_perm_seq {
+            let already_shown = self
+                .perm_prompt
+                .as_ref()
+                .map(|p| p.token == bp.token)
+                .unwrap_or(false);
+            if bp.active && bp.seq != self.last_perm_seq && !already_shown {
                 self.last_perm_seq = bp.seq;
+                let ret = if self.mode == PanelMode::Permission {
+                    PanelMode::Compact
+                } else {
+                    self.mode
+                };
                 self.perm_prompt = Some(PermissionPrompt {
                     token: bp.token.clone(),
+                    tool: bp.kind.clone(),
                     title: bp.title.clone(),
                     summary: bp.summary.clone(),
+                    details: bp.details.clone(),
                     meta: if bp.source.is_empty() {
-                        "Jarvis Agent · Action Confirmation".into()
+                        "Say \"confirm\" or press Enter / Esc".into()
                     } else {
                         bp.source.clone()
                     },
-                    expires_at: now + Duration::from_secs(bp.expires_in.max(15) as u64),
+                    expires_at: now + Duration::from_secs(bp.expires_in.max(10) as u64),
+                    details_expanded: false,
+                    session_allow: false,
+                    return_mode: ret,
                 });
                 self.mode = PanelMode::Permission;
+                action = UiAction::NeedsWindowFocus(true);
             }
         }
         if let Some(ref p) = self.perm_prompt {
@@ -1462,14 +1584,17 @@ impl NotchUi {
         let (tw, th) = match self.mode {
             PanelMode::Hud => (616.0, if self.memo_open { 314.0 } else { 268.0 }),
             PanelMode::Dropzone => (564.0, 246.0),
-            PanelMode::Permission => (476.0, 172.0),
+            PanelMode::Permission => {
+                let expanded = self.perm_prompt.as_ref().map(|p| p.details_expanded).unwrap_or(false);
+                (476.0, if expanded { 246.0 } else { 202.0 })
+            }
             PanelMode::Tools => (640.0, 274.0),
             PanelMode::Lyrics => (604.0, 268.0),
             PanelMode::Chat => (584.0, if self.chat_messages.is_empty() { 360.0 } else { 468.0 }),
             PanelMode::Voice => (544.0, 308.0),
             PanelMode::Spotlight => (548.0, 316.0),
             PanelMode::Settings => match self.settings_tab {
-                0 => (636.0, 384.0),
+                0 => (636.0, 420.0),
                 1 => (636.0, 434.0),
                 2 => (636.0, 368.0),
                 _ => (636.0, 364.0),
@@ -2138,18 +2263,23 @@ impl NotchUi {
                 UiAction::CopyText(u)
             }
             HitKind::PermApprove => {
-                if let Some(p) = self.perm_prompt.take() {
-                    bridge.post_async("/permission-respond", serde_json::json!({ "token": p.token, "approved": true }).to_string());
-                }
-                self.done_anim_started = Some(Instant::now());
-                self.collapse_to_compact();
+                self.resolve_permission(true);
                 UiAction::None
             }
             HitKind::PermCancel => {
-                if let Some(p) = self.perm_prompt.take() {
-                    bridge.post_async("/permission-respond", serde_json::json!({ "token": p.token, "approved": false }).to_string());
+                self.resolve_permission(false);
+                UiAction::None
+            }
+            HitKind::PermToggleDetails => {
+                if let Some(ref mut p) = self.perm_prompt {
+                    p.details_expanded = !p.details_expanded;
                 }
-                self.collapse_to_compact();
+                UiAction::None
+            }
+            HitKind::PermToggleSessionAllow => {
+                if let Some(ref mut p) = self.perm_prompt {
+                    p.session_allow = !p.session_allow;
+                }
                 UiAction::None
             }
             HitKind::SettingsTab(t) => {
@@ -2175,6 +2305,7 @@ impl NotchUi {
                         act = UiAction::ApplyStartupBoot(self.prefs.general.startup_boot);
                     }
                     5 => self.prefs.general.streaming_agent = !self.prefs.general.streaming_agent,
+                    6 => self.prefs.general.permission_gate = !self.prefs.general.permission_gate,
                     _ => {}
                 }
                 self.prefs.save();
@@ -4186,20 +4317,38 @@ impl NotchUi {
         let top_hl = self.prefs.customization.top_highlight_col();
         let al = move |c: u32| with_alpha(c, a);
 
-        let (title, summary, meta, rem_s) = if let Some(ref p) = self.perm_prompt {
+        let (title, summary, details, tool, meta, rem_s, expanded, session_allow) = if let Some(ref p) = self.perm_prompt {
             let rem = p.expires_at.saturating_duration_since(Instant::now()).as_secs();
-            (p.title.as_str(), p.summary.as_str(), p.meta.as_str(), rem)
+            (
+                p.title.as_str(),
+                p.summary.as_str(),
+                p.details.as_str(),
+                p.tool.as_str(),
+                p.meta.as_str(),
+                rem,
+                p.details_expanded,
+                p.session_allow,
+            )
         } else {
-            ("Permission Required", "Jarvis wants to perform a protected action.", "Jarvis Agent · Action Confirmation", 90)
+            (
+                "Permission Required",
+                "Jarvis wants to perform a protected action.",
+                "",
+                "",
+                "Say \"confirm\" or press Enter / Esc",
+                60,
+                false,
+                false,
+            )
         };
 
-        // Header: Amber Shield + Title + Pending Pill | 84s
+        // Header: Amber Shield + Title + Pending Pill | 60s
         let sh_r = Rect::new(left + pad, pad, 24.0, 24.0);
         gfx.draw_rounded_rect(sh_r, 8.0, al(with_alpha(COL_AMBER, 0.16)), 0, 0.0);
         gfx.draw_icon(Icon::Shield, sh_r.x + 12.0, sh_r.y + 12.0, 12.5, al(COL_AMBER));
 
         gfx.draw_text(
-            Rect::new(sh_r.x + 32.0, pad, 180.0, 24.0),
+            Rect::new(sh_r.x + 32.0, pad, 210.0, 24.0),
             title,
             14.0,
             600,
@@ -4209,7 +4358,7 @@ impl NotchUi {
             FL_DISPLAY,
             -0.02,
         );
-        let title_w = (title.len() as f32 * 7.8).clamp(80.0, 195.0);
+        let title_w = (title.len() as f32 * 7.6).clamp(80.0, 200.0);
         let pend_r = Rect::new(sh_r.x + 36.0 + title_w, pad + 2.0, 56.0, 20.0);
         gfx.draw_rounded_rect(pend_r, 10.0, al(with_alpha(COL_AMBER, 0.15)), 0, 0.0);
         gfx.draw_text(pend_r, "Pending", 10.0, 600, al(COL_AMBER), AlignH::Center, AlignV::Center, 0, 0.0);
@@ -4226,11 +4375,12 @@ impl NotchUi {
             0.0,
         );
 
-        // Elevated Summary Card (tonal elevation, no hairline border)
-        let card_r = Rect::new(left + pad, 46.0, w - pad * 2.0, h - 102.0);
+        // Elevated Summary Card (with optional expandable details preview)
+        let card_h = if expanded { 114.0 } else { 70.0 };
+        let card_r = Rect::new(left + pad, 44.0, w - pad * 2.0, card_h);
         gfx.draw_elevated_card(card_r, 14.0, al(card_bg), al(top_hl));
         gfx.draw_text(
-            Rect::new(card_r.x + 12.0, card_r.y + 10.0, card_r.w - 24.0, 38.0),
+            Rect::new(card_r.x + 12.0, card_r.y + 10.0, card_r.w - 86.0, 36.0),
             summary,
             12.5,
             500,
@@ -4240,10 +4390,42 @@ impl NotchUi {
             0,
             0.0,
         );
+        if !details.is_empty() {
+            let det_r = Rect::new(card_r.x + card_r.w - 72.0, card_r.y + 8.0, 60.0, 20.0);
+            let dhv = det_r.contains(mx, my);
+            gfx.draw_rounded_rect(det_r, 8.0, al(rgba(255, 255, 255, if dhv { 24 } else { 12 })), 0, 0.0);
+            gfx.draw_text(
+                det_r,
+                if expanded { "Hide" } else { "Details" },
+                10.0,
+                600,
+                al(if dhv { COL_PRIMARY } else { COL_SECONDARY }),
+                AlignH::Center,
+                AlignV::Center,
+                0,
+                0.0,
+            );
+            self.hits.push(HitZone { rect: det_r, kind: HitKind::PermToggleDetails });
+        }
+        if expanded && !details.is_empty() {
+            let box_r = Rect::new(card_r.x + 10.0, card_r.y + 46.0, card_r.w - 20.0, 44.0);
+            gfx.draw_rounded_rect(box_r, 8.0, al(rgba(255, 255, 255, 10)), 0, 0.0);
+            gfx.draw_text(
+                Rect::new(box_r.x + 8.0, box_r.y + 5.0, box_r.w - 16.0, box_r.h - 10.0),
+                details,
+                10.0,
+                400,
+                al(COL_SECONDARY),
+                AlignH::Left,
+                AlignV::Top,
+                0,
+                0.0,
+            );
+        }
         gfx.draw_text(
-            Rect::new(card_r.x + 12.0, card_r.y + card_r.h - 22.0, card_r.w - 24.0, 16.0),
+            Rect::new(card_r.x + 12.0, card_r.y + card_r.h - 21.0, card_r.w - 24.0, 15.0),
             meta,
-            10.5,
+            10.2,
             400,
             al(COL_MUTED),
             AlignH::Left,
@@ -4252,7 +4434,40 @@ impl NotchUi {
             0.0,
         );
 
-        // Bottom 2 buttons: Neutral ghost/tonal Cancel | Solid high-contrast Approve
+        // Optional session-only allow toggle row
+        let opt_y = card_r.y + card_r.h + 7.0;
+        let opt_r = Rect::new(left + pad, opt_y, w - pad * 2.0, 22.0);
+        let ohv = opt_r.contains(mx, my);
+        let chk_r = Rect::new(opt_r.x + 2.0, opt_r.y + 4.0, 14.0, 14.0);
+        gfx.draw_rounded_rect(
+            chk_r,
+            4.5,
+            al(if session_allow { COL_GREEN } else { rgba(255, 255, 255, if ohv { 26 } else { 14 }) }),
+            0,
+            0.0,
+        );
+        if session_allow {
+            gfx.draw_icon(Icon::Check, chk_r.x + 7.0, chk_r.y + 7.0, 9.0, al(rgba(11, 11, 13, 255)));
+        }
+        let sess_lbl = if tool.is_empty() {
+            "Always allow this tool for this session".to_string()
+        } else {
+            format!("Always allow “{tool}” for this session")
+        };
+        gfx.draw_text(
+            Rect::new(opt_r.x + 22.0, opt_r.y, opt_r.w - 24.0, 22.0),
+            &sess_lbl,
+            10.5,
+            500,
+            al(if session_allow || ohv { COL_PRIMARY } else { COL_SECONDARY }),
+            AlignH::Left,
+            AlignV::Center,
+            0,
+            0.0,
+        );
+        self.hits.push(HitZone { rect: opt_r, kind: HitKind::PermToggleSessionAllow });
+
+        // Bottom 2 buttons: Neutral ghost/tonal Cancel (Esc) | Solid high-contrast Approve (Enter)
         let by = h - pad - 34.0;
         let bw = (w - pad * 2.0 - 8.0) * 0.5;
         let can_r = Rect::new(left + pad, by, bw, 34.0);
@@ -4268,7 +4483,7 @@ impl NotchUi {
         );
         gfx.draw_text(
             can_r,
-            "Cancel",
+            "Cancel  (Esc)",
             12.0,
             500,
             al(if chv { COL_PRIMARY } else { COL_SECONDARY }),
@@ -4289,7 +4504,7 @@ impl NotchUi {
         );
         gfx.draw_text(
             app_r,
-            "Approve",
+            "Approve  (Enter)",
             12.0,
             700,
             al(rgba(11, 11, 13, 255)),

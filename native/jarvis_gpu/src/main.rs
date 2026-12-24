@@ -993,6 +993,8 @@ fn main() {
                     set_clipboard_text(&out.text);
                     native_voice::inject_ctrl_v();
                     ui.push_toast("Dictated", out.text, rgba(48, 209, 88, 255), 2);
+                } else if ui.try_voice_permission_command(&out.text, &bridge) {
+                    // Resolved pending Permission Gate via voice ("confirm" / "cancel")
                 } else {
                     ui.voice_status_text = format!("“{}”", out.text);
                     ui.dispatch_chat_prompt(out.text, &bridge, &hw_snap, &fast_cmd_audio);
