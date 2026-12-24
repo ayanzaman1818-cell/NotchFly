@@ -71,7 +71,33 @@ impl NotchUi {
         self.draw_close_circle(gfx, right - pad - 26.0, pad, a, mx, my);
 
         let body = Rect::new(left + pad, 48.0, w - pad * 2.0, h - 60.0);
-        match self.settings_tab {
+        if self.prefs.customization.micro_morphs && self.settings_tab_state.animating {
+            let ts = self.settings_tab_state;
+            gfx.push_rounded_clip(body, 0.0);
+            if let Some(prev_t) = ts.outgoing_tab {
+                let oa = a * ts.outgoing_alpha;
+                if oa > 0.02 {
+                    let hits_before = self.hits.len();
+                    gfx.push_transform(ts.outgoing_dx, 0.0, 1.0, 1.0, cx, body.y + body.h * 0.5);
+                    self.draw_settings_tab_body(prev_t, gfx, body, oa, -9999.0, -9999.0);
+                    gfx.pop_transform();
+                    self.hits.truncate(hits_before);
+                }
+            }
+            let ia = a * ts.incoming_alpha;
+            if ia > 0.02 {
+                gfx.push_transform(ts.incoming_dx, 0.0, 1.0, 1.0, cx, body.y + body.h * 0.5);
+                self.draw_settings_tab_body(self.settings_tab, gfx, body, ia, mx, my);
+                gfx.pop_transform();
+            }
+            gfx.pop_clip();
+        } else {
+            self.draw_settings_tab_body(self.settings_tab, gfx, body, a, mx, my);
+        }
+    }
+
+    fn draw_settings_tab_body(&mut self, tab: usize, gfx: &mut GpuRenderer, body: Rect, a: f32, mx: f32, my: f32) {
+        match tab {
             0 => self.draw_settings_general(gfx, body, a, mx, my),
             1 => self.draw_settings_customize(gfx, body, a, mx, my),
             2 => self.draw_settings_keybinds(gfx, body, a, mx, my),
@@ -529,7 +555,7 @@ impl NotchUi {
         }
 
         let c = &self.prefs.customization;
-        let ctogs: [(&str, bool); 9] = [
+        let ctogs: [(&str, bool); 10] = [
             ("24-Hour Clock", c.clock_24h),
             ("Show Weather in HUD", c.show_weather),
             ("Ambient Pill Clock", c.show_ambient_clock),
@@ -539,6 +565,7 @@ impl NotchUi {
             ("Sound Effects & Chimes", c.sound_effects),
             ("Event Fullscreen & Z-Order", c.win_event_fullscreen),
             ("Living Orb v2 (Spring States)", c.orb_v2),
+            ("Micro-Morphs & Press Physics", c.micro_morphs),
         ];
         let tw = (bot_card.w - 32.0) * 0.5;
         for (i, (lbl, on)) in ctogs.into_iter().enumerate() {

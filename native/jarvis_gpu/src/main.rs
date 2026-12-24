@@ -15,6 +15,7 @@ mod activities;
 mod backend;
 mod ffi;
 mod local_ai;
+mod morph;
 mod native_airdrop;
 mod native_cmds;
 mod native_lyrics;
