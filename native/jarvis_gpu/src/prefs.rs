@@ -135,6 +135,37 @@ pub fn rgb_hex(rgb: [u8; 3]) -> String {
     format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2])
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub enum FullscreenMode {
+    Hide,
+    Passive,
+    OnTop,
+}
+
+impl FullscreenMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Hide => "Hide",
+            Self::Passive => "Passive Bar",
+            Self::OnTop => "Stay On Top",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Hide => Self::Passive,
+            Self::Passive => Self::OnTop,
+            Self::OnTop => Self::Hide,
+        }
+    }
+}
+
+impl Default for FullscreenMode {
+    fn default() -> Self {
+        Self::Hide
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CustomizationPrefs {
@@ -158,6 +189,10 @@ pub struct CustomizationPrefs {
     pub fullscreen_hide: bool,
     pub auto_hide_idle: bool,
     pub sound_effects: bool,
+    pub win_event_fullscreen: bool,
+    pub fullscreen_mode: FullscreenMode,
+    pub fullscreen_allow_apps: Vec<String>,
+    pub fullscreen_deny_apps: Vec<String>,
 }
 
 impl Default for CustomizationPrefs {
@@ -183,6 +218,10 @@ impl Default for CustomizationPrefs {
             fullscreen_hide: true,
             auto_hide_idle: false,
             sound_effects: true,
+            win_event_fullscreen: false,
+            fullscreen_mode: FullscreenMode::Hide,
+            fullscreen_allow_apps: Vec::new(),
+            fullscreen_deny_apps: Vec::new(),
         }
     }
 }

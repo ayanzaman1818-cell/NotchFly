@@ -1,5 +1,18 @@
 # J.A.R.V.I.S. — Update Log & Release Notes
 
+## v3.3.0-dev (Workstream H) — Fullscreen, Z-Order, Multi-Monitor Polish, Compact Hands-Free Pill & Local `pc_lock` Routing Fix (2026-12-24)
+
+### Fullscreen Classifier, WinEventHook Z-Order & Mixed-DPI Polish (`native/jarvis_core/src/lib.rs`, `native/jarvis_gpu/src/main.rs`, `native/jarvis_gpu/cpp/renderer.cpp`, `native/jarvis_gpu/src/prefs.rs`, `native/jarvis_gpu/src/ui.rs`, `native/jarvis_gpu/src/ui_settings.rs`)
+- **Feature Flags:** Gated behind **Settings → Customize → Event Fullscreen & Z-Order** (`customization.win_event_fullscreen`, default `false`) and **FS Mode** (`Hide` / `Passive Bar` / `Stay On Top`, default `Hide`), plus configurable `fullscreen_allow_apps` / `fullscreen_deny_apps` in `prefs.json`.
+- **Event-Driven Foreground & Flicker-Free Z-Order:** Replaced per-frame polling with `SetWinEventHook` (`EVENT_SYSTEM_FOREGROUND`, `EVENT_SYSTEM_MINIMIZEEND`, `EVENT_OBJECT_LOCATIONCHANGE`). Re-asserts `HWND_TOPMOST` with `SWP_NOOWNERZORDER` only when z-order was actually lost, drops redundant `WS_EX_LAYERED` on pure DirectComposition overlays, and skips idle GPU presents when settled.
+- **Fullscreen Debounce & Passive Mode:** 250 ms entry debounce, 0 ms immediate exit; Passive mode shows an unobtrusive `84×5` click-through bezel sliver with zero render loop and below-normal thread priority.
+- **Mixed-DPI & Monitor Hot-Plug:** Added `WM_DPICHANGED` and `WM_DISPLAYCHANGE` handlers recreating swap chain/D2D targets and clearing DirectWrite format caches so text re-rasterizes razor-sharp at any DPI, while preserving `DWMWA_BORDER_COLOR = DWMWA_COLOR_NONE` and `DWMWCP_DONOTROUND`.
+- **Hands-Free Compact Wake Pill:** Saying `"Hey JARVIS"` / `"JARVIS"` now reveals a compact music-sized (`252×30`) Listening pill with a clean Apple Blue mic icon instead of expanding the full Agent Orb.
+- **Local 4B Tool Router Fix (`brain/gemini.py`):** Split the overloaded 8-tool `"pc"` bucket so `"lock my pc"` routes directly to `pc_lock` (instead of slicing off at index 4 and calling `pc_status`).
+- **Tests:** Added 7 Rust unit tests in `jarvis_core` (`fullscreen_tests`) covering mocked borderless games, maximized Chrome, F11 fullscreen, shell classes, allow/deny lists, QUNS states, and secondary monitors.
+
+---
+
 ## v3.2.0-dev (Workstream D) — Interactive Permission Gate Wiring & Tool Risk Classification (2026-12-24)
 
 ### Tool Risk Tagging, Pause/Approve Gate & SQLite Audit Log (`tools/risk.py`, `services/permission_gate.py`, `brain/agent.py`, `services/agent_bridge.py`, `database/repository.py`, `native/jarvis_gpu/src/*`)

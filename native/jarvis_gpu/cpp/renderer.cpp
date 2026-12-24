@@ -780,6 +780,8 @@ int32_t jgpu_resize(JarvisGpuRenderer* ctx, uint32_t width_dip, uint32_t height_
 
     ctx->target_bitmap.Reset();
     ctx->d2d_ctx->SetTarget(nullptr);
+    // Clear cached DirectWrite formats so text re-rasterizes cleanly at the new monitor DPI
+    ctx->format_cache.clear();
 
     uint32_t px_w = std::max<uint32_t>(16, static_cast<uint32_t>(std::lround(width_dip * ctx->dpi_scale)));
     uint32_t px_h = std::max<uint32_t>(16, static_cast<uint32_t>(std::lround(height_dip * ctx->dpi_scale)));
@@ -788,7 +790,13 @@ int32_t jgpu_resize(JarvisGpuRenderer* ctx, uint32_t width_dip, uint32_t height_
     if (FAILED(hr)) {
         return ctx->create_device_resources() ? 1 : 0;
     }
-    return ctx->bind_swap_chain_bitmap() ? 1 : 0;
+    if (!ctx->bind_swap_chain_bitmap()) {
+        return 0;
+    }
+    if (ctx->dcomp_device) {
+        ctx->dcomp_device->Commit();
+    }
+    return 1;
 }
 
 int32_t jgpu_begin_frame(JarvisGpuRenderer* ctx) {
