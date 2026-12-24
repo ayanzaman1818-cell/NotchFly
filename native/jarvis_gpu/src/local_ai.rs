@@ -99,12 +99,18 @@ pub fn detect_local_endpoint() -> Option<LocalAiStatus> {
 /// 1) Warm localhost Agent Bridge (`127.0.0.1:18765/agent`, 0ms cold start when `main.py` runs)
 /// 2) Direct Python `brain.agent.respond(...)` subprocess fallback (standalone mode)
 /// 3) Direct LM Studio / llama.cpp chat completion fallback
-pub fn agent_turn_sync(user_prompt: &str, speak: bool, permission_gate: bool) -> Option<String> {
+pub fn agent_turn_sync(
+    user_prompt: &str,
+    speak: bool,
+    permission_gate: bool,
+    tts_backend: &str,
+) -> Option<String> {
     let body = serde_json::json!({
         "prompt": user_prompt,
         "with_screen": false,
         "speak": speak,
         "permission_gate": permission_gate,
+        "tts_backend": tts_backend,
     })
     .to_string();
 
@@ -162,6 +168,7 @@ pub fn start_agent_stream(
     user_prompt: String,
     speak: bool,
     permission_gate: bool,
+    tts_backend: String,
     sink: Arc<Mutex<Vec<AgentStreamEvent>>>,
 ) {
     thread::spawn(move || {
@@ -176,6 +183,7 @@ pub fn start_agent_stream(
             "with_screen": false,
             "speak": speak,
             "permission_gate": permission_gate,
+            "tts_backend": tts_backend,
         })
         .to_string();
 
@@ -184,7 +192,7 @@ pub fn start_agent_stream(
             .and_then(|v| v.get("run_id").and_then(|r| r.as_str()).map(|s| s.to_string()));
 
         let Some(run_id) = run_id else {
-            let reply = agent_turn_sync(&user_prompt, speak, permission_gate).unwrap_or_else(|| {
+            let reply = agent_turn_sync(&user_prompt, speak, permission_gate, &tts_backend).unwrap_or_else(|| {
                 "Agent offline — start `py main.py` or LM Studio (port 1234), Sir.".into()
             });
             push(AgentStreamEvent::RunFinished { final_text: reply });
@@ -319,6 +327,13 @@ pub fn cancel_agent_run_async(run_id: String) {
     thread::spawn(move || {
         let path = format!("/runs/{run_id}/cancel");
         let _ = raw_http("127.0.0.1:18765", "POST", &path, Some(b"{}"), 3000);
+    });
+}
+
+/// Immediately abort active TTS playback & queued synthesis on `127.0.0.1:18765` (barge-in).
+pub fn stop_tts_async() {
+    thread::spawn(move || {
+        let _ = raw_http("127.0.0.1:18765", "POST", "/tts/stop", Some(b"{}"), 1500);
     });
 }
 

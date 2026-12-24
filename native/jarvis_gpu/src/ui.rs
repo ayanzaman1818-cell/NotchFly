@@ -194,6 +194,7 @@ pub(crate) enum HitKind {
     SettingsTab(usize),
     SaveGeneralSettings,
     ToggleGeneralBool(usize),
+    CycleTtsBackend,
     SelectTheme(ThemePreset),
     SelectAccent([u8; 3]),
     CycleAccentCustom,
@@ -1044,6 +1045,7 @@ impl NotchUi {
         let speak_reply = (self.mode == PanelMode::Voice || self.speak_next_reply) && self.prefs.general.speak_reply;
         self.speak_next_reply = false;
         let perm_gate = self.prefs.general.permission_gate;
+        let tts_be = self.prefs.general.tts_backend.api_str().to_string();
         if self.prefs.general.streaming_agent {
             if self.active_run_id.is_some() {
                 self.cancel_active_run();
@@ -1060,7 +1062,7 @@ impl NotchUi {
                 self.voice_status_text = format!("“{}”", prompt.chars().take(46).collect::<String>());
                 self.voice_reply_text.clear();
             }
-            local_ai::start_agent_stream(prompt, speak_reply, perm_gate, Arc::clone(&self.agent_stream_events));
+            local_ai::start_agent_stream(prompt, speak_reply, perm_gate, tts_be, Arc::clone(&self.agent_stream_events));
         } else {
             self.ai_busy = true;
             self.ai_status_note = "Running agent...".into();
@@ -1070,7 +1072,7 @@ impl NotchUi {
             let pending = Arc::clone(&self.ai_pending);
             let p_clone = prompt.clone();
             std::thread::spawn(move || {
-                let reply = local_ai::agent_turn_sync(&p_clone, speak_reply, perm_gate).unwrap_or_else(|| {
+                let reply = local_ai::agent_turn_sync(&p_clone, speak_reply, perm_gate, &tts_be).unwrap_or_else(|| {
                     "Agent offline — start `py main.py` or LM Studio (port 1234), Sir.".into()
                 });
                 if let Ok(mut g) = pending.lock() {
@@ -1423,6 +1425,9 @@ impl NotchUi {
 
         let orb_target = if self.voice_listening || hw.voice_recording || be.voice.recording {
             (0.22 + hw.mic_peak * 1.45 + hw.spk_peak * 0.45).clamp(0.18, 1.0)
+        } else if be.tts_speaking {
+            // Driven by live Kokoro / TTS output RMS envelope (Workstream E -> A1 ready!)
+            (0.18 + be.tts_envelope * 0.82).clamp(0.18, 1.0)
         } else {
             (0.08 + hw.spk_peak * 0.55).clamp(0.08, 0.65)
         };
@@ -1615,7 +1620,7 @@ impl NotchUi {
             PanelMode::Voice => (544.0, 308.0),
             PanelMode::Spotlight => (548.0, 316.0),
             PanelMode::Settings => match self.settings_tab {
-                0 => (636.0, 428.0),
+                0 => (636.0, 444.0),
                 1 => (636.0, 434.0),
                 2 => (636.0, 368.0),
                 _ => (636.0, 364.0),
@@ -2334,10 +2339,16 @@ impl NotchUi {
                     5 => self.prefs.general.streaming_agent = !self.prefs.general.streaming_agent,
                     6 => self.prefs.general.permission_gate = !self.prefs.general.permission_gate,
                     7 => self.prefs.general.neural_wake_word = !self.prefs.general.neural_wake_word,
+                    8 => self.prefs.general.tts_barge_in = !self.prefs.general.tts_barge_in,
                     _ => {}
                 }
                 self.prefs.save();
                 act
+            }
+            HitKind::CycleTtsBackend => {
+                self.prefs.general.tts_backend = self.prefs.general.tts_backend.next();
+                self.prefs.save();
+                UiAction::None
             }
             HitKind::SelectTheme(preset) => {
                 self.prefs.customization.apply_theme(preset);
