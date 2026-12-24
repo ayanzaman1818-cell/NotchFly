@@ -26,6 +26,7 @@ use crate::native_weather::{WeatherInfo, WeatherKind};
 use crate::orb::{OrbAnimator, OrbFrameParams, OrbState};
 use crate::prefs::{NotchPrefs, TaskItem, ThemePreset};
 use crate::spring::Spring;
+use crate::tint::AdaptiveTintAnimator;
 
 pub const CANVAS_W: f32 = 920.0;
 pub const CANVAS_H: f32 = 540.0;
@@ -435,6 +436,7 @@ pub struct NotchUi {
     pub alb_c1: u32,
     pub alb_c2: u32,
     pub has_alb_palette: bool,
+    pub tint_anim: AdaptiveTintAnimator,
 
     // Transient compact pills
     last_vol: f32,
@@ -575,6 +577,7 @@ impl NotchUi {
             alb_c1: COL_BLUE,
             alb_c2: COL_VIOLET,
             has_alb_palette: false,
+            tint_anim: AdaptiveTintAnimator::new(),
             last_vol: -1.0,
             last_muted: false,
             hud_slider_until: None,
@@ -1178,11 +1181,13 @@ impl NotchUi {
                 || self.tools_tab_tr.is_animating()
                 || self.settings_tab_tr.is_animating()
                 || self.press_tracker.is_animating());
+        let tint_animating = self.prefs.customization.oklch_tint && self.tint_anim.is_animating();
         settling
             || media_playing
             || voice_live
             || orb_animating
             || micro_anim
+            || tint_animating
             || self.done_anim_started.is_some()
             || self.ai_busy
             || self.dragging.is_some()
@@ -1367,8 +1372,18 @@ impl NotchUi {
             self.alb_c1 = c1;
             self.alb_c2 = c2;
             self.has_alb_palette = true;
+            if self.prefs.customization.oklch_tint {
+                self.tint_anim.set_targets(c1, c2, self.prefs.customization.surface_rgb);
+            }
         } else {
             self.has_alb_palette = false;
+            if self.prefs.customization.oklch_tint {
+                let acc = self.prefs.customization.accent_col();
+                self.tint_anim.set_targets(acc, COL_GREEN, self.prefs.customization.surface_rgb);
+            }
+        }
+        if self.prefs.customization.oklch_tint {
+            self.tint_anim.step(dt);
         }
 
         // 3. Volume HUD transient trigger
@@ -1962,6 +1977,8 @@ impl NotchUi {
             {
                 let (mc1, mc2) = if self.mode == PanelMode::Voice {
                     (self.prefs.customization.accent_col(), COL_VIOLET)
+                } else if self.prefs.customization.oklch_tint {
+                    self.tint_anim.colors_rgba()
                 } else if self.has_alb_palette {
                     (self.alb_c1, self.alb_c2)
                 } else {
@@ -2649,6 +2666,7 @@ impl NotchUi {
                     7 => c.win_event_fullscreen = !c.win_event_fullscreen,
                     8 => c.orb_v2 = !c.orb_v2,
                     9 => c.micro_morphs = !c.micro_morphs,
+                    10 => c.oklch_tint = !c.oklch_tint,
                     _ => {}
                 }
                 self.prefs.save();
@@ -4010,7 +4028,13 @@ impl NotchUi {
 
         // Subtle album-art radial glow inside Now Playing card when playing!
         if media_playing && self.prefs.customization.show_album_glow && self.prefs.customization.album_tint > 0.02 {
-            let glow_col = if self.has_alb_palette { self.alb_c1 } else { accent };
+            let glow_col = if self.prefs.customization.oklch_tint {
+                self.tint_anim.colors_rgba().0
+            } else if self.has_alb_palette {
+                self.alb_c1
+            } else {
+                accent
+            };
             gfx.draw_ambient_glow(
                 right_card,
                 inner_r,
