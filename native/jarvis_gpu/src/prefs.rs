@@ -195,6 +195,7 @@ pub struct CustomizationPrefs {
     pub fullscreen_deny_apps: Vec<String>,
     pub orb_v2: bool,
     pub micro_morphs: bool,
+    pub oklch_tint: bool,
 }
 
 impl Default for CustomizationPrefs {
@@ -226,6 +227,7 @@ impl Default for CustomizationPrefs {
             fullscreen_deny_apps: Vec::new(),
             orb_v2: false,
             micro_morphs: false,
+            oklch_tint: false,
         }
     }
 }
