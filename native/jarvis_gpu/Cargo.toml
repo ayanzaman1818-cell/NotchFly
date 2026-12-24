@@ -13,6 +13,10 @@ jarvis_core = { path = "../jarvis_core" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 qrcode = { version = "0.14", default-features = false }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring"] }
+mdns-sd = { version = "0.13", default-features = false }
+sha2 = "0.10"
 windows = { version = "0.58", features = [
     "Foundation",
     "Foundation_Collections",

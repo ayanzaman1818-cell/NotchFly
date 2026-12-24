@@ -224,7 +224,7 @@ impl NotchUi {
         );
         self.hits.push(HitZone { rect: tts_r, kind: HitKind::CycleTtsBackend });
 
-        let toggles: [(&str, bool); 10] = [
+        let toggles: [(&str, bool); 11] = [
             ("\"JARVIS\" Wake Word", self.prefs.general.wake_word),
             ("Live App Notifications", self.prefs.general.live_notifs),
             ("Auto-Duck Music", self.prefs.general.duck_audio),
@@ -235,9 +235,10 @@ impl NotchUi {
             ("Neural Wake Word (ONNX)", self.prefs.general.neural_wake_word),
             ("TTS Voice Barge-In", self.prefs.general.tts_barge_in),
             ("Live Activities Plugin API", self.prefs.general.live_activities_api),
+            ("Mobile Companion v2 (HTTPS)", self.prefs.general.mobile_companion_v2),
         ];
         for (i, (lbl, on)) in toggles.into_iter().enumerate() {
-            let rr = Rect::new(rcard.x + 12.0, rcard.y + 30.0 + i as f32 * 27.5, rcard.w - 24.0, 23.5);
+            let rr = Rect::new(rcard.x + 12.0, rcard.y + 28.0 + i as f32 * 25.0, rcard.w - 24.0, 21.5);
             let hv = rr.contains(mx, my);
             gfx.draw_rounded_rect(rr, 10.0, al(if hv { row_hv } else { row_bg }), 0, 0.0);
             gfx.draw_text(
