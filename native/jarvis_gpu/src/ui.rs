@@ -1956,6 +1956,7 @@ impl NotchUi {
 
             let fill_col = self.prefs.customization.surface_col();
             let rim_col = self.prefs.customization.rim_col();
+            gfx.set_improved_glass(self.prefs.customization.improved_glass);
 
             gfx.draw_notch_shell(
                 cx,
@@ -2667,6 +2668,7 @@ impl NotchUi {
                     8 => c.orb_v2 = !c.orb_v2,
                     9 => c.micro_morphs = !c.micro_morphs,
                     10 => c.oklch_tint = !c.oklch_tint,
+                    11 => c.improved_glass = !c.improved_glass,
                     _ => {}
                 }
                 self.prefs.save();

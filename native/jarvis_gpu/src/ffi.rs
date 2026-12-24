@@ -26,6 +26,7 @@ extern "C" {
     fn jgpu_resize(ctx: *mut JarvisGpuRenderer, width_dip: u32, height_dip: u32, dpi_scale: f32) -> i32;
     fn jgpu_begin_frame(ctx: *mut JarvisGpuRenderer) -> i32;
     fn jgpu_end_frame(ctx: *mut JarvisGpuRenderer, vsync: i32) -> i32;
+    fn jgpu_set_improved_glass(ctx: *mut JarvisGpuRenderer, enabled: i32);
     fn jgpu_draw_notch_shell(
         ctx: *mut JarvisGpuRenderer,
         cx: f32,
@@ -440,6 +441,10 @@ impl GpuRenderer {
 
     pub fn end_frame(&mut self, vsync: bool) -> bool {
         unsafe { jgpu_end_frame(self.ptr.as_ptr(), i32::from(vsync)) != 0 }
+    }
+
+    pub fn set_improved_glass(&mut self, enabled: bool) {
+        unsafe { jgpu_set_improved_glass(self.ptr.as_ptr(), i32::from(enabled)) }
     }
 
     #[allow(clippy::too_many_arguments)]
