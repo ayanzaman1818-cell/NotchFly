@@ -488,7 +488,7 @@ fn enumerate_monitors() -> Vec<MonitorRect> {
     list
 }
 
-fn apply_overlay_styles(hwnd: HWND, ignore_cursor: bool, allow_activate: bool, pure_dcomp: bool) {
+fn apply_overlay_styles(hwnd: HWND, ignore_cursor: bool, allow_activate: bool) {
     unsafe {
         let cur_style = GetWindowLongPtrW(hwnd, GWL_STYLE);
         let vis_bit = cur_style & (WS_VISIBLE as isize);
@@ -496,12 +496,11 @@ fn apply_overlay_styles(hwnd: HWND, ignore_cursor: bool, allow_activate: bool, p
             ((WS_POPUP | WS_CLIPSIBLINGS | WS_CLIPCHILDREN) as isize) | vis_bit;
 
         let cur_ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        // NOTE: On Windows, WS_EX_TRANSPARENT only passes clicks through to other processes
+        // when paired with WS_EX_LAYERED! Omitting WS_EX_LAYERED causes the 920x540 canvas
+        // to intercept clicks surrounding the notch.
         let click_through_bits = if ignore_cursor {
-            if pure_dcomp {
-                WS_EX_TRANSPARENT
-            } else {
-                WS_EX_TRANSPARENT | WS_EX_LAYERED
-            }
+            WS_EX_TRANSPARENT | WS_EX_LAYERED
         } else {
             0
         };
@@ -1021,7 +1020,7 @@ fn main() {
     let mut idle_clean_frames: u8 = 0;
     let mut last_ignore = true;
     let mut last_allow_act = false;
-    let mut last_pure_dcomp = ui.prefs.customization.win_event_fullscreen;
+    let mut drag_started_outside = false;
     let mut barge_speech_since: Option<Instant> = None;
     let mut cached_win_anims = windows_animations_enabled();
     let mut last_win_anims_poll = Instant::now();
@@ -1305,7 +1304,7 @@ fn main() {
             UiAction::CopyText(t) => set_clipboard_text(&t),
             UiAction::UpdateCity(c) => weather_watcher.set_city(c),
             UiAction::NeedsWindowFocus(true) => {
-                apply_overlay_styles(hwnd, false, true, ui.prefs.customization.win_event_fullscreen);
+                apply_overlay_styles(hwnd, false, true);
                 unsafe { SetForegroundWindow(hwnd) };
             }
             _ => {}
@@ -1316,7 +1315,7 @@ fn main() {
                 CMD_EXPAND => ui.toggle_hud(),
                 CMD_CHAT => {
                     ui.open_chat();
-                    apply_overlay_styles(hwnd, false, true, ui.prefs.customization.win_event_fullscreen);
+                    apply_overlay_styles(hwnd, false, true);
                     unsafe { SetForegroundWindow(hwnd) };
                 }
                 CMD_MONITOR => {
@@ -1412,14 +1411,14 @@ fn main() {
             prev_hold_dict = hold_now;
             if checks[2] && !prev_hk[2] {
                 ui.open_spotlight();
-                apply_overlay_styles(hwnd, false, true, ui.prefs.customization.win_event_fullscreen);
+                apply_overlay_styles(hwnd, false, true);
                 unsafe { SetForegroundWindow(hwnd) };
             }
             if checks[3] && !prev_hk[3] { ui.open_settings(1); }
             if checks[4] && !prev_hk[4] { ui.open_dropzone(); }
             if checks[5] && !prev_hk[5] {
                 ui.open_quick_memo();
-                apply_overlay_styles(hwnd, false, true, ui.prefs.customization.win_event_fullscreen);
+                apply_overlay_styles(hwnd, false, true);
                 unsafe { SetForegroundWindow(hwnd) };
             }
             if checks[6] && !prev_hk[6] {
@@ -1589,15 +1588,23 @@ fn main() {
         let inside_notch = if ui.cur_h <= 2.0 && !ui.is_expanded() {
             false
         } else {
-            (mx - cx).abs() <= (ui.cur_w * 0.5 + ui.cur_ear) && my >= -2.0 && my <= (ui.cur_h + 4.0)
+            (mx - cx).abs() <= (ui.cur_w * 0.5 + ui.cur_ear) && my >= -2.0 && my <= (ui.cur_h + 2.0)
         };
-        let top_strip = (mx - cx).abs() <= (ui.cur_w * 0.5 + 32.0).max(155.0)
+        // Only activate OLE file-drop capture if a drag started OUTSIDE the top bar (never hijack normal clicks on tabs/buttons near the notch!)
+        let in_drag_zone = (mx - cx).abs() <= (ui.cur_w * 0.5 + 48.0).max(200.0)
+            && my >= -4.0
+            && my <= (ui.cur_h + 36.0).max(56.0);
+        if just_clicked {
+            drag_started_outside = !in_drag_zone;
+        } else if !lbtn {
+            drag_started_outside = false;
+        }
+        let drag_near_top = ui.file_drag_hover || (lbtn && drag_started_outside && in_drag_zone);
+        // Only capture top-edge wake strip when tucked so normal browser tabs beside a visible pill stay 100% clickable!
+        let top_strip = ui.cur_h <= 2.0
+            && (mx - cx).abs() <= 96.0
             && my >= -2.0
             && my <= 2.0;
-        let in_drag_zone = (mx - cx).abs() <= (ui.cur_w * 0.5 + 56.0).max(240.0)
-            && my >= -4.0
-            && my <= (ui.cur_h + 40.0).max(64.0);
-        let drag_near_top = (lbtn || ui.file_drag_hover) && in_drag_zone;
         let want_ignore = if passive_active {
             true
         } else {
@@ -1605,14 +1612,10 @@ fn main() {
         };
         let want_allow_act = !passive_active && ui.wants_keyboard();
 
-        if want_ignore != last_ignore
-            || want_allow_act != last_allow_act
-            || use_event_fs != last_pure_dcomp
-        {
+        if want_ignore != last_ignore || want_allow_act != last_allow_act {
             last_ignore = want_ignore;
             last_allow_act = want_allow_act;
-            last_pure_dcomp = use_event_fs;
-            apply_overlay_styles(hwnd, want_ignore, want_allow_act, use_event_fs);
+            apply_overlay_styles(hwnd, want_ignore, want_allow_act);
         }
 
         // Sync Live Activities Plugin API enable flag
@@ -1696,7 +1699,7 @@ fn main() {
 
         match act {
             UiAction::NeedsWindowFocus(true) => {
-                apply_overlay_styles(hwnd, false, true, use_event_fs);
+                apply_overlay_styles(hwnd, false, true);
                 unsafe { SetForegroundWindow(hwnd) };
             }
             UiAction::CycleMonitor => {
