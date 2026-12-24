@@ -42,8 +42,9 @@ use std::time::{Duration, Instant};
 use jarvis_core::audio::{is_mic_capture_active, CoreAudioEngine, LoopbackSpectrum};
 use jarvis_core::sysinfo::{detect_call_app, play_wav_async, SystemMetrics, SystemMonitor};
 use jarvis_core::{
-    get_battery_info, get_lock_keys_mask, get_network_info, is_primary_monitor_fullscreen,
-    list_connected_bluetooth_devices, trim_process_working_set, BatteryInfo,
+    get_battery_info, get_lock_keys_mask, get_network_info, is_fullscreen_with_policy,
+    is_primary_monitor_fullscreen, list_connected_bluetooth_devices, trim_process_working_set,
+    BatteryInfo, FullscreenPolicy,
 };
 use windows_sys::Win32::Foundation::{BOOL, HGLOBAL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{
@@ -61,6 +62,10 @@ use windows_sys::Win32::System::DataExchange::{
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+use windows_sys::Win32::System::Threading::{
+    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
+};
+use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows_sys::Win32::UI::HiDpi::{
     GetDpiForMonitor, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
     MDT_EFFECTIVE_DPI,
@@ -72,22 +77,25 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, ShellExecuteW, HDROP};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetCursorPos, GetForegroundWindow,
-    GetWindowLongPtrW, LoadCursorW, PeekMessageW, PostQuitMessage, RegisterClassW,
+    GetWindow, GetWindowLongPtrW, LoadCursorW, PeekMessageW, PostQuitMessage, RegisterClassW,
     SetForegroundWindow, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    TranslateMessage, CS_HREDRAW, CS_VREDRAW, GWL_EXSTYLE, GWL_STYLE, HWND_TOPMOST, IDC_ARROW,
-    MSG, PM_REMOVE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE,
-    SW_SHOWNOACTIVATE, SW_SHOWNORMAL, WDA_NONE, WM_CHAR, WM_DESTROY, WM_DROPFILES, WM_ERASEBKGND,
-    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCPAINT, WM_QUIT,
-    WM_RBUTTONUP, WNDCLASSW, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_ACCEPTFILES, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
+    TranslateMessage, CS_HREDRAW, CS_VREDRAW, EVENT_OBJECT_LOCATIONCHANGE,
+    EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, GWL_EXSTYLE, GWL_STYLE, GW_HWNDPREV,
+    HWND_TOPMOST, IDC_ARROW, MSG, OBJID_WINDOW, PM_REMOVE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL,
+    WDA_NONE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_CHAR, WM_DESTROY,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK,
+    WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCPAINT, WM_QUIT, WM_RBUTTONUP, WNDCLASSW,
+    WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_ACCEPTFILES, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    WS_VISIBLE,
 };
 
 use backend::BackendBridge;
 use ffi::{rgba, GpuRenderer};
 use local_ai::LocalAiProbe;
 use notifications::NativeNotifWatcher;
-use prefs::{format_vk_combo, parse_hotkey};
+use prefs::{format_vk_combo, parse_hotkey, FullscreenMode};
 use tray::{
     TrayIcon, CMD_CHAT, CMD_EXPAND, CMD_MONITOR, CMD_QUIT, CMD_TUCK, CMD_UPDATE, WM_TRAY_ICON,
 };
@@ -118,9 +126,95 @@ struct WindowEvents {
     drag_hovering: Option<bool>,
     tray_menu_requested: bool,
     tray_toggle_requested: bool,
+    dpi_changed: Option<(f32, RECT)>,
+    display_changed: bool,
 }
 
 static WIN_EVENTS: OnceLock<Mutex<WindowEvents>> = OnceLock::new();
+static FG_EVENT_DIRTY: AtomicBool = AtomicBool::new(true);
+static ZORDER_DIRTY: AtomicBool = AtomicBool::new(false);
+
+unsafe extern "system" fn win_event_cb(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    _id_child: i32,
+    _thread_id: u32,
+    _event_time: u32,
+) {
+    if event == EVENT_SYSTEM_FOREGROUND || event == EVENT_SYSTEM_MINIMIZEEND {
+        FG_EVENT_DIRTY.store(true, Ordering::Release);
+        ZORDER_DIRTY.store(true, Ordering::Release);
+    } else if event == EVENT_OBJECT_LOCATIONCHANGE && id_object == OBJID_WINDOW {
+        let fg = GetForegroundWindow();
+        if !fg.is_null() && fg == hwnd {
+            FG_EVENT_DIRTY.store(true, Ordering::Release);
+        }
+    }
+}
+
+/// Check if our topmost overlay actually lost top z-order before re-asserting HWND_TOPMOST.
+fn is_topmost_zorder_lost(hwnd: HWND) -> bool {
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        if (ex & WS_EX_TOPMOST) == 0 {
+            return true;
+        }
+        let prev = GetWindow(hwnd, GW_HWNDPREV);
+        if prev.is_null() {
+            return false;
+        }
+        // Only consider z-order lost if a non-topmost window somehow sits ahead of us
+        // or a regular foreground app moved into the topmost band above us.
+        let fg = GetForegroundWindow();
+        if !fg.is_null() && fg == prev {
+            return true;
+        }
+        let prev_ex = GetWindowLongPtrW(prev, GWL_EXSTYLE) as u32;
+        (prev_ex & WS_EX_TOPMOST) == 0
+    }
+}
+
+fn apply_dwm_borderless_attrs(h: HWND) {
+    unsafe {
+        let no_round = DWMWCP_DONOTROUND as u32;
+        let no_border = DWMWA_COLOR_NONE;
+        let no_backdrop = DWMSBT_NONE as u32;
+        let excl_peek: i32 = 1;
+        let no_trans: i32 = 1;
+        let _ = DwmSetWindowAttribute(
+            h,
+            DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+            &no_round as *const _ as *const _,
+            size_of::<u32>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            h,
+            DWMWA_BORDER_COLOR as u32,
+            &no_border as *const _ as *const _,
+            size_of::<u32>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            h,
+            DWMWA_SYSTEMBACKDROP_TYPE as u32,
+            &no_backdrop as *const _ as *const _,
+            size_of::<u32>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            h,
+            DWMWA_EXCLUDED_FROM_PEEK as u32,
+            &excl_peek as *const _ as *const _,
+            size_of::<i32>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            h,
+            DWMWA_TRANSITIONS_FORCEDISABLED as u32,
+            &no_trans as *const _ as *const _,
+            size_of::<i32>() as u32,
+        );
+    }
+}
 
 fn events() -> &'static Mutex<WindowEvents> {
     WIN_EVENTS.get_or_init(|| Mutex::new(WindowEvents::default()))
@@ -274,6 +368,23 @@ unsafe extern "system" fn gpu_wndproc(
             }
             return 0;
         }
+        WM_DPICHANGED => {
+            let new_dpi = ((wparam >> 16) & 0xFFFF) as f32;
+            let scale = (new_dpi / 96.0).max(1.0);
+            if lparam != 0 {
+                let suggested = *(lparam as *const RECT);
+                if let Ok(mut q) = events().lock() {
+                    q.dpi_changed = Some((scale, suggested));
+                }
+            }
+            return 0;
+        }
+        WM_DISPLAYCHANGE => {
+            if let Ok(mut q) = events().lock() {
+                q.display_changed = true;
+            }
+            return 0;
+        }
         WM_DESTROY => {
             PostQuitMessage(0);
             return 0;
@@ -372,7 +483,7 @@ fn enumerate_monitors() -> Vec<MonitorRect> {
     list
 }
 
-fn apply_overlay_styles(hwnd: HWND, ignore_cursor: bool, allow_activate: bool) {
+fn apply_overlay_styles(hwnd: HWND, ignore_cursor: bool, allow_activate: bool, pure_dcomp: bool) {
     unsafe {
         let cur_style = GetWindowLongPtrW(hwnd, GWL_STYLE);
         let vis_bit = cur_style & (WS_VISIBLE as isize);
@@ -380,16 +491,21 @@ fn apply_overlay_styles(hwnd: HWND, ignore_cursor: bool, allow_activate: bool) {
             ((WS_POPUP | WS_CLIPSIBLINGS | WS_CLIPCHILDREN) as isize) | vis_bit;
 
         let cur_ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let click_through_bits = if ignore_cursor {
+            if pure_dcomp {
+                WS_EX_TRANSPARENT
+            } else {
+                WS_EX_TRANSPARENT | WS_EX_LAYERED
+            }
+        } else {
+            0
+        };
         let desired_ex: isize = (WS_EX_TOOLWINDOW
             | WS_EX_TOPMOST
             | WS_EX_NOREDIRECTIONBITMAP
             | WS_EX_ACCEPTFILES
             | if allow_activate { 0 } else { WS_EX_NOACTIVATE }
-            | if ignore_cursor {
-                WS_EX_TRANSPARENT | WS_EX_LAYERED
-            } else {
-                0
-            }) as isize;
+            | click_through_bits) as isize;
 
         let style_changed = cur_style != desired_style;
         if style_changed {
@@ -406,7 +522,7 @@ fn apply_overlay_styles(hwnd: HWND, ignore_cursor: bool, allow_activate: bool) {
                 0,
                 0,
                 0,
-                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
             );
         }
     }
@@ -797,45 +913,46 @@ fn main() {
         );
         assert!(!h.is_null(), "Failed to create DirectComposition Notch HWND");
 
-        let no_round = DWMWCP_DONOTROUND as u32;
-        let no_border = DWMWA_COLOR_NONE;
-        let no_backdrop = DWMSBT_NONE as u32;
-        let excl_peek: i32 = 1;
-        let no_trans: i32 = 1;
-        let _ = DwmSetWindowAttribute(
-            h,
-            DWMWA_WINDOW_CORNER_PREFERENCE as u32,
-            &no_round as *const _ as *const _,
-            size_of::<u32>() as u32,
-        );
-        let _ = DwmSetWindowAttribute(
-            h,
-            DWMWA_BORDER_COLOR as u32,
-            &no_border as *const _ as *const _,
-            size_of::<u32>() as u32,
-        );
-        let _ = DwmSetWindowAttribute(
-            h,
-            DWMWA_SYSTEMBACKDROP_TYPE as u32,
-            &no_backdrop as *const _ as *const _,
-            size_of::<u32>() as u32,
-        );
-        let _ = DwmSetWindowAttribute(
-            h,
-            DWMWA_EXCLUDED_FROM_PEEK as u32,
-            &excl_peek as *const _ as *const _,
-            size_of::<i32>() as u32,
-        );
-        let _ = DwmSetWindowAttribute(
-            h,
-            DWMWA_TRANSITIONS_FORCEDISABLED as u32,
-            &no_trans as *const _ as *const _,
-            size_of::<i32>() as u32,
-        );
+        apply_dwm_borderless_attrs(h);
         let _ = SetWindowDisplayAffinity(h, WDA_NONE);
         DragAcceptFiles(h, 1);
         ShowWindow(h, SW_SHOWNOACTIVATE);
         h
+    };
+
+    // Event-driven foreground/location WinEventHooks (zero polling for Workstream H!)
+    let hook_fg: HWINEVENTHOOK = unsafe {
+        SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            null_mut(),
+            Some(win_event_cb),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        )
+    };
+    let hook_min: HWINEVENTHOOK = unsafe {
+        SetWinEventHook(
+            EVENT_SYSTEM_MINIMIZEEND,
+            EVENT_SYSTEM_MINIMIZEEND,
+            null_mut(),
+            Some(win_event_cb),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        )
+    };
+    let hook_loc: HWINEVENTHOOK = unsafe {
+        SetWinEventHook(
+            EVENT_OBJECT_LOCATIONCHANGE,
+            EVENT_OBJECT_LOCATIONCHANGE,
+            null_mut(),
+            Some(win_event_cb),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        )
     };
 
     let mut gfx = GpuRenderer::new(
@@ -886,8 +1003,14 @@ fn main() {
 
     let mut fs_hidden = false;
     let mut fs_consec: u8 = 0;
+    let mut fs_event_raw = false;
+    let mut fs_enter_since: Option<Instant> = None;
+    let mut passive_active = false;
+    let mut passive_painted = false;
+    let mut idle_clean_frames: u8 = 0;
     let mut last_ignore = true;
     let mut last_allow_act = false;
+    let mut last_pure_dcomp = ui.prefs.customization.win_event_fullscreen;
 
     let mut msg: MSG = unsafe { zeroed() };
     let mut running = true;
@@ -966,7 +1089,9 @@ fn main() {
         wake_listener.set_enabled(ui.prefs.general.wake_word && !hw_snap.mic_muted);
         wake_listener.set_paused(voice_engine.is_recording());
         if wake_listener.take_wake() && !voice_engine.is_recording() {
-            ui.open_orb();
+            // Hands-free wake word opens compact music-sized Listening pill with blue icon!
+            ui.start_compact_wake_listening();
+            ui.speak_next_reply = ui.prefs.general.speak_reply;
             if ui.prefs.general.duck_audio && pre_duck_vol.is_none() {
                 pre_duck_vol = Some(hw_snap.master_vol);
                 let _ = audio_tx.send(AudioCmd::SetVolume((hw_snap.master_vol * 0.25).min(0.22)));
@@ -1015,7 +1140,14 @@ fn main() {
         let mut tray_cmd: u32 = 0;
         let mut right_clicked = false;
         let mut enter_action = UiAction::None;
+        let mut pending_dpi: Option<(f32, RECT)> = None;
+        let mut pending_display_change = false;
         if let Ok(mut q) = events().lock() {
+            pending_dpi = q.dpi_changed.take();
+            if q.display_changed {
+                q.display_changed = false;
+                pending_display_change = true;
+            }
             if let Some(hov) = q.drag_hovering.take() {
                 ui.on_drag_hover(hov);
             }
@@ -1079,7 +1211,7 @@ fn main() {
             UiAction::CopyText(t) => set_clipboard_text(&t),
             UiAction::UpdateCity(c) => weather_watcher.set_city(c),
             UiAction::NeedsWindowFocus(true) => {
-                apply_overlay_styles(hwnd, false, true);
+                apply_overlay_styles(hwnd, false, true, ui.prefs.customization.win_event_fullscreen);
                 unsafe { SetForegroundWindow(hwnd) };
             }
             _ => {}
@@ -1090,7 +1222,7 @@ fn main() {
                 CMD_EXPAND => ui.toggle_hud(),
                 CMD_CHAT => {
                     ui.open_chat();
-                    apply_overlay_styles(hwnd, false, true);
+                    apply_overlay_styles(hwnd, false, true, ui.prefs.customization.win_event_fullscreen);
                     unsafe { SetForegroundWindow(hwnd) };
                 }
                 CMD_MONITOR => {
@@ -1186,14 +1318,14 @@ fn main() {
             prev_hold_dict = hold_now;
             if checks[2] && !prev_hk[2] {
                 ui.open_spotlight();
-                apply_overlay_styles(hwnd, false, true);
+                apply_overlay_styles(hwnd, false, true, ui.prefs.customization.win_event_fullscreen);
                 unsafe { SetForegroundWindow(hwnd) };
             }
             if checks[3] && !prev_hk[3] { ui.open_settings(1); }
             if checks[4] && !prev_hk[4] { ui.open_dropzone(); }
             if checks[5] && !prev_hk[5] {
                 ui.open_quick_memo();
-                apply_overlay_styles(hwnd, false, true);
+                apply_overlay_styles(hwnd, false, true, ui.prefs.customization.win_event_fullscreen);
                 unsafe { SetForegroundWindow(hwnd) };
             }
             if checks[6] && !prev_hk[6] {
@@ -1208,30 +1340,149 @@ fn main() {
         }
         prev_hk_esc = hk_esc;
 
-        // Re-assert topmost gently when foreground window changes
-        let fg = unsafe { GetForegroundWindow() } as isize;
-        if fg != 0 && fg != prev_fg && fg != (hwnd as isize) {
-            prev_fg = fg;
-            unsafe {
-                SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        // Handle Per-Monitor V2 WM_DPICHANGED & WM_DISPLAYCHANGE cleanly (Workstream H)
+        if let Some((new_scale, _suggested)) = pending_dpi {
+            let mons = enumerate_monitors();
+            if !mons.is_empty() {
+                monitors = mons;
+                mon_idx = mon_idx.min(monitors.len() - 1);
+                monitors[mon_idx].dpi_scale = new_scale;
+                let nm = monitors[mon_idx];
+                let nw = (CANVAS_W * new_scale).round() as i32;
+                let nh = (CANVAS_H * new_scale).round() as i32;
+                let nx = nm.x_px + (nm.w_px - nw) / 2;
+                unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        HWND_TOPMOST,
+                        nx,
+                        nm.y_px,
+                        nw,
+                        nh,
+                        SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+                    );
+                }
+                apply_dwm_borderless_attrs(hwnd);
+                gfx.resize(CANVAS_W as u32, CANVAS_H as u32, new_scale);
+                idle_clean_frames = 0;
+            }
+        } else if pending_display_change {
+            let mons = enumerate_monitors();
+            if !mons.is_empty() {
+                monitors = mons;
+                mon_idx = mon_idx.min(monitors.len() - 1);
+                let nm = monitors[mon_idx];
+                let nw = (CANVAS_W * nm.dpi_scale).round() as i32;
+                let nh = (CANVAS_H * nm.dpi_scale).round() as i32;
+                let nx = nm.x_px + (nm.w_px - nw) / 2;
+                unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        HWND_TOPMOST,
+                        nx,
+                        nm.y_px,
+                        nw,
+                        nh,
+                        SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+                    );
+                }
+                apply_dwm_borderless_attrs(hwnd);
+                gfx.resize(CANVAS_W as u32, CANVAS_H as u32, nm.dpi_scale);
+                idle_clean_frames = 0;
             }
         }
 
-        // Fullscreen auto-hide using background-polled state
-        let want_fs = ui.prefs.customization.fullscreen_hide
-            && monitors[mon_idx].is_primary
-            && primary_fs;
-        if want_fs {
-            fs_consec = fs_consec.saturating_add(1).min(10);
+        // Re-assert topmost without flicker (Workstream H event-driven check vs legacy path)
+        let use_event_fs = ui.prefs.customization.win_event_fullscreen;
+        if use_event_fs {
+            if ZORDER_DIRTY.swap(false, Ordering::AcqRel) && !fs_hidden && is_topmost_zorder_lost(hwnd) {
+                unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        HWND_TOPMOST,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+                    );
+                }
+            }
         } else {
-            fs_consec = 0;
+            let fg = unsafe { GetForegroundWindow() } as isize;
+            if fg != 0 && fg != prev_fg && fg != (hwnd as isize) {
+                prev_fg = fg;
+                unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        HWND_TOPMOST,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+                    );
+                }
+            }
         }
-        let should_hide = want_fs && fs_consec >= 2 && !ui.is_expanded();
+
+        // Fullscreen classification & Hide / Passive / OnTop behaviour
+        let fs_classified = if use_event_fs {
+            if FG_EVENT_DIRTY.swap(false, Ordering::AcqRel) {
+                let policy = FullscreenPolicy {
+                    allow_apps: ui.prefs.customization.fullscreen_allow_apps.clone(),
+                    deny_apps: ui.prefs.customization.fullscreen_deny_apps.clone(),
+                    respect_quns_busy: false,
+                    primary_only: monitors[mon_idx].is_primary,
+                };
+                fs_event_raw = is_fullscreen_with_policy(hwnd as isize, &policy);
+            }
+            if fs_event_raw {
+                let since = fs_enter_since.get_or_insert_with(Instant::now);
+                since.elapsed() >= Duration::from_millis(250)
+            } else {
+                fs_enter_since = None; // Exit immediately (0ms debounce)
+                false
+            }
+        } else {
+            let want_fs = ui.prefs.customization.fullscreen_hide
+                && monitors[mon_idx].is_primary
+                && primary_fs;
+            if want_fs {
+                fs_consec = fs_consec.saturating_add(1).min(10);
+            } else {
+                fs_consec = 0;
+            }
+            want_fs && fs_consec >= 2
+        };
+
+        let fs_active = ui.prefs.customization.fullscreen_hide && fs_classified && !ui.is_expanded();
+        let fs_mode = ui.prefs.customization.fullscreen_mode;
+        let should_hide = fs_active && fs_mode == FullscreenMode::Hide;
+        let should_passive = fs_active && fs_mode == FullscreenMode::Passive;
+
         if should_hide != fs_hidden {
             fs_hidden = should_hide;
             unsafe {
                 ShowWindow(hwnd, if fs_hidden { SW_HIDE } else { SW_SHOWNOACTIVATE });
             }
+            idle_clean_frames = 0;
+        }
+        if should_passive != passive_active {
+            passive_active = should_passive;
+            passive_painted = false;
+            ui.passive_fullscreen = passive_active;
+            unsafe {
+                SetThreadPriority(
+                    GetCurrentThread(),
+                    if passive_active {
+                        THREAD_PRIORITY_BELOW_NORMAL
+                    } else {
+                        THREAD_PRIORITY_NORMAL
+                    },
+                );
+            }
+            idle_clean_frames = 0;
         }
 
         let lbtn = key_down(VK_LBUTTON);
@@ -1253,13 +1504,21 @@ fn main() {
             && my >= -4.0
             && my <= (ui.cur_h + 40.0).max(64.0);
         let drag_near_top = (lbtn || ui.file_drag_hover) && in_drag_zone;
-        let want_ignore = !(inside_notch || top_strip || drag_near_top);
-        let want_allow_act = ui.wants_keyboard();
+        let want_ignore = if passive_active {
+            true
+        } else {
+            !(inside_notch || top_strip || drag_near_top)
+        };
+        let want_allow_act = !passive_active && ui.wants_keyboard();
 
-        if want_ignore != last_ignore || want_allow_act != last_allow_act {
+        if want_ignore != last_ignore
+            || want_allow_act != last_allow_act
+            || use_event_fs != last_pure_dcomp
+        {
             last_ignore = want_ignore;
             last_allow_act = want_allow_act;
-            apply_overlay_styles(hwnd, want_ignore, want_allow_act);
+            last_pure_dcomp = use_event_fs;
+            apply_overlay_styles(hwnd, want_ignore, want_allow_act, use_event_fs);
         }
 
         let (time_str, time_short, date_str) = local_clock_strings(ui.prefs.customization.clock_24h);
@@ -1275,25 +1534,58 @@ fn main() {
         hw_frame.lyrics = lyrics_watcher.snapshot();
         hw_frame.voice_recording = voice_engine.is_recording();
 
-        // Render at locked VSync (Present(1, 0)) — ZERO extra sleep during animations!
-        let act = ui.step_and_render(
-            &mut gfx,
-            &hw_frame,
-            &be,
-            &local_ai,
-            &bridge,
-            &fast_cmd_audio,
-            mx,
-            my,
-            lbtn,
-            just_clicked,
-            just_released,
-            right_clicked,
-        );
+        // Passive fullscreen mode or settled tucked idle: zero render loop & zero GPU presents!
+        let actively_anim = ui.is_actively_animating(&hw_frame, &be);
+        let skip_render = if fs_hidden {
+            true
+        } else if passive_active && passive_painted {
+            true
+        } else if use_event_fs
+            && !actively_anim
+            && ui.cur_h <= 0.5
+            && !inside_notch
+            && !top_strip
+            && !drag_near_top
+            && !just_clicked
+            && !right_clicked
+            && idle_clean_frames >= 2
+        {
+            true
+        } else {
+            false
+        };
+
+        let act = if skip_render {
+            UiAction::None
+        } else {
+            if passive_active {
+                passive_painted = true;
+            }
+            if actively_anim || ui.cur_h > 0.5 || inside_notch || top_strip {
+                idle_clean_frames = 0;
+            } else {
+                idle_clean_frames = idle_clean_frames.saturating_add(1).min(4);
+            }
+            // Render at locked VSync (Present(1, 0)) — ZERO extra sleep during animations!
+            ui.step_and_render(
+                &mut gfx,
+                &hw_frame,
+                &be,
+                &local_ai,
+                &bridge,
+                &fast_cmd_audio,
+                mx,
+                my,
+                lbtn,
+                just_clicked,
+                just_released,
+                right_clicked,
+            )
+        };
 
         match act {
             UiAction::NeedsWindowFocus(true) => {
-                apply_overlay_styles(hwnd, false, true);
+                apply_overlay_styles(hwnd, false, true, use_event_fs);
                 unsafe { SetForegroundWindow(hwnd) };
             }
             UiAction::CycleMonitor => {
@@ -1360,12 +1652,19 @@ fn main() {
         }
 
         // Only throttle when completely static & idle so animations run at FULL display refresh rate!
-        if !ui.is_actively_animating(&hw_frame, &be) && !inside_notch && !top_strip {
+        if skip_render {
+            thread::sleep(Duration::from_millis(if passive_active || fs_hidden { 45 } else { 22 }));
+        } else if !actively_anim && !inside_notch && !top_strip {
             thread::sleep(Duration::from_millis(12));
         }
     }
 
     stop_flag.store(true, Ordering::Relaxed);
+    unsafe {
+        if !hook_fg.is_null() { let _ = UnhookWinEvent(hook_fg); }
+        if !hook_min.is_null() { let _ = UnhookWinEvent(hook_min); }
+        if !hook_loc.is_null() { let _ = UnhookWinEvent(hook_loc); }
+    }
     drop(tray);
     unsafe { timeEndPeriod(1) };
 }

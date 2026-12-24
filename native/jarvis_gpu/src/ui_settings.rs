@@ -488,9 +488,28 @@ impl NotchUi {
             0,
             0.06,
         );
+        // Fullscreen Mode selector pill (Hide / Passive Bar / Stay On Top)
+        let fs_mode_lbl = format!("FS Mode: {}", self.prefs.customization.fullscreen_mode.label());
+        let fs_r = Rect::new(bot_card.x + bot_card.w - 148.0, bot_card.y + 6.0, 136.0, 20.0);
+        let fs_hv = fs_r.contains(mx, my) && body.contains(mx, my);
+        gfx.draw_rounded_rect(fs_r, 8.0, al(if fs_hv { row_hv } else { row_bg }), 0, 0.0);
+        gfx.draw_text(
+            fs_r,
+            &fs_mode_lbl,
+            10.0,
+            600,
+            al(if fs_hv { COL_PRIMARY } else { COL_SECONDARY }),
+            AlignH::Center,
+            AlignV::Center,
+            0,
+            0.0,
+        );
+        if fs_r.y + fs_r.h > body.y && fs_r.y < body.y + body.h {
+            self.hits.push(HitZone { rect: fs_r, kind: HitKind::CycleFullscreenMode });
+        }
 
         let c = &self.prefs.customization;
-        let ctogs: [(&str, bool); 7] = [
+        let ctogs: [(&str, bool); 8] = [
             ("24-Hour Clock", c.clock_24h),
             ("Show Weather in HUD", c.show_weather),
             ("Ambient Pill Clock", c.show_ambient_clock),
@@ -498,6 +517,7 @@ impl NotchUi {
             ("Hide in Fullscreen", c.fullscreen_hide),
             ("Auto-Tuck When Idle", c.auto_hide_idle),
             ("Sound Effects & Chimes", c.sound_effects),
+            ("Event Fullscreen & Z-Order", c.win_event_fullscreen),
         ];
         let tw = (bot_card.w - 32.0) * 0.5;
         for (i, (lbl, on)) in ctogs.into_iter().enumerate() {

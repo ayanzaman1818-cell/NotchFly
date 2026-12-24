@@ -78,6 +78,7 @@ pub enum ActiveInput {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum CompactVisual {
     Tucked,
+    PassiveBar,
     Ambient,
     LiveStrip {
         music: bool,
@@ -201,6 +202,7 @@ pub(crate) enum HitKind {
     SelectFocusMins(u32),
     ResetCustomize,
     ToggleCustBool(usize),
+    CycleFullscreenMode,
     RecordKeybind(usize),
     CycleHoldKey,
     ResetKeybinds,
@@ -323,6 +325,7 @@ pub struct NotchUi {
     leave_since: Option<Instant>,
     pub user_minimized: bool,
     pub hovering_pill: bool,
+    pub passive_fullscreen: bool,
     last_compact_visual: CompactVisual,
 
     // Active drag & scroll
@@ -362,6 +365,7 @@ pub struct NotchUi {
     pub voice_history: Vec<String>,
     pub voice_status_text: String,
     pub voice_reply_text: String,
+    pub speak_next_reply: bool,
 
     // AI Dropzone & QR AirDrop
     pub drop_files: Vec<DropFile>,
@@ -467,6 +471,7 @@ impl NotchUi {
             leave_since: None,
             user_minimized: false,
             hovering_pill: false,
+            passive_fullscreen: false,
             last_compact_visual: CompactVisual::Ambient,
             dragging: None,
             seek_scrub_frac: None,
@@ -498,6 +503,7 @@ impl NotchUi {
             voice_history: Vec::new(),
             voice_status_text: "Click orb or press Ctrl+Alt+Space".into(),
             voice_reply_text: "Ask anything or say \"explain this\" to inspect your screen.".into(),
+            speak_next_reply: false,
             drop_files: Vec::new(),
             drop_selected: 0,
             drop_status: String::new(),
@@ -593,6 +599,15 @@ impl NotchUi {
         self.voice_tab = 1;
         self.voice_listening = true;
         self.voice_status_text = "Listening... speak or click orb to stop".into();
+        self.user_minimized = false;
+        self.recording_kb = None;
+    }
+
+    /// Hands-free wake-word reveal: compact pill matching the music notch size with blue icon + Listening.
+    pub fn start_compact_wake_listening(&mut self) {
+        self.mode = PanelMode::Compact;
+        self.voice_listening = true;
+        self.voice_status_text = "Listening...".into();
         self.user_minimized = false;
         self.recording_kb = None;
     }
@@ -1026,7 +1041,8 @@ impl NotchUi {
         }
 
         // Dispatch asynchronously to the full 99-tool autonomous JARVIS Agent (with auto screen vision & TTS)
-        let speak_reply = self.mode == PanelMode::Voice && self.prefs.general.speak_reply;
+        let speak_reply = (self.mode == PanelMode::Voice || self.speak_next_reply) && self.prefs.general.speak_reply;
+        self.speak_next_reply = false;
         let perm_gate = self.prefs.general.permission_gate;
         if self.prefs.general.streaming_agent {
             if self.active_run_id.is_some() {
@@ -1108,6 +1124,11 @@ impl NotchUi {
     }
 
     pub fn is_actively_animating(&self, hw: &HardwareSnapshot, be: &BackendSnapshot) -> bool {
+        if self.mode == PanelMode::Compact {
+            if self.passive_fullscreen {
+                return false;
+            }
+        }
         let settling = self.spr_w.is_animating()
             || self.spr_h.is_animating()
             || self.lyrics_scroll_px.is_animating()
@@ -1602,6 +1623,7 @@ impl NotchUi {
             PanelMode::Weather => (604.0, 276.0),
             PanelMode::Compact => match compact_visual {
                 CompactVisual::Tucked => (108.0 * scale_w, 0.0),
+                CompactVisual::PassiveBar => (84.0, 5.0),
                 CompactVisual::Ambient => {
                     let w = if self.prefs.customization.show_ambient_clock {
                         if self.hovering_pill { 150.0 } else { 138.0 }
@@ -1629,8 +1651,10 @@ impl NotchUi {
                     (bw * scale_w, bh)
                 }
                 CompactVisual::Voice => {
-                    let vw = if !be.dictate.preview.is_empty() { 236.0 } else { 182.0 };
-                    (vw * scale_w, pill_h)
+                    // Match the exact music notch pill dimensions (252 x pill_h)
+                    let vw = if self.hovering_pill { 284.0 } else { 252.0 };
+                    let vh = if self.hovering_pill { pill_h + 4.0 } else { pill_h };
+                    (vw * scale_w, vh)
                 }
                 CompactVisual::VoiceDone => (68.0, pill_h),
                 CompactVisual::HudSlider => (212.0 * scale_w, (pill_h - 2.0).max(26.0)),
@@ -1954,6 +1978,9 @@ impl NotchUi {
         be: &BackendSnapshot,
         timer_active: bool,
     ) -> CompactVisual {
+        if self.passive_fullscreen {
+            return CompactVisual::PassiveBar;
+        }
         if self.done_anim_started.is_some() {
             return CompactVisual::VoiceDone;
         }
@@ -2376,8 +2403,14 @@ impl NotchUi {
                     4 => c.fullscreen_hide = !c.fullscreen_hide,
                     5 => c.auto_hide_idle = !c.auto_hide_idle,
                     6 => c.sound_effects = !c.sound_effects,
+                    7 => c.win_event_fullscreen = !c.win_event_fullscreen,
                     _ => {}
                 }
+                self.prefs.save();
+                UiAction::None
+            }
+            HitKind::CycleFullscreenMode => {
+                self.prefs.customization.fullscreen_mode = self.prefs.customization.fullscreen_mode.next();
                 self.prefs.save();
                 UiAction::None
             }
@@ -2605,7 +2638,7 @@ impl NotchUi {
         let accent = self.prefs.customization.accent_col();
 
         match visual {
-            CompactVisual::Tucked => {}
+            CompactVisual::Tucked | CompactVisual::PassiveBar => {}
             // Tightened Idle / Ambient pill (compact desktop layout, zero dead camera gap)
             CompactVisual::Ambient => {
                 let dot_col = if hw.net_online { COL_GREEN } else { COL_AMBER };
@@ -2881,31 +2914,35 @@ impl NotchUi {
                     }
                 }
             }
-            // Tightened Voice Listening pill
+            // Hands-free / Voice Listening pill (exact music-notch size, clean blue mic icon + Listening)
             CompactVisual::Voice => {
-                let pulse = 1.0 + 0.14 * (t_sec * 5.0).sin();
-                gfx.draw_circle(left + 18.0, cy, 3.5 * pulse, al(accent), 0, 0.0);
-                gfx.draw_waveform(
-                    Rect::new(left + 30.0, cy - 6.5, 32.0, 13.0),
-                    &self.voice_bars,
-                    al(accent),
-                    al(COL_CYAN),
+                let icon_cx = left + 20.0;
+                let pulse = 1.0 + 0.08 * (t_sec * 4.5).sin();
+                gfx.draw_circle(
+                    icon_cx,
+                    cy,
+                    9.5 * pulse,
+                    al(with_alpha(COL_BLUE, 0.22)),
+                    0,
+                    0.0,
                 );
+                gfx.draw_icon(Icon::Mic, icon_cx, cy, 11.5, al(COL_BLUE));
+
                 let txt = if !be.dictate.preview.is_empty() {
                     be.dictate.preview.as_str()
                 } else {
                     "Listening..."
                 };
                 gfx.draw_text(
-                    Rect::new(left + 70.0, 0.0, (w - 84.0).max(64.0), h),
+                    Rect::new(left + 38.0, 0.0, (w - 56.0).max(80.0), h),
                     txt,
-                    12.0,
+                    12.5,
                     600,
                     al(COL_PRIMARY),
                     AlignH::Left,
                     AlignV::Center,
-                    0,
-                    -0.01,
+                    FL_DISPLAY,
+                    -0.015,
                 );
             }
             // Animated green tickmark completion pill
