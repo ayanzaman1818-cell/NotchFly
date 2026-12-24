@@ -216,6 +216,8 @@ pub struct BackendSnapshot {
     #[serde(default)]
     pub online: bool,
     #[serde(default)]
+    pub tts_speaking: bool,
+    #[serde(default)]
     pub media: MediaState,
     #[serde(default)]
     pub clock: ClockState,

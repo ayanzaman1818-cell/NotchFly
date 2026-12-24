@@ -1615,7 +1615,7 @@ impl NotchUi {
             PanelMode::Voice => (544.0, 308.0),
             PanelMode::Spotlight => (548.0, 316.0),
             PanelMode::Settings => match self.settings_tab {
-                0 => (636.0, 420.0),
+                0 => (636.0, 428.0),
                 1 => (636.0, 434.0),
                 2 => (636.0, 368.0),
                 _ => (636.0, 364.0),
@@ -2333,6 +2333,7 @@ impl NotchUi {
                     }
                     5 => self.prefs.general.streaming_agent = !self.prefs.general.streaming_agent,
                     6 => self.prefs.general.permission_gate = !self.prefs.general.permission_gate,
+                    7 => self.prefs.general.neural_wake_word = !self.prefs.general.neural_wake_word,
                     _ => {}
                 }
                 self.prefs.save();

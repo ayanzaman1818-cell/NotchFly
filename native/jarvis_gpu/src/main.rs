@@ -988,7 +988,12 @@ fn main() {
     let mut lyrics_watcher = native_lyrics::LyricsWatcher::new();
     let airdrop_server = native_airdrop::AirDropServer::start();
     let mut voice_engine = native_voice::NativeVoiceEngine::new();
-    let wake_listener = native_voice::NativeWakeListener::start(ui.prefs.general.wake_word);
+    let wake_listener = native_voice::NativeWakeListener::start(
+        ui.prefs.general.wake_word,
+        ui.prefs.general.neural_wake_word,
+        ui.prefs.general.wake_threshold,
+        ui.prefs.general.wake_patience,
+    );
     let fast_cmd_audio = CoreAudioEngine::new();
     let update_msg: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 
@@ -1086,8 +1091,10 @@ fn main() {
         }
 
         // Sync hands-free "JARVIS" / "Hey JARVIS" wake-word listener (active even during voice chat!)
+        // Suppress self-triggering while recording OR while JARVIS TTS is speaking.
         wake_listener.set_enabled(ui.prefs.general.wake_word && !hw_snap.mic_muted);
-        wake_listener.set_paused(voice_engine.is_recording());
+        wake_listener.set_neural_mode(ui.prefs.general.neural_wake_word);
+        wake_listener.set_paused(voice_engine.is_recording() || bridge.snapshot().tts_speaking);
         if wake_listener.take_wake() && !voice_engine.is_recording() {
             // Hands-free wake word opens compact music-sized Listening pill with blue icon!
             ui.start_compact_wake_listening();

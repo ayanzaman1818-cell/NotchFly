@@ -40,6 +40,11 @@ log = logging.getLogger("jarvis.agent_bridge")
 
 _SERVER: ThreadingHTTPServer | None = None
 _LOOP: asyncio.AbstractEventLoop | None = None
+_TTS_SPEAKING = threading.Event()
+
+
+def is_tts_speaking() -> bool:
+    return _TTS_SPEAKING.is_set()
 
 _SCREEN_HINT_RE = re.compile(
     r"\b("
@@ -143,6 +148,7 @@ def _speak_async(text: str) -> None:
         clean = cut[: dot + 1] if dot > 80 else cut + "..."
 
     def _worker() -> None:
+        _TTS_SPEAKING.set()
         try:
             ps = (
                 "Add-Type -AssemblyName System.Speech; "
@@ -161,6 +167,8 @@ def _speak_async(text: str) -> None:
             )
         except Exception:
             log.debug("TTS speak failed", exc_info=True)
+        finally:
+            _TTS_SPEAKING.clear()
 
     threading.Thread(target=_worker, name="jarvis-tts", daemon=True).start()
 
@@ -416,13 +424,22 @@ class _Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         path = self.path.split("?", 1)[0]
         if path in ("/health", "/status"):
-            self._send_json(200, {"ok": True, "tools": len(REGISTRY), "active_runs": active_run_count()})
+            self._send_json(
+                200,
+                {
+                    "ok": True,
+                    "tools": len(REGISTRY),
+                    "active_runs": active_run_count(),
+                    "tts_speaking": is_tts_speaking(),
+                },
+            )
             return
         if path == "/state":
             self._send_json(
                 200,
                 {
                     "online": True,
+                    "tts_speaking": is_tts_speaking(),
                     "permission": permission_manager.active_permission_state(),
                 },
             )
