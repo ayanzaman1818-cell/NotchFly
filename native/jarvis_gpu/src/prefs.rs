@@ -406,6 +406,7 @@ pub struct GeneralPrefs {
     pub duck_audio: bool,
     pub speak_reply: bool,
     pub startup_boot: bool,
+    pub streaming_agent: bool,
 }
 
 impl Default for GeneralPrefs {
@@ -420,6 +421,7 @@ impl Default for GeneralPrefs {
             duck_audio: true,
             speak_reply: true,
             startup_boot: false,
+            streaming_agent: false,
         }
     }
 }
