@@ -361,7 +361,7 @@ impl NotchUi {
 
         let gap = 10.0;
         let top_h = 252.0;
-        let bot_h = 244.0;
+        let bot_h = 278.0;
         let bottom_pad = 18.0;
         let total_content_h = top_h + gap + bot_h + bottom_pad;
         let max_scroll = (total_content_h - body.h).max(0.0);
@@ -556,7 +556,7 @@ impl NotchUi {
         }
 
         let c = &self.prefs.customization;
-        let ctogs: [(&str, bool); 12] = [
+        let ctogs: [(&str, bool); 13] = [
             ("24-Hour Clock", c.clock_24h),
             ("Show Weather in HUD", c.show_weather),
             ("Ambient Pill Clock", c.show_ambient_clock),
@@ -569,6 +569,7 @@ impl NotchUi {
             ("Micro-Morphs & Press Physics", c.micro_morphs),
             ("Adaptive OKLCH Tint (WCAG)", c.oklch_tint),
             ("Improved Obsidian Glass", c.improved_glass),
+            ("Reduced Motion", c.reduced_motion),
         ];
         let tw = (bot_card.w - 32.0) * 0.5;
         for (i, (lbl, on)) in ctogs.into_iter().enumerate() {

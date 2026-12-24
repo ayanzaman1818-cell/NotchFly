@@ -26,22 +26,25 @@ use crate::native_weather::{WeatherInfo, WeatherKind};
 use crate::orb::{OrbAnimator, OrbFrameParams, OrbState};
 use crate::prefs::{NotchPrefs, TaskItem, ThemePreset};
 use crate::spring::Spring;
+use crate::theme_tokens::{
+    self, MotionTokens, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+};
 use crate::tint::AdaptiveTintAnimator;
 
 pub const CANVAS_W: f32 = 920.0;
 pub const CANVAS_H: f32 = 540.0;
 pub const BASE_CENTER_X: f32 = CANVAS_W * 0.5;
 
-// Apple HIG Semantic Palette
-pub(crate) const COL_PRIMARY: u32 = rgba(255, 255, 255, 255);
-pub(crate) const COL_SECONDARY: u32 = rgba(255, 255, 255, 166); // 65%
-pub(crate) const COL_MUTED: u32 = rgba(255, 255, 255, 108);     // 42%
-pub(crate) const COL_GREEN: u32 = rgba(48, 209, 88, 255);       // #30D158
-pub(crate) const COL_AMBER: u32 = rgba(255, 159, 10, 255);      // #FF9F0A
-pub(crate) const COL_RED: u32 = rgba(255, 69, 58, 255);         // #FF453A
-pub(crate) const COL_BLUE: u32 = rgba(10, 132, 255, 255);       // #0A84FF
-pub(crate) const COL_CYAN: u32 = rgba(90, 200, 250, 255);       // #5AC8FA
-pub(crate) const COL_VIOLET: u32 = rgba(175, 82, 222, 255);     // #AF52DE
+// Unified Semantic Palette (WCAG AA >= 4.5:1 verified across all 4 themes via theme_tokens.rs)
+pub(crate) const COL_PRIMARY: u32 = TEXT_PRIMARY;
+pub(crate) const COL_SECONDARY: u32 = TEXT_SECONDARY;
+pub(crate) const COL_MUTED: u32 = TEXT_MUTED;
+pub(crate) const COL_GREEN: u32 = theme_tokens::SEM_GREEN;
+pub(crate) const COL_AMBER: u32 = theme_tokens::SEM_AMBER;
+pub(crate) const COL_RED: u32 = theme_tokens::SEM_RED;
+pub(crate) const COL_BLUE: u32 = theme_tokens::SEM_BLUE;
+pub(crate) const COL_CYAN: u32 = theme_tokens::SEM_CYAN;
+pub(crate) const COL_VIOLET: u32 = theme_tokens::SEM_INDIGO;
 
 pub(crate) const FL_DISPLAY: u8 = 1;
 pub(crate) const FL_TABULAR: u8 = 2;
@@ -1169,9 +1172,10 @@ impl NotchUi {
             || self.timer_wheel_spr.iter().any(|s| s.is_animating());
         let media_playing = hw.media.playing || be.media.playing;
         let voice_live = self.voice_listening || hw.voice_recording || be.dictate.active || be.voice.recording;
+        let anim_on = hw.windows_animations && !self.prefs.customization.reduced_motion;
         let orb_visible = self.mode == PanelMode::Voice && self.voice_tab == 1;
         let orb_animating = if self.prefs.customization.orb_v2 {
-            self.orb_anim.is_animating(orb_visible, hw.windows_animations)
+            self.orb_anim.is_animating(orb_visible, anim_on)
         } else {
             orb_visible
         };
@@ -1479,6 +1483,8 @@ impl NotchUi {
         let raw_energy = (hw.spk_peak.max(hw.mic_peak) * 1.65).clamp(0.0, 1.0);
         self.smooth_energy += (raw_energy - self.smooth_energy) * (dt * 12.0).min(1.0);
 
+        let motion = MotionTokens::resolve(&self.prefs.customization, hw.windows_animations);
+        let anim_on = motion.animations_enabled;
         let orb_visible = self.mode == PanelMode::Voice && self.voice_tab == 1;
         if self.prefs.customization.orb_v2 {
             // Workstream A1: Zero CPU/GPU work when hidden; continuous spring-driven living states when visible!
@@ -1499,7 +1505,7 @@ impl NotchUi {
                     orb_state,
                     mic_rms,
                     be.tts_envelope,
-                    hw.windows_animations,
+                    anim_on,
                 );
             }
         } else if orb_visible {
@@ -1754,8 +1760,8 @@ impl NotchUi {
         self.target_w = tw;
         self.target_h = th;
 
-        // 9. Exact Critically Damped Spring Physics (zero bounce, live AnimSpeed omega!)
-        let (omega_open, omega_close) = self.prefs.customization.anim_speed.omegas();
+        // 9. Exact Critically Damped Spring Physics (zero bounce, live MotionTokens + Reduced Motion!)
+        let (omega_open, omega_close) = (motion.omega_expand, motion.omega_retract);
         let expanding = tw > self.cur_w || th > self.cur_h;
         let omega = if expanding { omega_open } else { omega_close };
         self.spr_w.set_target(tw, omega);
@@ -1898,13 +1904,13 @@ impl NotchUi {
                 hovered_hit_rect,
                 lbtn,
                 just_clicked,
-                hw.windows_animations,
+                anim_on,
             );
             self.morph
                 .sync_mode(self.mode, self.cur_w, self.cur_h, self.target_w, self.target_h);
-            self.voice_tab_state = self.voice_tab_tr.step(dt, hw.windows_animations);
-            self.tools_tab_state = self.tools_tab_tr.step(dt, hw.windows_animations);
-            self.settings_tab_state = self.settings_tab_tr.step(dt, hw.windows_animations);
+            self.voice_tab_state = self.voice_tab_tr.step(dt, anim_on);
+            self.tools_tab_state = self.tools_tab_tr.step(dt, anim_on);
+            self.settings_tab_state = self.settings_tab_tr.step(dt, anim_on);
         }
 
         if just_clicked && self.dragging.is_none() && self.timer_drum_drag.is_none() {
@@ -2026,7 +2032,7 @@ impl NotchUi {
                 // strictly clipped to current notch silhouette + tactile 0.975 press scale & hover lift!
                 let mw = self
                     .morph
-                    .step_and_evaluate(dt, self.cur_w, self.cur_h, hw.windows_animations);
+                    .step_and_evaluate(dt, self.cur_w, self.cur_h, anim_on);
 
                 let tuck_fade = if self.target_h <= 1.0 {
                     content_alpha
@@ -2670,6 +2676,7 @@ impl NotchUi {
                     9 => c.micro_morphs = !c.micro_morphs,
                     10 => c.oklch_tint = !c.oklch_tint,
                     11 => c.improved_glass = !c.improved_glass,
+                    12 => c.reduced_motion = !c.reduced_motion,
                     _ => {}
                 }
                 self.prefs.save();
