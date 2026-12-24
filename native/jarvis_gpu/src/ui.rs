@@ -87,12 +87,12 @@ pub(crate) enum CompactVisual {
     Tucked,
     PassiveBar,
     Ambient,
-    LiveStrip {
-        music: bool,
-        call: bool,
-        timer: bool,
-    },
+    ActiveCall { has_timer: bool },
+    Timer { has_music: bool },
+    Music,
     Voice,
+    Thinking,
+    Acting,
     VoiceDone,
     HudSlider,
     LockKey,
@@ -1718,41 +1718,49 @@ impl NotchUi {
                 CompactVisual::PassiveBar => (84.0, 5.0),
                 CompactVisual::Ambient => {
                     let w = if self.prefs.customization.show_ambient_clock {
-                        if self.hovering_pill { 150.0 } else { 138.0 }
+                        if self.hovering_pill { 174.0 } else { 164.0 }
                     } else if self.hovering_pill {
-                        96.0
+                        108.0
                     } else {
-                        86.0
+                        98.0
                     };
-                    let h = if self.hovering_pill { pill_h + 4.0 } else { pill_h };
+                    let h = if self.hovering_pill { pill_h + 4.0 } else { pill_h.max(30.0) };
                     (w * scale_w, h)
                 }
-                CompactVisual::LiveStrip { music, call, timer } => {
-                    let hov = self.hovering_pill;
+                CompactVisual::ActiveCall { .. } => {
+                    let (bw, bh) = if self.hovering_pill { (210.0, pill_h + 4.0) } else { (182.0, pill_h.max(30.0)) };
+                    (bw * scale_w, bh)
+                }
+                CompactVisual::Timer { has_music } => {
                     let extra_hr = if timer_fmt.len() > 5 { 18.0 } else { 0.0 };
-                    let (bw, bh) = match (music, call, timer) {
-                        (true, false, false) => if hov { (284.0, pill_h + 4.0) } else { (252.0, pill_h) },
-                        (false, true, false) => if hov { (198.0, pill_h + 4.0) } else { (168.0, pill_h) },
-                        (false, false, true) => if hov { (172.0 + extra_hr, pill_h + 4.0) } else { (158.0 + extra_hr, pill_h) },
-                        (true, true, false) => if hov { (422.0, pill_h + 6.0) } else { (374.0, pill_h) },
-                        (true, false, true) => if hov { (374.0, pill_h + 6.0) } else { (336.0, pill_h) },
-                        (false, true, true) => if hov { (316.0, pill_h + 6.0) } else { (280.0, pill_h) },
-                        (true, true, true) => if hov { (504.0, pill_h + 6.0) } else { (456.0, pill_h) },
-                        (false, false, false) => (138.0, pill_h),
-                    };
+                    let extra_m = if has_music { 22.0 } else { 0.0 };
+                    let bw = (if self.hovering_pill { 208.0 } else { 196.0 }) + extra_hr + extra_m;
+                    let bh = if self.hovering_pill { pill_h + 4.0 } else { pill_h.max(30.0) };
+                    (bw * scale_w, bh)
+                }
+                CompactVisual::Music => {
+                    let (bw, bh) = if self.hovering_pill { (284.0, pill_h + 4.0) } else { (256.0, pill_h.max(30.0)) };
                     (bw * scale_w, bh)
                 }
                 CompactVisual::Voice => {
-                    // Match the exact music notch pill dimensions (252 x pill_h)
+                    // Consistent 252 x pill_h pill matching music notch
                     let vw = if self.hovering_pill { 284.0 } else { 252.0 };
-                    let vh = if self.hovering_pill { pill_h + 4.0 } else { pill_h };
+                    let vh = if self.hovering_pill { pill_h + 4.0 } else { pill_h.max(30.0) };
                     (vw * scale_w, vh)
+                }
+                CompactVisual::Thinking => {
+                    let vh = if self.hovering_pill { pill_h + 4.0 } else { pill_h.max(30.0) };
+                    (248.0 * scale_w, vh)
+                }
+                CompactVisual::Acting => {
+                    let vh = if self.hovering_pill { pill_h + 4.0 } else { pill_h.max(30.0) };
+                    (276.0 * scale_w, vh)
                 }
                 CompactVisual::VoiceDone => (68.0, pill_h),
                 CompactVisual::HudSlider => (212.0 * scale_w, (pill_h - 2.0).max(26.0)),
                 CompactVisual::LockKey => (104.0, 24.0),
                 CompactVisual::Otp => (260.0 * scale_w, pill_h),
-                CompactVisual::LiveActivity => (284.0 * scale_w, pill_h.max(28.0)),
+                CompactVisual::LiveActivity => (284.0 * scale_w, pill_h.max(30.0)),
                 CompactVisual::Toast => (436.0, 74.0),
                 CompactVisual::IncomingCall => (376.0, 66.0),
             },
@@ -1961,7 +1969,31 @@ impl NotchUi {
             };
 
             let fill_col = self.prefs.customization.surface_col();
-            let rim_col = self.prefs.customization.rim_col();
+            let base_rim = self.prefs.customization.rim_col();
+            // Subtle semantic state rim glow for Listening (Blue), Thinking (Indigo), Acting (Green)
+            let state_pulse = if anim_on { 0.5 + 0.5 * (t_sec * 3.0).sin() } else { 0.45 };
+            let (rim_col, shell_tint, shell_tint_str) = if self.mode == PanelMode::Compact {
+                match compact_visual {
+                    CompactVisual::Voice => (
+                        with_alpha(theme_tokens::SEM_BLUE, 0.36 + 0.16 * state_pulse),
+                        theme_tokens::SEM_BLUE,
+                        0.14 + 0.08 * state_pulse,
+                    ),
+                    CompactVisual::Thinking => (
+                        with_alpha(theme_tokens::SEM_INDIGO, 0.34 + 0.16 * state_pulse),
+                        theme_tokens::SEM_INDIGO,
+                        0.13 + 0.07 * state_pulse,
+                    ),
+                    CompactVisual::Acting => (
+                        with_alpha(theme_tokens::SEM_GREEN, 0.34 + 0.16 * state_pulse),
+                        theme_tokens::SEM_GREEN,
+                        0.13 + 0.07 * state_pulse,
+                    ),
+                    _ => (base_rim, 0, 0.0),
+                }
+            } else {
+                (base_rim, 0, 0.0)
+            };
             gfx.set_improved_glass(self.prefs.customization.improved_glass);
 
             gfx.draw_notch_shell(
@@ -1972,8 +2004,8 @@ impl NotchUi {
                 self.cur_ear,
                 fill_col,
                 rim_col,
-                0,
-                0.0,
+                shell_tint,
+                shell_tint_str,
             );
 
             // Subtle 3-lobe ambient album mesh glow (controlled by Customize: show_album_glow & album_tint!)
@@ -2241,6 +2273,17 @@ impl NotchUi {
         if self.voice_listening || hw.voice_recording || be.dictate.active || be.voice.recording {
             return CompactVisual::Voice;
         }
+        // Clear AI state priority: Acting (active tool call) > Thinking (LLM generating)
+        let has_running_tool = self
+            .agent_steps
+            .iter()
+            .any(|s| s.state == AgentStepState::Running);
+        if has_running_tool {
+            return CompactVisual::Acting;
+        }
+        if self.ai_busy || self.active_run_id.is_some() {
+            return CompactVisual::Thinking;
+        }
         if self.native_otp.is_some() {
             return CompactVisual::Otp;
         }
@@ -2253,13 +2296,20 @@ impl NotchUi {
         if self.hud_slider_until.is_some() {
             return CompactVisual::HudSlider;
         }
+        // Single-focus priority stack: Active Call > Focus Timer > Music > Live Activity > Idle
         let music_live = hw.media.playing || be.media.playing;
-        if music_live || hw.call_active || timer_active {
-            return CompactVisual::LiveStrip {
-                music: music_live,
-                call: hw.call_active,
-                timer: timer_active,
+        if hw.call_active {
+            return CompactVisual::ActiveCall {
+                has_timer: timer_active,
             };
+        }
+        if timer_active {
+            return CompactVisual::Timer {
+                has_music: music_live,
+            };
+        }
+        if music_live {
+            return CompactVisual::Music;
         }
         if !be.live_activities.is_empty() {
             return CompactVisual::LiveActivity;
@@ -2919,33 +2969,38 @@ impl NotchUi {
 
         match visual {
             CompactVisual::Tucked | CompactVisual::PassiveBar => {}
-            // Tightened Idle / Ambient pill (compact desktop layout, zero dead camera gap)
+            // Calm Idle / Status pill: shows ONLY status + crisp tabular clock (surfaces muted/offline only when actionable!)
             CompactVisual::Ambient => {
-                let dot_col = if hw.net_online { COL_GREEN } else { COL_AMBER };
-                gfx.draw_circle(left + 15.0, cy, 3.2, al(dot_col), 0, 0.0);
-                let mic_col = if hw.mic_muted {
-                    COL_RED
-                } else if self.voice_listening {
-                    accent
+                let (dot_col, status_lbl) = if hw.mic_muted {
+                    (COL_RED, "Muted")
+                } else if !hw.net_online {
+                    (COL_AMBER, "Offline")
                 } else {
-                    COL_SECONDARY
+                    (COL_GREEN, "Ready")
                 };
-                gfx.draw_icon(
-                    if hw.mic_muted { Icon::MicOff } else { Icon::Mic },
-                    left + 31.0,
-                    cy,
-                    12.0,
-                    al(mic_col),
+                gfx.draw_circle(left + 15.0, cy, 3.2, al(dot_col), 0, 0.0);
+                gfx.draw_text(
+                    Rect::new(left + 24.0, 0.0, 62.0, h),
+                    status_lbl,
+                    theme_tokens::TYPE_CAPTION,
+                    500,
+                    al(if hw.mic_muted {
+                        theme_tokens::SEM_RED_TEXT
+                    } else if !hw.net_online {
+                        COL_AMBER
+                    } else {
+                        COL_SECONDARY
+                    }),
+                    AlignH::Left,
+                    AlignV::Center,
+                    0,
+                    0.0,
                 );
-
-                // Right side: crisp tabular clock + wifi icon
-                let wifi_col = if hw.net_online { COL_SECONDARY } else { COL_AMBER };
-                gfx.draw_icon(Icon::Wifi, right - 16.0, cy, 12.0, al(wifi_col));
                 if self.prefs.customization.show_ambient_clock {
                     gfx.draw_text(
-                        Rect::new(right - 80.0, 0.0, 53.0, h),
+                        Rect::new(right - 68.0, 0.0, 54.0, h),
                         &hw.time_short,
-                        12.0,
+                        theme_tokens::TYPE_BODY,
                         600,
                         al(COL_PRIMARY),
                         AlignH::Right,
@@ -2955,249 +3010,197 @@ impl NotchUi {
                     );
                 }
             }
-            // Composable Multi-Activity Dynamic Island: Music, Call, and Focus Timer coexist cleanly!
-            CompactVisual::LiveStrip { music, call, timer } => {
-                // Solo Focus Timer: tightened center gap + high-contrast glanceable countdown
-                if !music && !call && timer {
-                    gfx.draw_ring(
-                        left + 17.0,
-                        cy,
-                        6.8,
-                        2.2,
-                        timer_frac.max(0.08),
-                        al(rgba(255, 255, 255, 52)),
-                        al(COL_GREEN),
-                    );
-                    gfx.draw_text(
-                        Rect::new(left + 30.0, 0.0, 74.0, h),
-                        timer_fmt,
-                        13.0,
-                        700,
-                        al(rgba(56, 224, 102, 255)),
-                        AlignH::Left,
-                        AlignV::Center,
-                        FL_DISPLAY | FL_TABULAR,
-                        -0.02,
-                    );
-                    gfx.draw_text(
-                        Rect::new(right - 64.0, 0.0, 50.0, h),
-                        &hw.time_short,
-                        11.5,
-                        500,
-                        al(rgba(255, 255, 255, 192)),
-                        AlignH::Right,
-                        AlignV::Center,
-                        FL_DISPLAY | FL_TABULAR,
-                        -0.02,
-                    );
-                } else {
-                    // Allocate clean right-to-left segments with 1px hairline dividers between active modules
-                    let pad_x = 12.0;
-                    let mut seg_right = right - pad_x;
+            // Single-Focus Active Call Pill (+ quiet green timer indicator dot if focus timer also runs)
+            CompactVisual::ActiveCall { has_timer } => {
+                let dur_sec = self
+                    .call_started_at
+                    .map(|s| s.elapsed().as_secs_f32())
+                    .unwrap_or(0.0);
+                let dur_txt = fmt_mmss(dur_sec);
 
-                    // --- RIGHT WING: FOCUS TIMER MODULE (when combined with Music or Call) ---
-                    if timer {
-                        let tw = 74.0;
-                        let tx = seg_right - tw;
-                        gfx.draw_ring(
-                            tx + 12.0,
-                            cy,
-                            6.0,
-                            1.8,
-                            timer_frac.max(0.08),
-                            al(rgba(255, 255, 255, 36)),
-                            al(COL_GREEN),
-                        );
-                        gfx.draw_text(
-                            Rect::new(tx + 22.0, 0.0, tw - 22.0, h),
-                            timer_fmt,
-                            11.5,
-                            600,
-                            al(COL_GREEN),
-                            AlignH::Left,
-                            AlignV::Center,
-                            FL_DISPLAY | FL_TABULAR,
-                            -0.02,
-                        );
-                        seg_right = tx - 8.0;
-                        if music || call {
-                            gfx.draw_line(
-                                seg_right + 4.0,
-                                cy - 7.0,
-                                seg_right + 4.0,
-                                cy + 7.0,
-                                1.0,
-                                al(rgba(255, 255, 255, 40)),
-                            );
-                        }
-                    }
+                gfx.draw_icon(Icon::Phone, left + 16.0, cy, 11.5, al(COL_GREEN));
+                gfx.draw_text(
+                    Rect::new(left + 27.0, 0.0, 48.0, h),
+                    &dur_txt,
+                    theme_tokens::TYPE_BODY,
+                    600,
+                    al(COL_GREEN),
+                    AlignH::Left,
+                    AlignV::Center,
+                    FL_DISPLAY | FL_TABULAR,
+                    -0.02,
+                );
 
-                    // --- CALL MODULE (solo OR paired beside Music / Timer) ---
-                    if call {
-                        let cw = if !music {
-                            (seg_right - (left + pad_x)).max(120.0)
-                        } else if self.hovering_pill {
-                            148.0
+                let bars_r = right - 12.0;
+                gfx.draw_waveform(
+                    Rect::new(bars_r - 36.0, cy - 6.5, 16.0, 13.0),
+                    &self.call_bars[0..3],
+                    al(if hw.mic_muted { COL_MUTED } else { COL_GREEN }),
+                    al(if hw.mic_muted { COL_MUTED } else { COL_GREEN }),
+                );
+                gfx.draw_waveform(
+                    Rect::new(bars_r - 17.0, cy - 6.5, 16.0, 13.0),
+                    &self.call_bars[3..6],
+                    al(COL_AMBER),
+                    al(COL_AMBER),
+                );
+
+                if self.hovering_pill {
+                    let mb = Rect::new(bars_r - 60.0, cy - 9.5, 19.0, 19.0);
+                    let mhv = mb.contains(mx, my);
+                    gfx.draw_circle(
+                        mb.x + 9.5,
+                        mb.y + 9.5,
+                        9.5,
+                        al(if hw.mic_muted {
+                            with_alpha(COL_RED, 0.24)
+                        } else if mhv {
+                            rgba(255, 255, 255, 48)
                         } else {
-                            126.0
-                        };
-                        let cx_left = seg_right - cw;
-                        let dur_sec = self
-                            .call_started_at
-                            .map(|s| s.elapsed().as_secs_f32())
-                            .unwrap_or(0.0);
-                        let dur_txt = fmt_mmss(dur_sec);
-
-                        gfx.draw_icon(Icon::Phone, cx_left + 7.0, cy, 11.5, al(COL_GREEN));
-                        gfx.draw_text(
-                            Rect::new(cx_left + 17.0, 0.0, 48.0, h),
-                            &dur_txt,
-                            11.5,
-                            600,
-                            al(COL_GREEN),
-                            AlignH::Left,
-                            AlignV::Center,
-                            FL_DISPLAY | FL_TABULAR,
-                            -0.02,
-                        );
-
-                        // Dual-Voice Bars: 3 Green (your mic) + 3 Amber (caller)
-                        let bars_r = seg_right;
-                        gfx.draw_waveform(
-                            Rect::new(bars_r - 36.0, cy - 6.5, 16.0, 13.0),
-                            &self.call_bars[0..3],
-                            al(if hw.mic_muted { COL_MUTED } else { COL_GREEN }),
-                            al(if hw.mic_muted { COL_MUTED } else { COL_GREEN }),
-                        );
-                        gfx.draw_waveform(
-                            Rect::new(bars_r - 17.0, cy - 6.5, 16.0, 13.0),
-                            &self.call_bars[3..6],
-                            al(COL_AMBER),
-                            al(COL_AMBER),
-                        );
-
-                        // Hover quick Mic Mute button right beside the bars
-                        if self.hovering_pill && cw >= 138.0 {
-                            let mb = Rect::new(bars_r - 60.0, cy - 9.5, 19.0, 19.0);
-                            let mhv = mb.contains(mx, my);
-                            gfx.draw_circle(
-                                mb.x + 9.5,
-                                mb.y + 9.5,
-                                9.5,
-                                al(if hw.mic_muted {
-                                    with_alpha(COL_RED, 0.24)
-                                } else if mhv {
-                                    rgba(255, 255, 255, 48)
-                                } else {
-                                    rgba(255, 255, 255, 24)
-                                }),
-                                0,
-                                0.0,
-                            );
-                            gfx.draw_icon(
-                                if hw.mic_muted { Icon::MicOff } else { Icon::Mic },
-                                mb.x + 9.5,
-                                mb.y + 9.5,
-                                9.5,
-                                al(if hw.mic_muted { COL_RED } else { COL_PRIMARY }),
-                            );
-                            self.hits.push(HitZone { rect: mb, kind: HitKind::ToggleMuteVoice });
-                        }
-
-                        seg_right = cx_left - 8.0;
-                        if music {
-                            gfx.draw_line(
-                                seg_right + 4.0,
-                                cy - 7.0,
-                                seg_right + 4.0,
-                                cy + 7.0,
-                                1.0,
-                                al(rgba(255, 255, 255, 40)),
-                            );
-                        }
-                    }
-
-                    // --- LEFT WING: MUSIC MODULE (Album Cover + Track/Controls + Progress + 6-Bar Album FFT) ---
-                    if music {
-                        let mx_left = left + pad_x;
-                        let mw = (seg_right - mx_left).max(110.0);
-
-                        let art_r = Rect::new(mx_left, cy - 9.0, 18.0, 18.0);
-                        if !gfx.draw_album_art(art_r, 5.0, a) {
-                            gfx.draw_rounded_rect(
-                                art_r,
-                                5.0,
-                                al(rgba(28, 28, 34, 255)),
-                                al(rgba(255, 255, 255, 26)),
-                                1.0,
-                            );
-                            gfx.draw_icon(Icon::MusicNote, art_r.x + 9.0, art_r.y + 9.0, 9.5, al(COL_SECONDARY));
-                        }
-
-                        let c1 = if self.has_alb_palette { self.alb_c1 } else { accent };
-                        let c2 = if self.has_alb_palette { self.alb_c2 } else { COL_CYAN };
-                        let vis_w = 33.0;
-                        gfx.draw_waveform(
-                            Rect::new(seg_right - vis_w, cy - 7.25, vis_w, 14.5),
-                            &self.vis_bars[..6],
-                            al(c1),
-                            al(c2),
-                        );
-
-                        let mid_x = mx_left + 24.0;
-                        let mid_w = (mw - 24.0 - vis_w - 8.0).max(40.0);
-                        if self.hovering_pill {
-                            let bsz = 20.0;
-                            let gap = 6.0;
-                            let gx = mid_x + (mid_w - (bsz * 3.0 + gap * 2.0)) * 0.5;
-                            let btns = [
-                                (Icon::Prev, "prev_track"),
-                                (if hw.media.playing { Icon::Pause } else { Icon::Play }, "play_pause"),
-                                (Icon::Next, "next_track"),
-                            ];
-                            for (i, (ico, cmd)) in btns.iter().enumerate() {
-                                let br = Rect::new(gx + i as f32 * (bsz + gap), cy - 10.0, bsz, 18.0);
-                                if br.contains(mx, my) {
-                                    gfx.draw_rounded_rect(br, 6.0, al(rgba(255, 255, 255, 34)), 0, 0.0);
-                                }
-                                gfx.draw_icon(*ico, br.x + br.w * 0.5, br.y + br.h * 0.5, 10.5, al(COL_PRIMARY));
-                                self.hits.push(HitZone { rect: br, kind: HitKind::MediaAction(cmd) });
-                            }
-                        } else {
-                            let title = if !hw.media.song.is_empty() {
-                                hw.media.song.as_str()
-                            } else if !be.media.song.is_empty() {
-                                be.media.song.as_str()
-                            } else {
-                                "Now Playing"
-                            };
-                            gfx.draw_text(
-                                Rect::new(mid_x, 2.0, mid_w, h - 8.0),
-                                title,
-                                11.0,
-                                500,
-                                al(COL_PRIMARY),
-                                AlignH::Center,
-                                AlignV::Center,
-                                0,
-                                0.0,
-                            );
-                        }
-
-                        gfx.draw_capsule_bar(
-                            Rect::new(mid_x + 2.0, h - 4.5, mid_w - 4.0, 2.0),
-                            self.seek_display_pct.clamp(0.0, 1.0),
-                            al(rgba(255, 255, 255, 30)),
-                            al(c1),
-                            false,
-                        );
-                    }
+                            rgba(255, 255, 255, 24)
+                        }),
+                        0,
+                        0.0,
+                    );
+                    gfx.draw_icon(
+                        if hw.mic_muted { Icon::MicOff } else { Icon::Mic },
+                        mb.x + 9.5,
+                        mb.y + 9.5,
+                        9.5,
+                        al(if hw.mic_muted { COL_RED } else { COL_PRIMARY }),
+                    );
+                    self.hits.push(HitZone { rect: mb, kind: HitKind::ToggleMuteVoice });
+                } else if has_timer {
+                    // Quiet secondary indicator dot for active background focus timer
+                    gfx.draw_circle(bars_r - 45.0, cy, 3.0, al(COL_GREEN), 0, 0.0);
                 }
             }
-            // Hands-free / Voice Listening pill (exact music-notch size, clean blue mic icon + Listening)
+            // Single-Focus Timer Pill (+ quiet music badge when music plays in background)
+            CompactVisual::Timer { has_music } => {
+                gfx.draw_ring(
+                    left + 17.0,
+                    cy,
+                    6.8,
+                    2.2,
+                    timer_frac.max(0.08),
+                    al(rgba(255, 255, 255, 52)),
+                    al(COL_GREEN),
+                );
+                gfx.draw_text(
+                    Rect::new(left + 30.0, 0.0, 74.0, h),
+                    timer_fmt,
+                    13.0,
+                    700,
+                    al(rgba(56, 224, 102, 255)),
+                    AlignH::Left,
+                    AlignV::Center,
+                    FL_DISPLAY | FL_TABULAR,
+                    -0.02,
+                );
+                if has_music {
+                    // Subtle secondary background-music badge beside clock
+                    let mc1 = if self.has_alb_palette { self.alb_c1 } else { accent };
+                    let mc2 = if self.has_alb_palette { self.alb_c2 } else { COL_CYAN };
+                    gfx.draw_waveform(
+                        Rect::new(right - 74.0, cy - 5.5, 16.0, 11.0),
+                        &self.vis_bars[0..3],
+                        al(mc1),
+                        al(mc2),
+                    );
+                }
+                gfx.draw_text(
+                    Rect::new(right - 56.0, 0.0, 44.0, h),
+                    &hw.time_short,
+                    theme_tokens::TYPE_CAPTION,
+                    500,
+                    al(COL_SECONDARY),
+                    AlignH::Right,
+                    AlignV::Center,
+                    FL_DISPLAY | FL_TABULAR,
+                    -0.02,
+                );
+            }
+            // Single-Focus Music Pill (Album Art + Track / Hover Controls + Seek Bar + 6-Bar FFT)
+            CompactVisual::Music => {
+                let mx_left = left + 12.0;
+                let seg_right = right - 12.0;
+                let mw = (seg_right - mx_left).max(110.0);
+
+                let art_r = Rect::new(mx_left, cy - 9.0, 18.0, 18.0);
+                if !gfx.draw_album_art(art_r, 5.0, a) {
+                    gfx.draw_rounded_rect(
+                        art_r,
+                        5.0,
+                        al(rgba(28, 28, 34, 255)),
+                        al(rgba(255, 255, 255, 26)),
+                        1.0,
+                    );
+                    gfx.draw_icon(Icon::MusicNote, art_r.x + 9.0, art_r.y + 9.0, 9.5, al(COL_SECONDARY));
+                }
+
+                let c1 = if self.has_alb_palette { self.alb_c1 } else { accent };
+                let c2 = if self.has_alb_palette { self.alb_c2 } else { COL_CYAN };
+                let vis_w = 33.0;
+                gfx.draw_waveform(
+                    Rect::new(seg_right - vis_w, cy - 7.25, vis_w, 14.5),
+                    &self.vis_bars[..6],
+                    al(c1),
+                    al(c2),
+                );
+
+                let mid_x = mx_left + 24.0;
+                let mid_w = (mw - 24.0 - vis_w - 8.0).max(40.0);
+                if self.hovering_pill {
+                    let bsz = 20.0;
+                    let gap = 6.0;
+                    let gx = mid_x + (mid_w - (bsz * 3.0 + gap * 2.0)) * 0.5;
+                    let btns = [
+                        (Icon::Prev, "prev_track"),
+                        (if hw.media.playing { Icon::Pause } else { Icon::Play }, "play_pause"),
+                        (Icon::Next, "next_track"),
+                    ];
+                    for (i, (ico, cmd)) in btns.iter().enumerate() {
+                        let br = Rect::new(gx + i as f32 * (bsz + gap), cy - 10.0, bsz, 18.0);
+                        if br.contains(mx, my) {
+                            gfx.draw_rounded_rect(br, 6.0, al(rgba(255, 255, 255, 34)), 0, 0.0);
+                        }
+                        gfx.draw_icon(*ico, br.x + br.w * 0.5, br.y + br.h * 0.5, 10.5, al(COL_PRIMARY));
+                        self.hits.push(HitZone { rect: br, kind: HitKind::MediaAction(cmd) });
+                    }
+                } else {
+                    let title = if !hw.media.song.is_empty() {
+                        hw.media.song.as_str()
+                    } else if !be.media.song.is_empty() {
+                        be.media.song.as_str()
+                    } else {
+                        "Now Playing"
+                    };
+                    gfx.draw_text(
+                        Rect::new(mid_x, 2.0, mid_w, h - 8.0),
+                        title,
+                        theme_tokens::TYPE_BODY,
+                        500,
+                        al(COL_PRIMARY),
+                        AlignH::Center,
+                        AlignV::Center,
+                        0,
+                        0.0,
+                    );
+                }
+
+                gfx.draw_capsule_bar(
+                    Rect::new(mid_x + 2.0, h - 4.5, mid_w - 4.0, 2.0),
+                    self.seek_display_pct.clamp(0.0, 1.0),
+                    al(rgba(255, 255, 255, 30)),
+                    al(c1),
+                    false,
+                );
+            }
+            // Hands-free / Voice Listening pill (subtle Blue rim glow + pulsing mic icon + compact wave)
             CompactVisual::Voice => {
+                let anim_on = hw.windows_animations && !self.prefs.customization.reduced_motion;
                 let icon_cx = left + 20.0;
-                let pulse = 1.0 + 0.08 * (t_sec * 4.5).sin();
+                let pulse = if anim_on { 1.0 + 0.08 * (t_sec * 4.5).sin() } else { 1.0 };
                 gfx.draw_circle(
                     icon_cx,
                     cy,
@@ -3214,15 +3217,98 @@ impl NotchUi {
                     "Listening..."
                 };
                 gfx.draw_text(
-                    Rect::new(left + 38.0, 0.0, (w - 56.0).max(80.0), h),
+                    Rect::new(left + 38.0, 0.0, (w - 86.0).max(80.0), h),
                     txt,
-                    12.5,
+                    theme_tokens::TYPE_LABEL,
                     600,
                     al(COL_PRIMARY),
                     AlignH::Left,
                     AlignV::Center,
                     FL_DISPLAY,
                     -0.015,
+                );
+                let wave = if anim_on {
+                    &self.voice_bars[0..4]
+                } else {
+                    &[0.45f32, 0.72, 0.56, 0.38][..]
+                };
+                gfx.draw_waveform(
+                    Rect::new(right - 36.0, cy - 6.0, 22.0, 12.0),
+                    wave,
+                    al(COL_BLUE),
+                    al(COL_CYAN),
+                );
+            }
+            // AI Thinking pill (subtle Indigo rim glow + orbiting ring + "Thinking..." + AI badge)
+            CompactVisual::Thinking => {
+                let anim_on = hw.windows_animations && !self.prefs.customization.reduced_motion;
+                let icon_cx = left + 20.0;
+                gfx.draw_circle(icon_cx, cy, 9.5, al(with_alpha(COL_VIOLET, 0.20)), 0, 0.0);
+                let pct = if anim_on { 0.35 + 0.45 * (t_sec * 1.4).sin().abs() } else { 0.65 };
+                gfx.draw_ring(icon_cx, cy, 5.5, 1.8, pct, al(rgba(255, 255, 255, 32)), al(COL_VIOLET));
+
+                gfx.draw_text(
+                    Rect::new(left + 38.0, 0.0, (w - 84.0).max(80.0), h),
+                    "Thinking...",
+                    theme_tokens::TYPE_LABEL,
+                    600,
+                    al(COL_PRIMARY),
+                    AlignH::Left,
+                    AlignV::Center,
+                    FL_DISPLAY,
+                    -0.015,
+                );
+                theme_tokens::draw_badge(
+                    gfx,
+                    Rect::new(right - 40.0, cy - 8.5, 28.0, 17.0),
+                    "AI",
+                    Some(COL_VIOLET),
+                    false,
+                    a,
+                );
+            }
+            // AI Acting / Tool Running pill (subtle Emerald rim glow + Spark icon + active tool label + count)
+            CompactVisual::Acting => {
+                let icon_cx = left + 20.0;
+                gfx.draw_circle(icon_cx, cy, 9.5, al(with_alpha(COL_GREEN, 0.20)), 0, 0.0);
+                gfx.draw_icon(Icon::Spark4, icon_cx, cy, 10.5, al(COL_GREEN));
+
+                let active_lbl = self
+                    .agent_steps
+                    .iter()
+                    .rev()
+                    .find(|s| s.state == AgentStepState::Running)
+                    .map(|s| s.label.as_str())
+                    .unwrap_or("Working...");
+                let done_cnt = self
+                    .agent_steps
+                    .iter()
+                    .filter(|s| s.state == AgentStepState::Done)
+                    .count()
+                    + 1;
+                let tot_cnt = self.agent_steps.len().max(1);
+
+                gfx.draw_text(
+                    Rect::new(left + 38.0, 0.0, (w - 88.0).max(90.0), h),
+                    active_lbl,
+                    theme_tokens::TYPE_LABEL,
+                    600,
+                    al(COL_PRIMARY),
+                    AlignH::Left,
+                    AlignV::Center,
+                    FL_DISPLAY,
+                    -0.015,
+                );
+                gfx.draw_text(
+                    Rect::new(right - 44.0, 0.0, 32.0, h),
+                    &format!("{done_cnt}/{tot_cnt}"),
+                    theme_tokens::TYPE_MICRO,
+                    600,
+                    al(COL_SECONDARY),
+                    AlignH::Right,
+                    AlignV::Center,
+                    FL_DISPLAY | FL_TABULAR,
+                    0.0,
                 );
             }
             // Animated green tickmark completion pill
