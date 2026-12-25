@@ -1005,8 +1005,9 @@ fn main() {
     let mut last_cover_seq: u64 = 0;
     let mut last_gsmtc_cover_seq: u64 = 0;
     let mut prev_lbtn = false;
-    let mut prev_hk: [bool; 7] = [false; 7];
-    let mut prev_hold_dict = false;
+    let mut prev_hk: [bool; 9] = [false; 9];
+    let mut prev_hold_ask = false;
+    let mut prev_voice_rec = false;
     let mut pre_duck_vol: Option<f32> = None;
     let mut prev_hk_esc = false;
     let mut prev_fg: isize = 0;
@@ -1198,6 +1199,7 @@ fn main() {
         // Drain Native VoiceOS Whisper outcomes
         if let Some(out) = voice_engine.pop_outcome() {
             ui.voice_listening = false;
+            ui.voice_is_dictating = false;
             if let Some(vol) = pre_duck_vol.take() {
                 let _ = audio_tx.send(AudioCmd::SetVolume(vol));
             }
@@ -1376,21 +1378,31 @@ fn main() {
                 hotkey_pressed(&kb.dropzone, ctrl, alt, shift),
                 hotkey_pressed(&kb.quick_memo, ctrl, alt, shift),
                 hotkey_pressed(&kb.mute_voice, ctrl, alt, shift),
+                hotkey_pressed(&kb.dictate_toggle, ctrl, alt, shift),
+                hotkey_pressed(&kb.repaste, ctrl, alt, shift),
             ];
             if checks[0] && !prev_hk[0] { ui.toggle_hud(); }
+            // Ask J.A.R.V.I.S. hotkey (default Ctrl+Alt+Space) -> same sleek compact Listening pill as Dictate / Wake Word!
             if checks[1] && !prev_hk[1] {
-                ui.open_orb();
-                if ui.prefs.general.duck_audio && pre_duck_vol.is_none() {
-                    pre_duck_vol = Some(hw_snap.master_vol);
-                    let _ = audio_tx.send(AudioCmd::SetVolume((hw_snap.master_vol * 0.25).min(0.22)));
-                }
-                voice_engine.start_recording(ui.prefs.general.groq_key.clone(), ui.voice_polish_style, false);
-                bridge.post_async("/voice-toggle", "{}".to_string());
-                if ui.prefs.customization.sound_effects {
-                    play_wav_async(&cache_wav("ping.wav"));
+                if voice_engine.is_recording() {
+                    ui.voice_listening = false;
+                    ui.voice_is_dictating = false;
+                    voice_engine.stop_recording();
+                } else {
+                    ui.start_compact_wake_listening();
+                    ui.speak_next_reply = ui.prefs.general.speak_reply;
+                    if ui.prefs.general.duck_audio && pre_duck_vol.is_none() {
+                        pre_duck_vol = Some(hw_snap.master_vol);
+                        let _ = audio_tx.send(AudioCmd::SetVolume((hw_snap.master_vol * 0.25).min(0.22)));
+                    }
+                    voice_engine.start_vad_recording(ui.prefs.general.groq_key.clone(), ui.voice_polish_style);
+                    bridge.post_async("/voice-toggle", "{}".to_string());
+                    if ui.prefs.customization.sound_effects {
+                        play_wav_async(&cache_wav("ping.wav"));
+                    }
                 }
             }
-            // Hold-to-Dictate Key (Right Alt / Right Ctrl / Caps Lock / F8)
+            // Hold-to-Ask J.A.R.V.I.S. Key (default Right Alt / Right Ctrl / Caps Lock / F8) -> Compact Notch Pill!
             let hold_vk: Option<u16> = match ui.prefs.keybinds.dictate_hold {
                 prefs::HoldKey::RightAlt => Some(0xA5),
                 prefs::HoldKey::RightCtrl => Some(0xA3),
@@ -1399,16 +1411,22 @@ fn main() {
                 prefs::HoldKey::Disabled => None,
             };
             let hold_now = hold_vk.map(key_down).unwrap_or(false);
-            if hold_now && !prev_hold_dict && !voice_engine.is_recording() {
+            if hold_now && !prev_hold_ask && !voice_engine.is_recording() {
+                ui.start_compact_wake_listening();
+                ui.speak_next_reply = ui.prefs.general.speak_reply;
                 if ui.prefs.general.duck_audio && pre_duck_vol.is_none() {
                     pre_duck_vol = Some(hw_snap.master_vol);
                     let _ = audio_tx.send(AudioCmd::SetVolume((hw_snap.master_vol * 0.25).min(0.22)));
                 }
-                voice_engine.start_recording(ui.prefs.general.groq_key.clone(), ui.voice_polish_style, true);
-            } else if !hold_now && prev_hold_dict && voice_engine.is_recording() {
+                voice_engine.start_recording(ui.prefs.general.groq_key.clone(), ui.voice_polish_style, false);
+                if ui.prefs.customization.sound_effects {
+                    play_wav_async(&cache_wav("ping.wav"));
+                }
+            } else if !hold_now && prev_hold_ask && voice_engine.is_recording() {
+                ui.voice_listening = false;
                 voice_engine.stop_recording();
             }
-            prev_hold_dict = hold_now;
+            prev_hold_ask = hold_now;
             if checks[2] && !prev_hk[2] {
                 ui.open_spotlight();
                 apply_overlay_styles(hwnd, false, true);
@@ -1424,12 +1442,48 @@ fn main() {
             if checks[6] && !prev_hk[6] {
                 let _ = audio_tx.send(AudioCmd::ToggleMicMute);
             }
+            // VoiceOS Dictation toggle (default Ctrl+Shift+D) -> compact dictation pill
+            if checks[7] && !prev_hk[7] {
+                if voice_engine.is_recording() {
+                    ui.voice_listening = false;
+                    ui.voice_is_dictating = false;
+                    voice_engine.stop_recording();
+                } else {
+                    ui.start_compact_dictate();
+                    if ui.prefs.general.duck_audio && pre_duck_vol.is_none() {
+                        pre_duck_vol = Some(hw_snap.master_vol);
+                        let _ = audio_tx.send(AudioCmd::SetVolume((hw_snap.master_vol * 0.25).min(0.22)));
+                    }
+                    voice_engine.start_recording(ui.prefs.general.groq_key.clone(), ui.voice_polish_style, true);
+                    if ui.prefs.customization.sound_effects {
+                        play_wav_async(&cache_wav("ping.wav"));
+                    }
+                }
+            }
+            // Re-Paste Last Transcript (default Alt+Shift+Z)
+            if checks[8] && !prev_hk[8] {
+                if let Some(last) = ui.voice_history.first().cloned() {
+                    set_clipboard_text(&last);
+                    native_voice::inject_ctrl_v();
+                    ui.push_toast("Re-Pasted", last, rgba(48, 209, 88, 255), 2);
+                }
+            }
             prev_hk = checks;
         }
 
-        let hk_esc = key_down(VK_ESCAPE) && (ui.is_expanded() || ui.recording_kb.is_some());
+        let hk_esc = key_down(VK_ESCAPE)
+            && (ui.is_expanded() || ui.recording_kb.is_some() || voice_engine.is_recording());
         if hk_esc && !prev_hk_esc {
-            ui.handle_esc();
+            if voice_engine.is_recording() {
+                voice_engine.cancel_recording();
+                ui.voice_listening = false;
+                ui.voice_is_dictating = false;
+                if let Some(vol) = pre_duck_vol.take() {
+                    let _ = audio_tx.send(AudioCmd::SetVolume(vol));
+                }
+            } else {
+                ui.handle_esc();
+            }
         }
         prev_hk_esc = hk_esc;
 
@@ -1632,7 +1686,20 @@ fn main() {
         hw_frame.media = media_watcher.snapshot();
         lyrics_watcher.update_track(&hw_frame.media.song, &hw_frame.media.artist);
         hw_frame.lyrics = lyrics_watcher.snapshot();
-        hw_frame.voice_recording = voice_engine.is_recording();
+        let voice_rec_now = voice_engine.is_recording();
+        let voice_trans_now = voice_engine.is_transcribing();
+        // If recording stopped without transcribing (e.g. <0.1s tap or Esc cancel), clean up pill & volume immediately
+        if prev_voice_rec && !voice_rec_now && !voice_trans_now {
+            ui.voice_listening = false;
+            ui.voice_is_dictating = false;
+            if let Some(vol) = pre_duck_vol.take() {
+                let _ = audio_tx.send(AudioCmd::SetVolume(vol));
+            }
+        }
+        prev_voice_rec = voice_rec_now;
+
+        hw_frame.voice_recording = voice_rec_now;
+        hw_frame.voice_transcribing = voice_trans_now;
         hw_frame.mic_rms = voice_engine.live_mic_rms();
         if last_win_anims_poll.elapsed() >= Duration::from_secs(5) {
             cached_win_anims = windows_animations_enabled();
@@ -1755,6 +1822,16 @@ fn main() {
                     let _ = audio_tx.send(AudioCmd::SetVolume((hw_frame.master_vol * 0.25).min(0.22)));
                 }
                 voice_engine.start_recording(ui.prefs.general.groq_key.clone(), ui.voice_polish_style, is_dict);
+                if ui.prefs.customization.sound_effects {
+                    play_wav_async(&cache_wav("ping.wav"));
+                }
+            }
+            UiAction::StartVoiceVad => {
+                if ui.prefs.general.duck_audio && pre_duck_vol.is_none() {
+                    pre_duck_vol = Some(hw_frame.master_vol);
+                    let _ = audio_tx.send(AudioCmd::SetVolume((hw_frame.master_vol * 0.25).min(0.22)));
+                }
+                voice_engine.start_vad_recording(ui.prefs.general.groq_key.clone(), ui.voice_polish_style);
                 if ui.prefs.customization.sound_effects {
                     play_wav_async(&cache_wav("ping.wav"));
                 }

@@ -133,6 +133,7 @@ pub enum UiAction {
     OpenSendQr(String),
     OpenReceiveQr,
     StartVoiceRecord(bool),
+    StartVoiceVad,
     StopVoiceRecord,
     ActivityActionClick(String, String),
 }
@@ -224,6 +225,8 @@ pub(crate) enum HitKind {
     // VoiceOS Studio
     VoiceTab(usize),
     ToggleVoiceOrb,
+    StartCompactAsk,
+    ToggleDictate,
     SetPolishStyle(usize),
     ToggleVoiceChip(usize),
     ClearVoiceHistory,
@@ -275,6 +278,7 @@ pub struct HardwareSnapshot {
     pub media: GsmtcSnapshot,
     pub lyrics: SyncedLyrics,
     pub voice_recording: bool,
+    pub voice_transcribing: bool,
     pub dnd_active: bool,
     pub activities: ActivitiesSnapshot,
 }
@@ -378,6 +382,7 @@ pub struct NotchUi {
 
     // VoiceOS state
     pub voice_listening: bool,
+    pub voice_is_dictating: bool,
     pub voice_polish_style: usize, // 0=Raw, 1=Light, 2=Pro, 3=Code
     pub voice_history: Vec<String>,
     pub voice_status_text: String,
@@ -529,6 +534,7 @@ impl NotchUi {
             memo_saved_until: None,
             settings_saved_until: None,
             voice_listening: false,
+            voice_is_dictating: false,
             voice_polish_style: 1,
             voice_history: Vec::new(),
             voice_status_text: "Click orb or press Ctrl+Alt+Space".into(),
@@ -644,11 +650,22 @@ impl NotchUi {
         self.recording_kb = None;
     }
 
-    /// Hands-free wake-word reveal: compact pill matching the music notch size with blue icon + Listening.
+    /// Compact notch listening pill for Ask J.A.R.V.I.S. (wake word, Hold Right Alt, HUD CTA, Ctrl+Alt+Space).
     pub fn start_compact_wake_listening(&mut self) {
         self.mode = PanelMode::Compact;
         self.voice_listening = true;
+        self.voice_is_dictating = false;
         self.voice_status_text = "Listening...".into();
+        self.user_minimized = false;
+        self.recording_kb = None;
+    }
+
+    /// Compact notch listening pill for VoiceOS Dictation (Ctrl+Shift+D).
+    pub fn start_compact_dictate(&mut self) {
+        self.mode = PanelMode::Compact;
+        self.voice_listening = true;
+        self.voice_is_dictating = true;
+        self.voice_status_text = "Dictating...".into();
         self.user_minimized = false;
         self.recording_kb = None;
     }
@@ -1180,7 +1197,11 @@ impl NotchUi {
             || self.lyrics_scroll_px.is_animating()
             || self.timer_wheel_spr.iter().any(|s| s.is_animating());
         let media_playing = hw.media.playing || be.media.playing;
-        let voice_live = self.voice_listening || hw.voice_recording || be.dictate.active || be.voice.recording;
+        let voice_live = self.voice_listening
+            || hw.voice_recording
+            || hw.voice_transcribing
+            || be.dictate.active
+            || be.voice.recording;
         let anim_on = hw.windows_animations && !self.prefs.customization.reduced_motion;
         let orb_visible = self.mode == PanelMode::Voice && self.voice_tab == 1;
         let orb_animating = if self.prefs.customization.orb_v2 {
@@ -1232,20 +1253,31 @@ impl NotchUi {
         let mut action = UiAction::None;
 
         // 1. Pull pending async AI reply
-        if let Ok(mut g) = self.ai_pending.lock() {
-            if let Some(reply) = g.take() {
-                self.ai_busy = false;
-                self.ai_status_note.clear();
-                if self.mode == PanelMode::Dropzone {
-                    self.drop_status = reply.chars().take(120).collect();
-                } else if self.mode == PanelMode::Voice {
+        let pending_reply = self.ai_pending.lock().ok().and_then(|mut g| g.take());
+        if let Some(reply) = pending_reply {
+            self.ai_busy = false;
+            self.ai_status_note.clear();
+            if self.mode == PanelMode::Dropzone {
+                self.drop_status = reply.chars().take(120).collect();
+            } else if self.mode == PanelMode::Voice {
+                self.voice_reply_text = reply.clone();
+                self.voice_status_text = "Reply ready".into();
+                self.voice_history.insert(0, reply);
+                self.voice_history.truncate(20);
+            } else {
+                if self.mode == PanelMode::Compact {
                     self.voice_reply_text = reply.clone();
                     self.voice_status_text = "Reply ready".into();
-                    self.voice_history.insert(0, reply);
-                    self.voice_history.truncate(20);
-                } else {
-                    self.chat_messages.push(ChatMessage { is_user: false, text: reply });
+                    let preview: String = reply
+                        .replace('\r', " ")
+                        .replace('\n', " ")
+                        .chars()
+                        .take(76)
+                        .collect();
+                    let acc = self.prefs.customization.accent_col();
+                    self.push_toast("J.A.R.V.I.S.", preview, acc, 5);
                 }
+                self.chat_messages.push(ChatMessage { is_user: false, text: reply });
             }
         }
 
@@ -1339,12 +1371,39 @@ impl NotchUi {
                         self.voice_history.insert(0, final_text);
                         self.voice_history.truncate(20);
                     } else if let Some(idx) = self.stream_chat_msg_idx.take() {
-                        if let Some(m) = self.chat_messages.get_mut(idx) {
+                        let shown_reply = if let Some(m) = self.chat_messages.get_mut(idx) {
                             if m.text.trim().is_empty() {
-                                m.text = final_text;
+                                m.text = final_text.clone();
                             }
+                            m.text.clone()
+                        } else {
+                            final_text.clone()
+                        };
+                        if self.mode == PanelMode::Compact && !shown_reply.trim().is_empty() {
+                            self.voice_reply_text = shown_reply.clone();
+                            self.voice_status_text = "Reply ready".into();
+                            let preview: String = shown_reply
+                                .replace('\r', " ")
+                                .replace('\n', " ")
+                                .chars()
+                                .take(76)
+                                .collect();
+                            let acc = self.prefs.customization.accent_col();
+                            self.push_toast("J.A.R.V.I.S.", preview, acc, 5);
                         }
                     } else {
+                        if self.mode == PanelMode::Compact && !final_text.trim().is_empty() {
+                            self.voice_reply_text = final_text.clone();
+                            self.voice_status_text = "Reply ready".into();
+                            let preview: String = final_text
+                                .replace('\r', " ")
+                                .replace('\n', " ")
+                                .chars()
+                                .take(76)
+                                .collect();
+                            let acc = self.prefs.customization.accent_col();
+                            self.push_toast("J.A.R.V.I.S.", preview, acc, 5);
+                        }
                         self.chat_messages.push(ChatMessage { is_user: false, text: final_text });
                     }
                 }
@@ -1959,7 +2018,7 @@ impl NotchUi {
         if right_clicked {
             if let Some(hit) = self.hits.iter().rev().find(|z| z.rect.contains(mx, my)).cloned() {
                 match hit.kind {
-                    HitKind::SwitchMode(PanelMode::Chat) => {
+                    HitKind::SwitchMode(PanelMode::Chat) | HitKind::StartCompactAsk => {
                         self.open_orb();
                     }
                     HitKind::SwitchMode(PanelMode::Tools) => {
@@ -2299,7 +2358,7 @@ impl NotchUi {
         if has_running_tool {
             return CompactVisual::Acting;
         }
-        if self.ai_busy || self.active_run_id.is_some() {
+        if self.ai_busy || self.active_run_id.is_some() || hw.voice_transcribing {
             return CompactVisual::Thinking;
         }
         if self.native_otp.is_some() {
@@ -2466,12 +2525,14 @@ impl NotchUi {
             }
             HitKind::ToggleMuteVoice => UiAction::ToggleMicMute,
             HitKind::ToggleOnlineVoice => {
-                self.voice_listening = !self.voice_listening;
-                bridge.post_async("/voice-toggle", "{}".into());
-                if self.voice_listening && self.prefs.customization.sound_effects {
-                    UiAction::PlayWav("ping.wav")
+                if self.voice_listening || hw.voice_recording {
+                    self.voice_listening = false;
+                    self.voice_is_dictating = false;
+                    UiAction::StopVoiceRecord
                 } else {
-                    UiAction::None
+                    self.start_compact_wake_listening();
+                    self.speak_next_reply = self.prefs.general.speak_reply;
+                    UiAction::StartVoiceVad
                 }
             }
             HitKind::StackPage(idx) => {
@@ -2803,6 +2864,7 @@ impl NotchUi {
             }
             HitKind::ToggleVoiceOrb => {
                 self.voice_listening = !self.voice_listening;
+                self.voice_is_dictating = false;
                 self.voice_status_text = if self.voice_listening {
                     "Listening... speak naturally".into()
                 } else {
@@ -2813,6 +2875,23 @@ impl NotchUi {
                     UiAction::StartVoiceRecord(false)
                 } else {
                     UiAction::StopVoiceRecord
+                }
+            }
+            HitKind::StartCompactAsk => {
+                self.start_compact_wake_listening();
+                self.speak_next_reply = self.prefs.general.speak_reply;
+                UiAction::StartVoiceVad
+            }
+            HitKind::ToggleDictate => {
+                if self.voice_listening || hw.voice_recording {
+                    self.voice_listening = false;
+                    self.voice_is_dictating = false;
+                    UiAction::StopVoiceRecord
+                } else {
+                    self.voice_listening = true;
+                    self.voice_is_dictating = true;
+                    self.voice_status_text = "Dictating...".into();
+                    UiAction::StartVoiceRecord(true)
                 }
             }
             HitKind::SetPolishStyle(idx) => {
@@ -3235,6 +3314,8 @@ impl NotchUi {
 
                 let txt = if !be.dictate.preview.is_empty() {
                     be.dictate.preview.as_str()
+                } else if self.voice_is_dictating {
+                    "Dictating..."
                 } else {
                     "Listening..."
                 };
@@ -3260,6 +3341,11 @@ impl NotchUi {
                     al(COL_BLUE),
                     al(COL_CYAN),
                 );
+                // Clicking the active Listening pill stops recording immediately and sends!
+                self.hits.push(HitZone {
+                    rect: Rect::new(left, 0.0, w, h),
+                    kind: HitKind::ToggleVoiceOrb,
+                });
             }
             // AI Thinking pill (subtle Indigo rim glow + orbiting ring + "Thinking..." + AI badge)
             CompactVisual::Thinking => {
@@ -3288,6 +3374,10 @@ impl NotchUi {
                     false,
                     a,
                 );
+                self.hits.push(HitZone {
+                    rect: Rect::new(left, 0.0, w, h),
+                    kind: HitKind::SwitchMode(PanelMode::Chat),
+                });
             }
             // AI Acting / Tool Running pill (subtle Emerald rim glow + Spark icon + active tool label + count)
             CompactVisual::Acting => {
@@ -3332,6 +3422,10 @@ impl NotchUi {
                     FL_DISPLAY | FL_TABULAR,
                     0.0,
                 );
+                self.hits.push(HitZone {
+                    rect: Rect::new(left, 0.0, w, h),
+                    kind: HitKind::SwitchMode(PanelMode::Chat),
+                });
             }
             // Animated green tickmark completion pill
             CompactVisual::VoiceDone => {
@@ -3538,6 +3632,12 @@ impl NotchUi {
                         0,
                         0.0,
                     );
+                    if t.title == "J.A.R.V.I.S." {
+                        self.hits.push(HitZone {
+                            rect: Rect::new(left, 0.0, w - 74.0, h),
+                            kind: HitKind::SwitchMode(PanelMode::Chat),
+                        });
+                    }
                     let dm = Rect::new(right - 68.0, cy - 13.0, 54.0, 26.0);
                     gfx.draw_rounded_rect(dm, 10.0, al(rgba(255, 255, 255, if dm.contains(mx, my) { 30 } else { 16 })), 0, 0.0);
                     gfx.draw_text(dm, "Dismiss", 10.5, 600, al(COL_PRIMARY), AlignH::Center, AlignV::Center, 0, 0.0);
@@ -3742,13 +3842,14 @@ impl NotchUi {
         if self.hud_more_open {
             let dr = Rect::new(left + pad, grid_y, w - pad * 2.0, 32.0);
             gfx.draw_elevated_card(dr, theme_tokens::RADIUS_MD, al(card_bg), al(top_hl));
-            let tools: [(Icon, &str, PanelMode); 4] = [
+            let tools: [(Icon, &str, PanelMode); 5] = [
                 (Icon::Spark4, "Quick Chat", PanelMode::Chat),
+                (Icon::Mic, "Voice Studio", PanelMode::Voice),
                 (Icon::DropFile, "AI Dropzone", PanelMode::Dropzone),
                 (Icon::Document, "File Shelf", PanelMode::Tools),
                 (Icon::Lyrics, "Synced Lyrics", PanelMode::Lyrics),
             ];
-            let tw = (dr.w - 16.0 - 18.0) / 4.0;
+            let tw = (dr.w - 16.0 - 24.0) / 5.0;
             for (i, (ico, lbl, pm)) in tools.into_iter().enumerate() {
                 let tr = Rect::new(dr.x + 8.0 + i as f32 * (tw + 6.0), dr.y + 3.0, tw, 26.0);
                 let hv = tr.contains(mx, my);
@@ -4439,7 +4540,7 @@ impl NotchUi {
         let memo_w = sec_avail * 0.36;
         let mute_w = sec_avail - screen_w - memo_w;
 
-        // #1 Solid Primary CTA: Ask J.A.R.V.I.S. (Voice Agent Orb)
+        // #1 Solid Primary CTA: Ask J.A.R.V.I.S. (Compact Notch Listening Pill — right-click for Voice Studio)
         let ask_r = Rect::new(left + pad, actions_y, ask_w, qa_h);
         theme_tokens::draw_button(
             gfx,
@@ -4454,7 +4555,7 @@ impl NotchUi {
         );
         self.hits.push(HitZone {
             rect: ask_r,
-            kind: if listening { HitKind::ToggleVoiceOrb } else { HitKind::SwitchMode(PanelMode::Voice) },
+            kind: if listening { HitKind::ToggleVoiceOrb } else { HitKind::StartCompactAsk },
         });
 
         // Secondary Tonal Actions: Ask Screen · Quick Memo · Mute

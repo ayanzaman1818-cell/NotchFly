@@ -741,11 +741,11 @@ impl NotchUi {
 
         let items: [(&str, &str, usize); 10] = [
             ("HUD Dashboard", "Expand or collapse main notch", 0),
-            ("Voice Cloud Orb", "Open hands-free Voice Agent", 1),
+            ("Ask J.A.R.V.I.S.", "Tap to ask via compact notch", 1),
             ("Spotlight Search", "Apps, math, currency & AI", 2),
-            ("Dictation Toggle", "Start / stop VoiceOS typing", 3),
-            ("Hold-to-Dictate Key", "Hold key to dictate or rewrite", 4),
-            ("Re-Paste Transcript", "Paste last VoiceOS dictation", 5),
+            ("VoiceOS Dictation", "Toggle in-place voice typing", 3),
+            ("Hold to Ask J.A.R.V.I.S.", "Hold key to talk to JARVIS", 4),
+            ("Re-Paste Transcript", "Paste last voice transcript", 5),
             ("Open Settings", "Jump directly to Settings", 6),
             ("AI Dropzone", "Open file drop & AI actions", 7),
             ("Quick Memo", "Open HUD inline memo bar", 8),

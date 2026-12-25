@@ -87,7 +87,9 @@ pub struct VoiceOutcome {
 
 pub struct NativeVoiceEngine {
     recording: Arc<AtomicBool>,
+    transcribing: Arc<AtomicBool>,
     stop_req: Arc<AtomicBool>,
+    cancel_req: Arc<AtomicBool>,
     live_rms: Arc<AtomicU32>,
     outcomes: Arc<Mutex<Vec<VoiceOutcome>>>,
     pub last_transcript: String,
@@ -97,7 +99,9 @@ impl NativeVoiceEngine {
     pub fn new() -> Self {
         Self {
             recording: Arc::new(AtomicBool::new(false)),
+            transcribing: Arc::new(AtomicBool::new(false)),
             stop_req: Arc::new(AtomicBool::new(false)),
+            cancel_req: Arc::new(AtomicBool::new(false)),
             live_rms: Arc::new(AtomicU32::new(0)),
             outcomes: Arc::new(Mutex::new(Vec::new())),
             last_transcript: String::new(),
@@ -108,6 +112,10 @@ impl NativeVoiceEngine {
         self.recording.load(Ordering::Relaxed)
     }
 
+    pub fn is_transcribing(&self) -> bool {
+        self.transcribing.load(Ordering::Relaxed)
+    }
+
     pub fn live_mic_rms(&self) -> f32 {
         f32::from_bits(self.live_rms.load(Ordering::Relaxed))
     }
@@ -116,7 +124,7 @@ impl NativeVoiceEngine {
         self.start_recording_inner(groq_key, polish_style, is_dictate, false);
     }
 
-    /// Hands-free wake-word command capture: auto-stops after you finish speaking (VAD).
+    /// Hands-free / tap Ask J.A.R.V.I.S. command capture: auto-stops after you finish speaking (VAD).
     pub fn start_vad_recording(&self, groq_key: String, polish_style: usize) {
         self.start_recording_inner(groq_key, polish_style, false, true);
     }
@@ -126,20 +134,27 @@ impl NativeVoiceEngine {
             return;
         }
         self.stop_req.store(false, Ordering::SeqCst);
+        self.cancel_req.store(false, Ordering::SeqCst);
 
         let rec = Arc::clone(&self.recording);
+        let trans = Arc::clone(&self.transcribing);
         let stop = Arc::clone(&self.stop_req);
+        let cancel = Arc::clone(&self.cancel_req);
         let live_rms = Arc::clone(&self.live_rms);
         let out_q = Arc::clone(&self.outcomes);
 
         thread::spawn(move || {
             let pcm = record_pcm_multi_mic(&stop, &live_rms, use_vad);
             live_rms.store(0.0f32.to_bits(), Ordering::Relaxed);
+
+            if cancel.load(Ordering::SeqCst) || pcm.len() < 3200 {
+                rec.store(false, Ordering::SeqCst);
+                return; // cancelled or < 0.1s tap, ignore
+            }
+            // Mark transcribing BEFORE clearing recording so the notch smoothly transitions Listening -> Thinking with zero flicker
+            trans.store(true, Ordering::SeqCst);
             rec.store(false, Ordering::SeqCst);
 
-            if pcm.len() < 3200 {
-                return; // < 0.1s tap, ignore
-            }
             let wav = build_wav_16k_mono(&pcm);
             let outcome = if groq_key.trim().is_empty() {
                 VoiceOutcome {
@@ -167,10 +182,16 @@ impl NativeVoiceEngine {
             if let Ok(mut g) = out_q.lock() {
                 g.push(outcome);
             }
+            trans.store(false, Ordering::SeqCst);
         });
     }
 
     pub fn stop_recording(&self) {
+        self.stop_req.store(true, Ordering::SeqCst);
+    }
+
+    pub fn cancel_recording(&self) {
+        self.cancel_req.store(true, Ordering::SeqCst);
         self.stop_req.store(true, Ordering::SeqCst);
     }
 

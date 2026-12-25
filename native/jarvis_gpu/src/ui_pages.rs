@@ -96,11 +96,15 @@ impl NotchUi {
                     0.0,
                 );
                 gfx.draw_icon(Icon::Mic, fab.x + 24.0, fab.y + 24.0, 18.0, al(COL_PRIMARY));
-                self.hits.push(HitZone { rect: fab, kind: HitKind::ToggleVoiceOrb });
+                self.hits.push(HitZone { rect: fab, kind: HitKind::ToggleDictate });
 
+                let dict_hint = format!(
+                    "Press {} or click mic to dictate",
+                    self.prefs.keybinds.dictate_toggle
+                );
                 gfx.draw_text(
                     Rect::new(hero.x + 74.0, hero.y + 18.0, hero.w - 178.0, 20.0),
-                    "Say \"Hey JARVIS\" or hold Right Alt",
+                    &dict_hint,
                     13.0,
                     600,
                     al(COL_PRIMARY),
@@ -109,9 +113,13 @@ impl NotchUi {
                     FL_DISPLAY,
                     -0.02,
                 );
+                let hold_sub = format!(
+                    "In-place voice typing · Hold {} to Ask J.A.R.V.I.S.",
+                    self.prefs.keybinds.dictate_hold.label()
+                );
                 gfx.draw_text(
                     Rect::new(hero.x + 74.0, hero.y + 42.0, hero.w - 178.0, 18.0),
-                    "Hands-free commands · In-place dictate & rewrite",
+                    &hold_sub,
                     11.0,
                     400,
                     al(COL_SECONDARY),
@@ -157,7 +165,12 @@ impl NotchUi {
                 let lcard = Rect::new(body.x, body.y + 146.0, body.w, body.h - 146.0);
                 gfx.draw_elevated_card(lcard, 16.0, al(card_bg), al(top_hl));
                 gfx.draw_text(Rect::new(lcard.x + 12.0, lcard.y + 10.0, 140.0, 16.0), "LAST TRANSCRIPT", 10.0, 600, al(COL_MUTED), AlignH::Left, AlignV::Center, 0, 0.06);
-                let last_txt = self.voice_history.first().map(|s| s.as_str()).unwrap_or("Hold Right Alt in any app to dictate or rewrite highlighted text.");
+                let fallback_hint = format!(
+                    "Press {} in any app to dictate. Hold {} to Ask J.A.R.V.I.S.",
+                    self.prefs.keybinds.dictate_toggle,
+                    self.prefs.keybinds.dictate_hold.label()
+                );
+                let last_txt = self.voice_history.first().map(|s| s.as_str()).unwrap_or(&fallback_hint);
                 gfx.draw_text(Rect::new(lcard.x + 12.0, lcard.y + 32.0, lcard.w - 24.0, lcard.h - 42.0), last_txt, 11.5, 400, al(COL_SECONDARY), AlignH::Left, AlignV::Top, 0, 0.0);
             }
             1 => {
