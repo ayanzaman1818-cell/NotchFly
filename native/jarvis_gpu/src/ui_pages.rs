@@ -16,7 +16,7 @@ use crate::ui::{
 };
 
 /// Strip raw markdown syntax (`**bold**`, `__italic__`, `` `code` ``, `### `) so GPU chat bubbles render clean prose.
-fn strip_chat_markdown(raw: &str) -> String {
+pub(crate) fn strip_chat_markdown(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for (idx, line) in raw.replace('\r', "").split('\n').enumerate() {
         if idx > 0 {
@@ -45,7 +45,7 @@ fn strip_chat_markdown(raw: &str) -> String {
 }
 
 /// Estimate wrapped visual line count respecting explicit newlines and word boundaries.
-fn estimate_wrapped_lines(text: &str, max_chars: usize) -> usize {
+pub(crate) fn estimate_wrapped_lines(text: &str, max_chars: usize) -> usize {
     let cap = max_chars.max(12);
     let mut total: usize = 0;
     for para in text.split('\n') {

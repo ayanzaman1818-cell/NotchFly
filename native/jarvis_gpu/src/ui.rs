@@ -94,6 +94,7 @@ pub(crate) enum CompactVisual {
     Voice,
     Thinking,
     Acting,
+    AiReply,
     VoiceDone,
     HudSlider,
     LockKey,
@@ -248,6 +249,7 @@ pub(crate) enum HitKind {
     // Compact interactive pills
     CopyOtp(String),
     ToastDismiss,
+    DismissCompactReply,
     IncomingAnswer,
     IncomingDecline,
     PluginActivityAction(String, String),
@@ -378,6 +380,8 @@ pub struct NotchUi {
     stream_chat_msg_idx: Option<usize>,
     pub ai_busy: bool,
     pub ai_status_note: String,
+    pub compact_reply_text: String,
+    pub compact_reply_until: Option<Instant>,
     pub memo_saved_until: Option<Instant>,
     pub settings_saved_until: Option<Instant>,
 
@@ -532,6 +536,8 @@ impl NotchUi {
             stream_chat_msg_idx: None,
             ai_busy: false,
             ai_status_note: String::new(),
+            compact_reply_text: String::new(),
+            compact_reply_until: None,
             memo_saved_until: None,
             settings_saved_until: None,
             voice_listening: false,
@@ -800,7 +806,24 @@ impl NotchUi {
         }
         if self.mode != PanelMode::Compact {
             self.collapse_to_compact();
+        } else if self.compact_reply_until.is_some() {
+            self.compact_reply_text.clear();
+            self.compact_reply_until = None;
         }
+    }
+
+    /// Morph the compact notch into a sleek inline text-box card showing J.A.R.V.I.S.'s words.
+    pub fn show_compact_reply(&mut self, reply: &str) {
+        let clean = crate::ui_pages::strip_chat_markdown(reply).trim().to_string();
+        if clean.is_empty() {
+            return;
+        }
+        let words = clean.split_whitespace().count() as u64;
+        let secs = (7 + words / 16).clamp(8, 15);
+        self.compact_reply_text = clean;
+        self.compact_reply_until = Some(Instant::now() + Duration::from_secs(secs));
+        self.local_toast = None;
+        self.user_minimized = false;
     }
 
     pub fn push_toast(&mut self, title: impl Into<String>, sub: impl Into<String>, accent: u32, secs: u64) {
@@ -1077,10 +1100,16 @@ impl NotchUi {
         audio: &CoreAudioEngine,
     ) {
         self.chat_messages.push(ChatMessage { is_user: true, text: prompt.clone() });
+        self.compact_reply_text.clear();
+        self.compact_reply_until = None;
         match try_execute_fast(&prompt, audio, hw.metrics, hw.battery) {
             FastCmdResult::Handled(reply) => {
+                if self.mode == PanelMode::Compact {
+                    self.show_compact_reply(&reply);
+                } else {
+                    self.done_anim_started = Some(Instant::now());
+                }
                 self.chat_messages.push(ChatMessage { is_user: false, text: reply });
-                self.done_anim_started = Some(Instant::now());
                 return;
             }
             FastCmdResult::StartTimer(secs, lbl) => {
@@ -1269,14 +1298,7 @@ impl NotchUi {
                 if self.mode == PanelMode::Compact {
                     self.voice_reply_text = reply.clone();
                     self.voice_status_text = "Reply ready".into();
-                    let preview: String = reply
-                        .replace('\r', " ")
-                        .replace('\n', " ")
-                        .chars()
-                        .take(76)
-                        .collect();
-                    let acc = self.prefs.customization.accent_col();
-                    self.push_toast("J.A.R.V.I.S.", preview, acc, 5);
+                    self.show_compact_reply(&reply);
                 }
                 self.chat_messages.push(ChatMessage { is_user: false, text: reply });
             }
@@ -1349,9 +1371,17 @@ impl NotchUi {
                     } else if let Some(idx) = self.stream_chat_msg_idx {
                         if let Some(m) = self.chat_messages.get_mut(idx) {
                             m.text.push_str(&text);
+                            if self.mode == PanelMode::Compact {
+                                self.compact_reply_text = crate::ui_pages::strip_chat_markdown(&m.text);
+                                self.compact_reply_until = Some(now + Duration::from_secs(10));
+                            }
                         }
                     } else {
                         self.stream_chat_msg_idx = Some(self.chat_messages.len());
+                        if self.mode == PanelMode::Compact {
+                            self.compact_reply_text = crate::ui_pages::strip_chat_markdown(&text);
+                            self.compact_reply_until = Some(now + Duration::from_secs(10));
+                        }
                         self.chat_messages.push(ChatMessage { is_user: false, text });
                     }
                 }
@@ -1383,27 +1413,13 @@ impl NotchUi {
                         if self.mode == PanelMode::Compact && !shown_reply.trim().is_empty() {
                             self.voice_reply_text = shown_reply.clone();
                             self.voice_status_text = "Reply ready".into();
-                            let preview: String = shown_reply
-                                .replace('\r', " ")
-                                .replace('\n', " ")
-                                .chars()
-                                .take(76)
-                                .collect();
-                            let acc = self.prefs.customization.accent_col();
-                            self.push_toast("J.A.R.V.I.S.", preview, acc, 5);
+                            self.show_compact_reply(&shown_reply);
                         }
                     } else {
                         if self.mode == PanelMode::Compact && !final_text.trim().is_empty() {
                             self.voice_reply_text = final_text.clone();
                             self.voice_status_text = "Reply ready".into();
-                            let preview: String = final_text
-                                .replace('\r', " ")
-                                .replace('\n', " ")
-                                .chars()
-                                .take(76)
-                                .collect();
-                            let acc = self.prefs.customization.accent_col();
-                            self.push_toast("J.A.R.V.I.S.", preview, acc, 5);
+                            self.show_compact_reply(&final_text);
                         }
                         self.chat_messages.push(ChatMessage { is_user: false, text: final_text });
                     }
@@ -1746,6 +1762,16 @@ impl NotchUi {
         if let Some(ref t) = self.local_toast {
             if now >= t.until { self.local_toast = None; }
         }
+        if let Some(u) = self.compact_reply_until {
+            if self.hovering_pill || self.ai_busy || self.active_run_id.is_some() {
+                if u < now + Duration::from_secs(2) {
+                    self.compact_reply_until = Some(now + Duration::from_secs(2));
+                }
+            } else if now >= u {
+                self.compact_reply_until = None;
+                self.compact_reply_text.clear();
+            }
+        }
         if let Some((_, _, u)) = self.native_otp {
             if now >= u { self.native_otp = None; }
         }
@@ -1833,6 +1859,13 @@ impl NotchUi {
                 CompactVisual::Acting => {
                     let vh = if self.hovering_pill { pill_h + 4.0 } else { pill_h.max(30.0) };
                     (276.0 * scale_w, vh)
+                }
+                CompactVisual::AiReply => {
+                    let rw = 468.0f32;
+                    let chars_per_line = ((rw - 48.0) / 6.5).floor().max(32.0) as usize;
+                    let lines = crate::ui_pages::estimate_wrapped_lines(&self.compact_reply_text, chars_per_line).clamp(1, 9);
+                    let rh = (64.0 + lines as f32 * 17.5).clamp(88.0, 224.0);
+                    (rw, rh)
                 }
                 CompactVisual::VoiceDone => (68.0, pill_h),
                 CompactVisual::HudSlider => (212.0 * scale_w, (pill_h - 2.0).max(26.0)),
@@ -2358,6 +2391,9 @@ impl NotchUi {
             .any(|s| s.state == AgentStepState::Running);
         if has_running_tool {
             return CompactVisual::Acting;
+        }
+        if self.compact_reply_until.is_some() && !self.compact_reply_text.trim().is_empty() {
+            return CompactVisual::AiReply;
         }
         if self.ai_busy || self.active_run_id.is_some() || hw.voice_transcribing {
             return CompactVisual::Thinking;
@@ -3014,6 +3050,11 @@ impl NotchUi {
                 self.local_toast = None;
                 UiAction::None
             }
+            HitKind::DismissCompactReply => {
+                self.compact_reply_text.clear();
+                self.compact_reply_until = None;
+                UiAction::None
+            }
             HitKind::IncomingAnswer => {
                 bridge.post_async("/incoming-call-action", serde_json::json!({ "action": "answer" }).to_string());
                 UiAction::None
@@ -3379,6 +3420,82 @@ impl NotchUi {
                     rect: Rect::new(left, 0.0, w, h),
                     kind: HitKind::SwitchMode(PanelMode::Chat),
                 });
+            }
+            // Morphed inline AI Reply text box (shows J.A.R.V.I.S.'s words directly in the notch — no notification toast!)
+            CompactVisual::AiReply => {
+                let card_bg = self.prefs.customization.card_col();
+                let top_hl = self.prefs.customization.top_highlight_col();
+                let hdr_y = 10.0;
+                gfx.draw_icon(Icon::Spark4, left + 20.0, hdr_y + 10.0, 11.5, al(accent));
+                gfx.draw_text(
+                    Rect::new(left + 32.0, hdr_y, 92.0, 20.0),
+                    "J.A.R.V.I.S.",
+                    12.0,
+                    600,
+                    al(COL_PRIMARY),
+                    AlignH::Left,
+                    AlignV::Center,
+                    FL_DISPLAY,
+                    -0.015,
+                );
+                if self.ai_busy || self.active_run_id.is_some() {
+                    let pulse = 0.55 + 0.45 * (t_sec * 5.0).sin().abs();
+                    gfx.draw_circle(left + 114.0, hdr_y + 10.0, 3.0, al(with_alpha(accent, pulse)), 0, 0.0);
+                }
+
+                // Quiet "Chat" pill + Close circle on top-right
+                let close_r = Rect::new(right - 32.0, hdr_y, 20.0, 20.0);
+                let chv = close_r.contains(mx, my);
+                gfx.draw_circle(
+                    close_r.x + 10.0,
+                    close_r.y + 10.0,
+                    10.0,
+                    al(rgba(255, 255, 255, if chv { 30 } else { 14 })),
+                    0,
+                    0.0,
+                );
+                gfx.draw_icon(Icon::Close, close_r.x + 10.0, close_r.y + 10.0, 8.0, al(if chv { COL_PRIMARY } else { COL_SECONDARY }));
+
+                let open_r = Rect::new(close_r.x - 54.0, hdr_y, 48.0, 20.0);
+                let ohv = open_r.contains(mx, my);
+                gfx.draw_rounded_rect(
+                    open_r,
+                    10.0,
+                    al(rgba(255, 255, 255, if ohv { 28 } else { 12 })),
+                    0,
+                    0.0,
+                );
+                gfx.draw_text(
+                    open_r,
+                    "Chat",
+                    10.5,
+                    600,
+                    al(if ohv { COL_PRIMARY } else { COL_SECONDARY }),
+                    AlignH::Center,
+                    AlignV::Center,
+                    0,
+                    0.0,
+                );
+
+                // Elevated inner text box showing J.A.R.V.I.S.'s wrapped words
+                let box_r = Rect::new(left + 12.0, 36.0, (w - 24.0).max(80.0), (h - 48.0).max(32.0));
+                gfx.draw_elevated_card(box_r, 12.0, al(card_bg), al(top_hl));
+                gfx.draw_text(
+                    Rect::new(box_r.x + 12.0, box_r.y + 9.0, (box_r.w - 24.0).max(60.0), (box_r.h - 16.0).max(20.0)),
+                    &self.compact_reply_text,
+                    12.0,
+                    400,
+                    al(COL_PRIMARY),
+                    AlignH::Left,
+                    AlignV::Top,
+                    FL_WRAP,
+                    0.0,
+                );
+
+                // Clicking text box or "Chat" opens full Chat; clicking X dismisses immediately
+                self.hits.push(HitZone { rect: box_r, kind: HitKind::SwitchMode(PanelMode::Chat) });
+                self.hits.push(HitZone { rect: open_r, kind: HitKind::SwitchMode(PanelMode::Chat) });
+                self.hits.push(HitZone { rect: close_r, kind: HitKind::DismissCompactReply });
             }
             // AI Acting / Tool Running pill (subtle Emerald rim glow + Spark icon + active tool label + count)
             CompactVisual::Acting => {

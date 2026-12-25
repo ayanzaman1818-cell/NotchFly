@@ -1472,7 +1472,10 @@ fn main() {
         }
 
         let hk_esc = key_down(VK_ESCAPE)
-            && (ui.is_expanded() || ui.recording_kb.is_some() || voice_engine.is_recording());
+            && (ui.is_expanded()
+                || ui.recording_kb.is_some()
+                || voice_engine.is_recording()
+                || ui.compact_reply_until.is_some());
         if hk_esc && !prev_hk_esc {
             if voice_engine.is_recording() {
                 voice_engine.cancel_recording();
