@@ -9,6 +9,7 @@ import logging
 import os
 import re
 import secrets
+import subprocess
 import time
 from typing import Any
 
@@ -658,6 +659,133 @@ async def see_screen(
         f"Current cursor: ({cx}, {cy})\n"
         "The live screenshot is attached to this turn. When calling desktop_click, pass coord_space='image' with pixel coords from this image (or coord_space='norm1000' for 0..1000 normalized coords), or multiply by scale for screen pixels."
     )
+
+
+# --- Native Windows UI Automation Tree (100% Local Eyes for Text-Only Models like Qwen3-4B) ---
+
+
+def _ui_tree_sync(
+    window_title: str = "",
+    query: str = "",
+    max_elements: int = 45,
+) -> str:
+    """Inspect interactive UI controls (buttons, inputs, tabs, links, menus) with exact (x, y) center coords via native Win32 UIA."""
+    if os.name != "nt":
+        return "desktop_ui_tree is only supported on Windows."
+
+    user32 = ctypes.windll.user32
+    hwnd = 0
+    win_label = ""
+    if window_title.strip():
+        info = _find_hwnd_by_title(window_title)
+        if not info:
+            return f"No open window matching '{window_title}' found."
+        hwnd, win_label, _ = info
+    else:
+        hwnd = int(user32.GetForegroundWindow() or 0)
+        win_label = _active_window_title()
+
+    if not hwnd:
+        return "No active window found to inspect."
+
+    limit = max(5, min(int(max_elements or 45), 80))
+    q_filter = (query or "").strip().lower().replace("'", "''")
+
+    ps_script = f"""
+$ErrorActionPreference = 'SilentlyContinue'
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+$root = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]{hwnd})
+if ($root -eq $null) {{ Write-Output 'ERR:NO_ROOT'; exit 0 }}
+$cond = New-Object System.Windows.Automation.OrCondition @(
+    (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button)),
+    (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Edit)),
+    (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Document)),
+    (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Hyperlink)),
+    (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::TabItem)),
+    (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::MenuItem)),
+    (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::CheckBox)),
+    (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::ComboBox)),
+    (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::ListItem))
+)
+$found = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond)
+$q = '{q_filter}'
+$out = New-Object System.Collections.Generic.List[string]
+foreach ($el in $found) {{
+    if ($out.Count -ge {limit}) {{ break }}
+    $cur = $el.Current
+    if ($cur.IsOffscreen) {{ continue }}
+    $r = $cur.BoundingRectangle
+    if ([double]::IsInfinity($r.X) -or [double]::IsNaN($r.X) -or $r.Width -lt 4 -or $r.Height -lt 4) {{ continue }}
+    $ctype = $cur.ControlType.ProgrammaticName.Replace('ControlType.', '')
+    $name = ($cur.Name -replace '[\\r\\n\\t]+', ' ').Trim()
+    if (-not $name -and $ctype -ne 'Edit' -and $ctype -ne 'Document') {{ continue }}
+    if ($q -and ($name.ToLower() -notlike "*$q*") -and ($ctype.ToLower() -notlike "*$q*")) {{ continue }}
+    if ($name.Length -gt 64) {{ $name = $name.Substring(0, 64) + '...' }}
+    $cx = [int][Math]::Round($r.X + $r.Width / 2.0)
+    $cy = [int][Math]::Round($r.Y + $r.Height / 2.0)
+    $label = if ($name) {{ $name }} else {{ '(unnamed input)' }}
+    $out.Add("$ctype | $label | ($cx, $cy)")
+}}
+$out -join "`n"
+"""
+    try:
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        proc = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", ps_script],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            creationflags=creationflags,
+        )
+        raw = (proc.stdout or "").strip()
+    except Exception as exc:
+        return f"UI inspection failed: {exc}. Call see_screen instead."
+
+    if not raw or raw == "ERR:NO_ROOT":
+        return (
+            f"Window '{win_label or 'Active'}' exposed no named UI Automation controls"
+            + (f" matching '{query}'" if query.strip() else "")
+            + ". Call see_screen for full visual inspection."
+        )
+
+    lines = [ln for ln in raw.splitlines() if ln.strip()]
+    header = f"Interactive UI controls in '{win_label or 'Active'}' ({len(lines)} shown — pass (x, y) directly to desktop_click with coord_space='screen'):"
+    note = ""
+    if len(lines) < 3 and not query.strip():
+        note = "\n(Few UIA controls exposed — call see_screen if the target button isn't listed.)"
+    return header + "\n" + "\n".join(lines) + note
+
+
+@tool(
+    "desktop_ui_tree",
+    "Read interactive UI controls (buttons, text inputs, tabs, links, menu items, checkboxes) and their exact screen (x, y) coordinates "
+    "from the active or named window using Windows UI Automation. Fast, 100% local (no vision model needed); use before desktop_click/desktop_type, "
+    "or fall back to see_screen if an app doesn't expose its controls.",
+    {
+        "window_title": {
+            "type": "string",
+            "description": "Optional window title substring to inspect (defaults to active foreground window).",
+        },
+        "query": {
+            "type": "string",
+            "description": "Optional keyword filter (e.g. 'search', 'send', 'edit', 'play') to return only matching controls.",
+        },
+        "max_elements": {
+            "type": "integer",
+            "description": "Maximum number of controls to return (default 45, max 80).",
+        },
+    },
+)
+async def desktop_ui_tree(
+    ctx: ToolContext,
+    window_title: str = "",
+    query: str = "",
+    max_elements: int = 45,
+) -> str:
+    err = _require_owner(ctx)
+    if err:
+        return err
+    return await asyncio.to_thread(_ui_tree_sync, window_title, query, int(max_elements or 45))
 
 
 # --- Window Listing & Focus (pygetwindow + Win32 fallback) ---

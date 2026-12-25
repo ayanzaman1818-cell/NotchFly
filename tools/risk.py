@@ -122,6 +122,7 @@ TOOL_RISK_LEVELS: dict[str, RiskLevel] = {
     "desktop_focus_window": "safe",
     "desktop_list_windows": "safe",
     "desktop_scroll": "safe",
+    "desktop_ui_tree": "safe",
     "drive_search": "safe",
     "enroll_study_topic": "safe",
     "expense_chart": "safe",

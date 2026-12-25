@@ -8,6 +8,7 @@ from typing import Any
 TOOL_LABELS: dict[str, tuple[str, str]] = {
     # Desktop computer-use & screen vision
     "see_screen": ("Looking at screen…", "eye"),
+    "desktop_ui_tree": ("Reading screen UI…", "eye"),
     "pc_screenshot": ("Capturing screen…", "eye"),
     "pc_inspect_window": ("Inspecting window…", "eye"),
     "desktop_click": ("Clicking on screen…", "cursor"),
