@@ -48,6 +48,7 @@ pub(crate) const COL_VIOLET: u32 = theme_tokens::SEM_INDIGO;
 
 pub(crate) const FL_DISPLAY: u8 = 1;
 pub(crate) const FL_TABULAR: u8 = 2;
+pub(crate) const FL_WRAP: u8 = 4;
 
 pub(crate) const LYRIC_ROW_H: f32 = 31.0;
 pub(crate) const TIMER_DRUM_ROW_H: f32 = 28.0;

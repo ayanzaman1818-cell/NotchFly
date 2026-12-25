@@ -12,8 +12,75 @@ use crate::native_weather::WeatherKind;
 use crate::ui::{
     fmt_mmss, ActiveInput, AgentStepState, HardwareSnapshot, HitKind, HitZone, NotchUi, PanelMode,
     COL_AMBER, COL_BLUE, COL_CYAN, COL_GREEN, COL_MUTED, COL_PRIMARY, COL_RED, COL_SECONDARY,
-    COL_VIOLET, FL_DISPLAY, FL_TABULAR, LYRIC_ROW_H, TIMER_DRUM_MOD, TIMER_DRUM_ROW_H,
+    COL_VIOLET, FL_DISPLAY, FL_TABULAR, FL_WRAP, LYRIC_ROW_H, TIMER_DRUM_MOD, TIMER_DRUM_ROW_H,
 };
+
+/// Strip raw markdown syntax (`**bold**`, `__italic__`, `` `code` ``, `### `) so GPU chat bubbles render clean prose.
+fn strip_chat_markdown(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for (idx, line) in raw.replace('\r', "").split('\n').enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        let trimmed = line.trim_start();
+        let body = if let Some(rest) = trimmed.strip_prefix("### ") {
+            rest
+        } else if let Some(rest) = trimmed.strip_prefix("## ") {
+            rest
+        } else if let Some(rest) = trimmed.strip_prefix("# ") {
+            rest
+        } else if let Some(rest) = trimmed.strip_prefix("* ") {
+            out.push_str("• ");
+            rest
+        } else if let Some(rest) = trimmed.strip_prefix("- ") {
+            out.push_str("• ");
+            rest
+        } else {
+            line
+        };
+        let cleaned = body.replace("**", "").replace("__", "").replace('`', "");
+        out.push_str(&cleaned);
+    }
+    out
+}
+
+/// Estimate wrapped visual line count respecting explicit newlines and word boundaries.
+fn estimate_wrapped_lines(text: &str, max_chars: usize) -> usize {
+    let cap = max_chars.max(12);
+    let mut total: usize = 0;
+    for para in text.split('\n') {
+        let p = para.trim_end();
+        if p.is_empty() {
+            total += 1;
+            continue;
+        }
+        let mut line_len: usize = 0;
+        let mut para_lines: usize = 1;
+        for word in p.split_whitespace() {
+            let wlen = word.chars().count();
+            if line_len == 0 {
+                if wlen > cap {
+                    para_lines += (wlen - 1) / cap;
+                    line_len = ((wlen - 1) % cap) + 1;
+                } else {
+                    line_len = wlen;
+                }
+            } else if line_len + 1 + wlen <= cap {
+                line_len += 1 + wlen;
+            } else {
+                para_lines += 1;
+                if wlen > cap {
+                    para_lines += (wlen - 1) / cap;
+                    line_len = ((wlen - 1) % cap) + 1;
+                } else {
+                    line_len = wlen;
+                }
+            }
+        }
+        total += para_lines;
+    }
+    total.max(1)
+}
 
 impl NotchUi {
     // ==================== PAGE: VOICEOS STUDIO + GPU PLASMA VOICE ORB (544 x 308) ====================
@@ -171,7 +238,8 @@ impl NotchUi {
                     self.prefs.keybinds.dictate_hold.label()
                 );
                 let last_txt = self.voice_history.first().map(|s| s.as_str()).unwrap_or(&fallback_hint);
-                gfx.draw_text(Rect::new(lcard.x + 12.0, lcard.y + 32.0, lcard.w - 24.0, lcard.h - 42.0), last_txt, 11.5, 400, al(COL_SECONDARY), AlignH::Left, AlignV::Top, 0, 0.0);
+                let clean_last = strip_chat_markdown(last_txt);
+                gfx.draw_text(Rect::new(lcard.x + 12.0, lcard.y + 32.0, lcard.w - 24.0, lcard.h - 42.0), &clean_last, 11.5, 400, al(COL_SECONDARY), AlignH::Left, AlignV::Top, FL_WRAP, 0.0);
             }
             1 => {
                 // AGENT ORB TAB — FULL 144Hz GPU PLASMA VOICE ORB!
@@ -274,15 +342,16 @@ impl NotchUi {
 
                 let reply_y = if has_steps { card.y + 70.0 } else { card.y + 44.0 };
                 let reply_h = (card.y + card.h - 52.0 - reply_y).max(40.0);
+                let clean_reply = strip_chat_markdown(&self.voice_reply_text);
                 gfx.draw_text(
                     Rect::new(rx, reply_y, rw, reply_h),
-                    &self.voice_reply_text,
+                    &clean_reply,
                     11.5,
                     400,
                     al(COL_SECONDARY),
                     AlignH::Left,
                     AlignV::Top,
-                    0,
+                    FL_WRAP,
                     0.0,
                 );
 
@@ -427,11 +496,18 @@ impl NotchUi {
             }
         } else {
             gfx.push_rounded_clip(stage, 12.0);
+            let max_bw = (stage.w * 0.84).min(460.0);
+            let chars_per_line = ((max_bw - 24.0) / 6.3).floor().max(28.0) as usize;
             let mut cy_msg = stage.y + 4.0 - self.chat_scroll;
             for msg in &self.chat_messages {
-                let lines = ((msg.text.len() as f32 / 58.0).ceil() as usize).clamp(1, 5);
-                let mh = 18.0 + lines as f32 * 16.0;
-                let mw = (stage.w * 0.78).min(420.0);
+                let clean = strip_chat_markdown(&msg.text);
+                let lines = estimate_wrapped_lines(&clean, chars_per_line).clamp(1, 14);
+                let mh = 18.0 + lines as f32 * 16.5;
+                let mw = if msg.is_user {
+                    ((clean.chars().count() as f32 * 6.8) + 28.0).clamp(120.0, max_bw)
+                } else {
+                    max_bw
+                };
                 let mx_pos = if msg.is_user { stage.x + stage.w - mw } else { stage.x };
                 let br = Rect::new(mx_pos, cy_msg, mw, mh);
                 if msg.is_user {
@@ -439,7 +515,17 @@ impl NotchUi {
                 } else {
                     gfx.draw_elevated_card(br, 14.0, al(card_bg), al(top_hl));
                 }
-                gfx.draw_text(Rect::new(br.x + 11.0, br.y + 7.0, br.w - 22.0, br.h - 14.0), &msg.text, 11.5, 400, al(COL_PRIMARY), AlignH::Left, AlignV::Top, 0, 0.0);
+                gfx.draw_text(
+                    Rect::new(br.x + 12.0, br.y + 8.0, br.w - 24.0, br.h - 14.0),
+                    &clean,
+                    11.5,
+                    400,
+                    al(COL_PRIMARY),
+                    AlignH::Left,
+                    AlignV::Top,
+                    FL_WRAP,
+                    0.0,
+                );
                 cy_msg += mh + 8.0;
             }
             if self.ai_busy {
