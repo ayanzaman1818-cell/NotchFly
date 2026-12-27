@@ -479,14 +479,21 @@ async def run_casual_reading_refresh(ctx: ToolContext) -> str:
     if not snippets or snippets == "No results.":
         return ""
 
-    # Format clean, lightweight web facts directly without calling the local LLM in the background
-    # (so background casual reading uses 0% CPU/GPU and never contends with the user's live chat!)
+    # Distill raw snippets into clean, dated, deduplicated world_fact items silently
+    try:
+        from services.learner import distill_curiosity_snippets
+
+        saved_facts = await distill_curiosity_snippets(shelf_title, snippets, user_id=user_id)
+    except Exception:
+        saved_facts = 0
+
+    # Keep lightweight marker in knowledge_notes for topic rotation without dumping noisy raw snippets
     bullet_lines: list[str] = []
     for line in snippets.splitlines():
         s = line.strip()
         if s:
             bullet_lines.append(s)
-    digest = "\n".join(bullet_lines)[:1400]
+    digest = "\n".join(bullet_lines)[:900]
     urls = _extract_urls(snippets, max_urls=1)
 
     note_title = f"Casual Reading ({now_str}): {shelf_title}"
@@ -497,5 +504,10 @@ async def run_casual_reading_refresh(ctx: ToolContext) -> str:
         tags="casual-reading,world-knowledge",
         user_id=user_id,
     )
-    log.info("Casual reading refresh saved Note #%s: %s (0 LLM tokens used)", note_id, note_title)
-    return f"📖 Casual Reading Saved (#{note_id}): {note_title}\n\n{digest}"
+    log.info(
+        "Silent curiosity refresh saved %d distilled facts (Note #%s: %s)",
+        saved_facts,
+        note_id,
+        note_title,
+    )
+    return f"📖 Curiosity Refresh (#{note_id}, {saved_facts} facts): {note_title}"

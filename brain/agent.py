@@ -119,13 +119,21 @@ def system_prompt(user_id: int | None = None, query: str = "") -> str:
     now = datetime.now(config.get_zoneinfo()).strftime("%A %d %B %Y, %H:%M %Z")
     mem_block = build_memory_context(user_id=user_id)
     kb_block = ""
+    try:
+        from services.learning_memory import format_learned_context
+
+        learned_ctx = format_learned_context(query, limit=4, max_chars=650, user_id=user_id)
+        if learned_ctx:
+            kb_block += f"\n\nLearned memories, behavioral rules & playbooks:\n{learned_ctx}"
+    except Exception:
+        pass
     if query:
         try:
             from tools.knowledge import quick_knowledge_context
 
             matches = quick_knowledge_context(query, user_id=user_id)
             if matches:
-                kb_block = f"\n\nRelevant notes from the user's Second Brain vault:\n{matches}"
+                kb_block += f"\n\nRelevant notes from the user's Second Brain vault:\n{matches}"
         except Exception:
             pass
     return f"""You are JARVIS, a brilliant, loyal personal AI assistant. You address the user as "{config.USER_NAME}".
@@ -294,7 +302,11 @@ async def respond(
                     _emit_answer_tokens(final_answer, event_cb, run_id, cancel_event)
                     for m in hist[start:]:
                         m.pop("_media", None)
-                    hist.append({"role": "assistant", "content": final_answer})
+                    final_entry: dict[str, Any] = {"role": "assistant", "content": final_answer}
+                    src_model = str(getattr(response, "source_model", "") or "")
+                    if src_model:
+                        final_entry["_source_model"] = src_model
+                    hist.append(final_entry)
                     db.append_history_messages(ctx.chat_id, hist[start:], user_id=user_id)
                     trim_history(hist)
                     log.info(

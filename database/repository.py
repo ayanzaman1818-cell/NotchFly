@@ -7,9 +7,13 @@ import logging
 import sqlite3
 import time
 from contextlib import contextmanager
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
 
 import config
 from database.models import (
@@ -262,8 +266,80 @@ class DatabaseRepository:
 
                 CREATE INDEX IF NOT EXISTS idx_study_topics_user_status
                     ON study_topics(user_id, status);
+
+                CREATE TABLE IF NOT EXISTS learned_items (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL DEFAULT {default_owner},
+                    kind TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    tags TEXT NOT NULL DEFAULT '',
+                    confidence REAL NOT NULL DEFAULT 0.8,
+                    access_count INTEGER NOT NULL DEFAULT 0,
+                    last_accessed TEXT,
+                    embedding BLOB,
+                    superseded_by INTEGER,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_learned_items_user_kind
+                    ON learned_items(user_id, kind, superseded_by);
+
+                CREATE TABLE IF NOT EXISTS learning_runs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL DEFAULT {default_owner},
+                    run_kind TEXT NOT NULL,
+                    last_history_id INTEGER NOT NULL DEFAULT 0,
+                    items_added INTEGER NOT NULL DEFAULT 0,
+                    items_updated INTEGER NOT NULL DEFAULT 0,
+                    sft_added INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_learning_runs_user_kind
+                    ON learning_runs(user_id, run_kind, id);
+
+                CREATE TABLE IF NOT EXISTS training_examples (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL DEFAULT {default_owner},
+                    fingerprint TEXT NOT NULL UNIQUE,
+                    source_model TEXT NOT NULL,
+                    payload TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
                 """
             )
+
+            # Optional FTS5 virtual table for instant BM25 recall over learned_items
+            try:
+                conn.executescript(
+                    """
+                    CREATE VIRTUAL TABLE IF NOT EXISTS learned_items_fts USING fts5(
+                        title,
+                        content,
+                        tags,
+                        content='learned_items',
+                        content_rowid='id'
+                    );
+                    CREATE TRIGGER IF NOT EXISTS learned_items_ai AFTER INSERT ON learned_items BEGIN
+                        INSERT INTO learned_items_fts(rowid, title, content, tags)
+                        VALUES (new.id, new.title, new.content, new.tags);
+                    END;
+                    CREATE TRIGGER IF NOT EXISTS learned_items_ad AFTER DELETE ON learned_items BEGIN
+                        INSERT INTO learned_items_fts(learned_items_fts, rowid, title, content, tags)
+                        VALUES ('delete', old.id, old.title, old.content, old.tags);
+                    END;
+                    CREATE TRIGGER IF NOT EXISTS learned_items_au AFTER UPDATE ON learned_items BEGIN
+                        INSERT INTO learned_items_fts(learned_items_fts, rowid, title, content, tags)
+                        VALUES ('delete', old.id, old.title, old.content, old.tags);
+                        INSERT INTO learned_items_fts(rowid, title, content, tags)
+                        VALUES (new.id, new.title, new.content, new.tags);
+                    END;
+                    """
+                )
+            except sqlite3.OperationalError:
+                log.debug("SQLite FTS5 unavailable; falling back to LIKE/vector recall")
 
             self._ensure_columns(
                 conn,
@@ -1492,6 +1568,233 @@ class DatabaseRepository:
     def clear_history_messages(self, chat_id: int) -> None:
         with self._connect() as conn:
             conn.execute("DELETE FROM conversation_history WHERE chat_id = ?", (chat_id,))
+
+    def load_history_since(
+        self, min_id: int = 0, limit: int = 80
+    ) -> list[tuple[int, int, dict[str, Any], str]]:
+        """Return `(id, chat_id, message_dict, created_at)` for history rows newer than `min_id`."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """SELECT id, chat_id, payload, created_at
+                   FROM conversation_history
+                   WHERE id > ?
+                   ORDER BY id ASC
+                   LIMIT ?""",
+                (int(min_id), max(1, min(int(limit), 300))),
+            ).fetchall()
+        out: list[tuple[int, int, dict[str, Any], str]] = []
+        for row in rows:
+            try:
+                msg = json.loads(row["payload"])
+            except (TypeError, json.JSONDecodeError):
+                continue
+            out.append((int(row["id"]), int(row["chat_id"]), msg, str(row["created_at"])))
+        return out
+
+    # --- Continual Learning Memory Store (learned_items, learning_runs, training_examples) ---
+
+    def add_learned_item(
+        self,
+        *,
+        kind: str,
+        title: str,
+        content: str,
+        tags: str = "",
+        confidence: float = 0.8,
+        embedding: bytes | None = None,
+        user_id: int | None = None,
+    ) -> int:
+        uid = self._resolve_user_id(user_id)
+        now = _utc_now()
+        with self._connect() as conn:
+            cur = conn.execute(
+                """INSERT INTO learned_items
+                   (user_id, kind, title, content, tags, confidence, access_count, last_accessed, embedding, superseded_by, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, 0, NULL, ?, NULL, ?, ?)""",
+                (
+                    uid,
+                    kind.strip().lower(),
+                    title.strip()[:160],
+                    content.strip()[:1600],
+                    tags.strip()[:240],
+                    float(max(0.1, min(1.0, confidence))),
+                    embedding,
+                    now,
+                    now,
+                ),
+            )
+            return int(cur.lastrowid)
+
+    def supersede_learned_item(
+        self,
+        old_id: int,
+        new_id: int,
+        user_id: int | None = None,
+    ) -> None:
+        uid = self._resolve_user_id(user_id)
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE learned_items SET superseded_by = ?, updated_at = ? WHERE id = ? AND user_id = ?",
+                (int(new_id), _utc_now(), int(old_id), uid),
+            )
+
+    def touch_learned_items(self, item_ids: list[int]) -> None:
+        if not item_ids:
+            return
+        now = _utc_now()
+        with self._connect() as conn:
+            conn.executemany(
+                "UPDATE learned_items SET access_count = access_count + 1, last_accessed = ? WHERE id = ?",
+                [(now, int(i)) for i in item_ids],
+            )
+
+    def list_learned_items(
+        self,
+        *,
+        kind: str = "",
+        query: str = "",
+        limit: int = 50,
+        include_superseded: bool = False,
+        user_id: int | None = None,
+    ) -> list[dict[str, Any]]:
+        uid = self._resolve_user_id(user_id)
+        clauses = ["user_id = ?"]
+        params: list[Any] = [uid]
+        if not include_superseded:
+            clauses.append("superseded_by IS NULL")
+        if kind.strip():
+            clauses.append("kind = ?")
+            params.append(kind.strip().lower())
+        if query.strip():
+            like = f"%{query.strip()}%"
+            clauses.append("(title LIKE ? OR content LIKE ? OR tags LIKE ?)")
+            params.extend([like, like, like])
+        where = " AND ".join(clauses)
+        params.append(max(1, min(int(limit), 200)))
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""SELECT id, kind, title, content, tags, confidence, access_count,
+                           last_accessed, embedding, superseded_by, created_at, updated_at
+                    FROM learned_items
+                    WHERE {where}
+                    ORDER BY updated_at DESC, id DESC
+                    LIMIT ?""",
+                params,
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def search_learned_fts(
+        self,
+        fts_query: str,
+        *,
+        limit: int = 20,
+        user_id: int | None = None,
+    ) -> list[dict[str, Any]]:
+        uid = self._resolve_user_id(user_id)
+        if not fts_query.strip():
+            return []
+        try:
+            with self._connect() as conn:
+                rows = conn.execute(
+                    """SELECT li.id, li.kind, li.title, li.content, li.tags, li.confidence,
+                              li.access_count, li.last_accessed, li.embedding, li.created_at,
+                              li.updated_at, bm25(learned_items_fts) AS bm25_score
+                       FROM learned_items_fts
+                       JOIN learned_items li ON li.id = learned_items_fts.rowid
+                       WHERE learned_items_fts MATCH ?
+                         AND li.user_id = ?
+                         AND li.superseded_by IS NULL
+                       ORDER BY bm25_score ASC
+                       LIMIT ?""",
+                    (fts_query, uid, max(1, min(int(limit), 50))),
+                ).fetchall()
+            return [dict(r) for r in rows]
+        except sqlite3.OperationalError:
+            return []
+
+    def delete_learned_items(self, query: str, user_id: int | None = None) -> int:
+        uid = self._resolve_user_id(user_id)
+        q = query.strip()
+        if not q:
+            return 0
+        like = f"%{q}%"
+        with self._connect() as conn:
+            cur = conn.execute(
+                """DELETE FROM learned_items
+                   WHERE user_id = ? AND (title LIKE ? OR content LIKE ? OR tags LIKE ?)""",
+                (uid, like, like, like),
+            )
+            return int(cur.rowcount)
+
+    def prune_stale_world_facts(self, max_age_days: int = 30, user_id: int | None = None) -> int:
+        """Archive unused world_fact items older than `max_age_days` with zero recalls."""
+        uid = self._resolve_user_id(user_id)
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=max(1, int(max_age_days)))).isoformat()
+        with self._connect() as conn:
+            cur = conn.execute(
+                """DELETE FROM learned_items
+                   WHERE user_id = ?
+                     AND kind = 'world_fact'
+                     AND access_count = 0
+                     AND created_at < ?""",
+                (uid, cutoff),
+            )
+            return int(cur.rowcount)
+
+    def get_last_learning_run(
+        self, run_kind: str, user_id: int | None = None
+    ) -> dict[str, Any] | None:
+        uid = self._resolve_user_id(user_id)
+        with self._connect() as conn:
+            row = conn.execute(
+                """SELECT id, run_kind, last_history_id, items_added, items_updated, sft_added, created_at
+                   FROM learning_runs
+                   WHERE user_id = ? AND run_kind = ?
+                   ORDER BY id DESC LIMIT 1""",
+                (uid, run_kind),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def record_learning_run(
+        self,
+        *,
+        run_kind: str,
+        last_history_id: int,
+        items_added: int = 0,
+        items_updated: int = 0,
+        sft_added: int = 0,
+        user_id: int | None = None,
+    ) -> int:
+        uid = self._resolve_user_id(user_id)
+        with self._connect() as conn:
+            cur = conn.execute(
+                """INSERT INTO learning_runs
+                   (user_id, run_kind, last_history_id, items_added, items_updated, sft_added, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (uid, run_kind, int(last_history_id), int(items_added), int(items_updated), int(sft_added), _utc_now()),
+            )
+            return int(cur.lastrowid)
+
+    def add_training_example(
+        self,
+        *,
+        fingerprint: str,
+        source_model: str,
+        payload: dict[str, Any],
+        user_id: int | None = None,
+    ) -> bool:
+        """Persist a deduplicated local-only training example. Returns True if newly inserted."""
+        uid = self._resolve_user_id(user_id)
+        try:
+            with self._connect() as conn:
+                conn.execute(
+                    """INSERT INTO training_examples (user_id, fingerprint, source_model, payload, created_at)
+                       VALUES (?, ?, ?, ?, ?)""",
+                    (uid, fingerprint, source_model, json.dumps(payload, ensure_ascii=False), _utc_now()),
+                )
+            return True
+        except sqlite3.IntegrityError:
+            return False
 
     def status(self, user_id: int | None = None) -> dict[str, int]:
         uid = self._resolve_user_id(user_id)
