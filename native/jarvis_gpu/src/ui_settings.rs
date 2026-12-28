@@ -34,13 +34,13 @@ impl NotchUi {
         let seg_r = Rect::new(cx - seg_w * 0.5, hdr_y, seg_w, theme_tokens::HEADER_H);
         gfx.draw_rounded_rect(seg_r, theme_tokens::RADIUS_MD, al(theme_tokens::FILL_SUBTLE), 0, 0.0);
         let tw = (seg_w - 8.0) / 4.0;
+        let pill_x = seg_r.x + 2.0 + self.settings_tab_pill_spr.value.clamp(0.0, 3.0) * (tw + 1.3);
+        gfx.draw_elevated_card(Rect::new(pill_x, seg_r.y + 2.0, tw, 24.0), 9.0, al(theme_tokens::FILL_ACTIVE), al(top_hl));
         for (i, lbl) in tabs.iter().enumerate() {
             let tr = Rect::new(seg_r.x + 2.0 + i as f32 * (tw + 1.3), seg_r.y + 2.0, tw, 24.0);
             let act = self.settings_tab == i;
             let hv = tr.contains(mx, my);
-            if act {
-                gfx.draw_elevated_card(tr, 9.0, al(theme_tokens::FILL_ACTIVE), al(top_hl));
-            } else if hv {
+            if !act && hv {
                 gfx.draw_rounded_rect(tr, 9.0, al(theme_tokens::FILL_HOVER), 0, 0.0);
             }
             gfx.draw_text(
@@ -122,41 +122,85 @@ impl NotchUi {
         let lcard = Rect::new(body.x, body.y, lw, body.h);
         let rcard = Rect::new(body.x + lw + gap, body.y, rw, body.h);
 
-        // Left Card: Profile & AI Keys (unified tokens & button primitive)
+        // Left Card: Profile & Universal BYOK AI Provider (Local, OpenAI, Anthropic, Gemini, Groq, OpenRouter, Custom)
         gfx.draw_elevated_card(lcard, inner_r, al(card_bg), al(top_hl));
         theme_tokens::draw_section_header(
             gfx,
-            Rect::new(lcard.x + 14.0, lcard.y + 12.0, lcard.w - 28.0, 14.0),
-            "PROFILE & AI KEYS",
+            Rect::new(lcard.x + 14.0, lcard.y + 12.0, 146.0, 14.0),
+            "PROFILE & AI PROVIDER",
             a,
         );
+        let prov = self.prefs.general.ai_provider;
+        let prov_lbl = format!("AI: {}", prov.short_label());
+        let prov_r = Rect::new(lcard.x + lcard.w - 130.0, lcard.y + 8.0, 116.0, 22.0);
+        theme_tokens::draw_button(
+            gfx,
+            prov_r,
+            &prov_lbl,
+            Some(Icon::Spark4),
+            theme_tokens::ButtonVariant::Tonal,
+            prov_r.contains(mx, my),
+            false,
+            accent,
+            a,
+        );
+        self.hits.push(HitZone { rect: prov_r, kind: HitKind::CycleAiProvider });
 
         let fw2 = (lcard.w - 36.0) * 0.5;
         let name_val = self.prefs.general.user_name.clone();
         let city_val = self.prefs.general.city.clone();
-        let gem_val = self.prefs.general.gemini_key.clone();
+        let model_val = self.prefs.general.ai_model.clone();
+        let url_val = self.prefs.general.ai_base_url.clone();
+        let key_val = self.prefs.general.ai_api_key.clone();
         let groq_val = self.prefs.general.groq_key.clone();
 
-        self.draw_settings_input(gfx, Rect::new(lcard.x + 14.0, lcard.y + 34.0, fw2, 48.0), "Your Name", &name_val, "Sir", ActiveInput::SetName, false, None, a);
-        self.draw_settings_input(gfx, Rect::new(lcard.x + 22.0 + fw2, lcard.y + 34.0, fw2, 48.0), "City (Weather)", &city_val, "Dhaka", ActiveInput::SetCity, false, None, a);
+        self.draw_settings_input(gfx, Rect::new(lcard.x + 14.0, lcard.y + 34.0, fw2, 46.0), "Your Name", &name_val, "User", ActiveInput::SetName, false, None, a);
+        self.draw_settings_input(gfx, Rect::new(lcard.x + 22.0 + fw2, lcard.y + 34.0, fw2, 46.0), "City (Weather)", &city_val, "Dhaka", ActiveInput::SetCity, false, None, a);
 
         self.draw_settings_input(
             gfx,
-            Rect::new(lcard.x + 14.0, lcard.y + 92.0, lcard.w - 28.0, 50.0),
-            "Google Gemini API Key",
-            &gem_val,
-            "Paste Gemini key (aistudio.google.com)",
-            ActiveInput::SetGemini,
-            true,
-            Some(!gem_val.trim().is_empty()),
+            Rect::new(lcard.x + 14.0, lcard.y + 88.0, fw2, 46.0),
+            "Model ID",
+            &model_val,
+            prov.default_model(),
+            ActiveInput::SetAiModel,
+            false,
+            None,
             a,
         );
         self.draw_settings_input(
             gfx,
-            Rect::new(lcard.x + 14.0, lcard.y + 152.0, lcard.w - 28.0, 50.0),
-            "Groq API Key (Whisper Voice)",
+            Rect::new(lcard.x + 22.0 + fw2, lcard.y + 88.0, fw2, 46.0),
+            "API Base URL",
+            &url_val,
+            prov.default_base_url(),
+            ActiveInput::SetAiBaseUrl,
+            false,
+            None,
+            a,
+        );
+        let key_ph = if prov == crate::prefs::AiProvider::Local {
+            "Optional for local models"
+        } else {
+            "Paste provider API key (BYOK)"
+        };
+        self.draw_settings_input(
+            gfx,
+            Rect::new(lcard.x + 14.0, lcard.y + 142.0, lcard.w - 28.0, 48.0),
+            &format!("{} API Key", prov.short_label()),
+            &key_val,
+            key_ph,
+            ActiveInput::SetAiKey,
+            true,
+            Some(prov == crate::prefs::AiProvider::Local || !key_val.trim().is_empty()),
+            a,
+        );
+        self.draw_settings_input(
+            gfx,
+            Rect::new(lcard.x + 14.0, lcard.y + 198.0, lcard.w - 28.0, 48.0),
+            "Groq Key (Optional Voice STT)",
             &groq_val,
-            "Paste Groq key (console.groq.com)",
+            "Paste Groq key for Whisper voice",
             ActiveInput::SetGroq,
             true,
             Some(!groq_val.trim().is_empty()),
@@ -167,7 +211,7 @@ impl NotchUi {
         theme_tokens::draw_button(
             gfx,
             save_r,
-            "Save Profile & Keys",
+            "Save Profile & AI",
             None,
             theme_tokens::ButtonVariant::Primary,
             save_r.contains(mx, my),
@@ -236,6 +280,7 @@ impl NotchUi {
         let row_gap = 6.0;
         let total_list_h = toggles.len() as f32 * (row_h + row_gap) + 4.0;
         let max_gen_scroll = (total_list_h - list_vp.h).max(0.0);
+        self.gen_scroll_spr.target = self.gen_scroll_spr.target.clamp(0.0, max_gen_scroll);
         self.gen_scroll = self.gen_scroll.clamp(0.0, max_gen_scroll);
 
         gfx.push_rounded_clip(list_vp, 8.0);
@@ -264,7 +309,7 @@ impl NotchUi {
                 0.0,
             );
             // Perfectly vertically centered 16px iOS switch inside 30px row!
-            self.draw_ios_switch(gfx, rr.x + rr.w - 38.0, rr.y + (row_h - 16.0) * 0.5, on, a);
+            self.draw_ios_switch(gfx, 100 + i as u32, rr.x + rr.w - 38.0, rr.y + (row_h - 16.0) * 0.5, on, a);
             let vis_top = rr.y.max(list_vp.y);
             let vis_bot = (rr.y + rr.h).min(list_vp.y + list_vp.h);
             if vis_bot > vis_top + 4.0 {
@@ -418,6 +463,7 @@ impl NotchUi {
         let bottom_pad = 18.0;
         let total_content_h = top_h + gap + bot_h + bottom_pad;
         let max_scroll = (total_content_h - body.h).max(0.0);
+        self.cust_scroll_spr.target = self.cust_scroll_spr.target.clamp(0.0, max_scroll);
         self.cust_scroll = self.cust_scroll.clamp(0.0, max_scroll);
 
         let hits_start = self.hits.len();
@@ -647,7 +693,7 @@ impl NotchUi {
                 0,
                 0.0,
             );
-            self.draw_ios_switch(gfx, rr.x + rr.w - 37.0, rr.y + 6.0, on, a);
+            self.draw_ios_switch(gfx, 200 + i as u32, rr.x + rr.w - 37.0, rr.y + 6.0, on, a);
             let vis_top = rr.y.max(body.y);
             let vis_bot = (rr.y + rr.h).min(body.y + body.h);
             if vis_bot > vis_top + 4.0 {
@@ -741,10 +787,10 @@ impl NotchUi {
 
         let items: [(&str, &str, usize); 10] = [
             ("HUD Dashboard", "Expand or collapse main notch", 0),
-            ("Ask J.A.R.V.I.S.", "Tap to ask via compact notch", 1),
+            ("Ask NotchFly", "Tap to ask via compact notch", 1),
             ("Spotlight Search", "Apps, math, currency & AI", 2),
             ("VoiceOS Dictation", "Toggle in-place voice typing", 3),
-            ("Hold to Ask J.A.R.V.I.S.", "Hold key to talk to JARVIS", 4),
+            ("Hold to Ask NotchFly", "Hold key to talk to NotchFly", 4),
             ("Re-Paste Transcript", "Paste last voice transcript", 5),
             ("Open Settings", "Jump directly to Settings", 6),
             ("AI Dropzone", "Open file drop & AI actions", 7),
@@ -989,7 +1035,7 @@ impl NotchUi {
         let tog_r = Rect::new(hero.x + 12.0, hero.y + 60.0, 316.0, 30.0);
         gfx.draw_rounded_rect(tog_r, 10.0, al(if tog_r.contains(mx, my) { row_hv } else { row_bg }), 0, 0.0);
         gfx.draw_text(Rect::new(tog_r.x + 10.0, tog_r.y, 240.0, 30.0), "Auto-Update in Background", 11.5, 500, al(COL_PRIMARY), AlignH::Left, AlignV::Center, 0, 0.0);
-        self.draw_ios_switch(gfx, tog_r.x + tog_r.w - 37.0, tog_r.y + 7.0, self.prefs.updates.auto_update, a);
+        self.draw_ios_switch(gfx, 300, tog_r.x + tog_r.w - 37.0, tog_r.y + 7.0, self.prefs.updates.auto_update, a);
         self.hits.push(HitZone { rect: tog_r, kind: HitKind::ToggleAutoUpdate });
 
         gfx.draw_text(Rect::new(tog_r.x + tog_r.w + 10.0, hero.y + 60.0, 62.0, 30.0), "Check every", 10.5, 500, al(COL_MUTED), AlignH::Left, AlignV::Center, 0, 0.0);

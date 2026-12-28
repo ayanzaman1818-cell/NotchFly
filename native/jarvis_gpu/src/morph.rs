@@ -10,6 +10,8 @@
 
 #![allow(dead_code)]
 
+use std::collections::HashMap;
+
 use crate::ffi::Rect;
 use crate::spring::Spring;
 
@@ -200,6 +202,12 @@ impl TabTransition {
         }
     }
 
+    pub fn jump_to(&mut self, tab: usize) {
+        self.cur_tab = tab;
+        self.prev_tab = None;
+        self.offset_x = Spring::new(0.0, 17.5);
+    }
+
     /// Switch to `next_tab`. Interruptible mid-flight: preserves current spring velocity
     /// and offsets smoothly from the live position so rapid tab clicks never snap!
     pub fn switch_to(&mut self, next_tab: usize, slide_span: f32) {
@@ -266,13 +274,63 @@ impl TabTransition {
     }
 }
 
-/// Tactile press scale (`0.975`) + subtle hover elevation tracker for interactive controls.
+/// Per-switch critically damped spring animator (`0.0` = off, `1.0` = on).
+/// Initializes each switch at its current state so opening Settings never causes a spurious slide.
+#[derive(Clone, Debug, Default)]
+pub struct SwitchAnimator {
+    springs: HashMap<u32, Spring>,
+}
+
+impl SwitchAnimator {
+    pub fn new() -> Self {
+        Self {
+            springs: HashMap::new(),
+        }
+    }
+
+    /// Returns the animated `0.0..=1.0` value for switch `id`, updating its target to `on`.
+    pub fn value(&mut self, id: u32, on: bool, animations_enabled: bool) -> f32 {
+        let target = if on { 1.0 } else { 0.0 };
+        let entry = self
+            .springs
+            .entry(id)
+            .or_insert_with(|| Spring::new(target, 24.0));
+        if animations_enabled {
+            entry.set_target(target, 24.0);
+        } else {
+            *entry = Spring::new(target, 24.0);
+        }
+        entry.value.clamp(0.0, 1.0)
+    }
+
+    pub fn step(&mut self, dt: f32, animations_enabled: bool) {
+        for spr in self.springs.values_mut() {
+            if animations_enabled {
+                spr.step_eps(dt, 0.002);
+            } else {
+                spr.value = spr.target;
+                spr.velocity = 0.0;
+            }
+        }
+    }
+
+    pub fn is_animating(&self) -> bool {
+        self.springs.values().any(|s| s.is_animating_eps(0.002))
+    }
+}
+
+/// Tactile press scale (`0.975`) + smooth gliding hover elevation tracker for interactive controls.
 #[derive(Clone, Debug)]
 pub struct PressTracker {
     pub pressed_rect: Option<Rect>,
     pub hovered_rect: Option<Rect>,
+    last_hover_rect: Option<Rect>,
     press_scale: Spring,
     hover_alpha: Spring,
+    hover_x: Spring,
+    hover_y: Spring,
+    hover_w: Spring,
+    hover_h: Spring,
 }
 
 impl PressTracker {
@@ -280,8 +338,13 @@ impl PressTracker {
         Self {
             pressed_rect: None,
             hovered_rect: None,
+            last_hover_rect: None,
             press_scale: Spring::new(1.0, 32.0),
             hover_alpha: Spring::new(0.0, 22.0),
+            hover_x: Spring::new(0.0, 26.0),
+            hover_y: Spring::new(0.0, 26.0),
+            hover_w: Spring::new(0.0, 26.0),
+            hover_h: Spring::new(0.0, 26.0),
         }
     }
 
@@ -298,7 +361,36 @@ impl PressTracker {
         } else if !lbtn {
             self.pressed_rect = None;
         }
+        let was_visible = self.hover_alpha.value > 0.03 && self.last_hover_rect.is_some();
         self.hovered_rect = hovered;
+        if let Some(r) = hovered {
+            // Only glide between adjacent controls of similar height (never fly a ghost box across unrelated cards/gaps!)
+            let can_glide = was_visible
+                && animations_enabled
+                && self.last_hover_rect.map(|prev| {
+                    let dx = (r.x + r.w * 0.5) - (prev.x + prev.w * 0.5);
+                    let dy = (r.y + r.h * 0.5) - (prev.y + prev.h * 0.5);
+                    (dx * dx + dy * dy).sqrt() <= 110.0 && (r.h - prev.h).abs() <= 12.0
+                }).unwrap_or(false);
+            if !can_glide {
+                self.hover_x = Spring::new(r.x, 26.0);
+                self.hover_y = Spring::new(r.y, 26.0);
+                self.hover_w = Spring::new(r.w, 26.0);
+                self.hover_h = Spring::new(r.h, 26.0);
+            } else {
+                self.hover_x.set_target(r.x, 26.0);
+                self.hover_y.set_target(r.y, 26.0);
+                self.hover_w.set_target(r.w, 26.0);
+                self.hover_h.set_target(r.h, 26.0);
+                self.hover_x.step_eps(dt, 0.25);
+                self.hover_y.step_eps(dt, 0.25);
+                self.hover_w.step_eps(dt, 0.25);
+                self.hover_h.step_eps(dt, 0.25);
+            }
+            self.last_hover_rect = Some(r);
+        } else {
+            self.last_hover_rect = None;
+        }
 
         let target_scale = if self.pressed_rect.is_some() && animations_enabled {
             0.975
@@ -328,19 +420,32 @@ impl PressTracker {
         }
     }
 
-    /// Active `(rect, alpha)` for subtle hover brightness lift (no scale jump!).
+    /// Active `(rect, alpha)` for subtle gliding hover brightness lift (no scale jump!).
     pub fn active_hover(&self) -> Option<(Rect, f32)> {
-        let r = self.hovered_rect?;
+        self.last_hover_rect?;
         let a = self.hover_alpha.value.clamp(0.0, 1.0);
         if a > 0.02 && self.pressed_rect.is_none() {
-            Some((r, a))
+            Some((
+                Rect::new(
+                    self.hover_x.value,
+                    self.hover_y.value,
+                    self.hover_w.value.max(1.0),
+                    self.hover_h.value.max(1.0),
+                ),
+                a,
+            ))
         } else {
             None
         }
     }
 
     pub fn is_animating(&self) -> bool {
-        self.press_scale.is_animating_eps(0.0005) || self.hover_alpha.is_animating_eps(0.002)
+        self.press_scale.is_animating_eps(0.0005)
+            || self.hover_alpha.is_animating_eps(0.002)
+            || self.hover_x.is_animating_eps(0.25)
+            || self.hover_y.is_animating_eps(0.25)
+            || self.hover_w.is_animating_eps(0.25)
+            || self.hover_h.is_animating_eps(0.25)
     }
 }
 
@@ -439,6 +544,22 @@ mod tests {
     }
 
     #[test]
+    fn tab_transition_jump_to_resets_without_animating() {
+        let mut tt = TabTransition::new(0);
+        tt.switch_to(2, 60.0);
+        let s1 = tt.step(1.0 / 60.0, true);
+        assert!(s1.animating);
+
+        tt.jump_to(1);
+        assert!(!tt.is_animating());
+        let s2 = tt.step(1.0 / 60.0, true);
+        assert!(!s2.animating);
+        assert_eq!(s2.incoming_dx, 0.0);
+        assert_eq!(s2.outgoing_tab, None);
+        assert_eq!(s2.incoming_alpha, 1.0);
+    }
+
+    #[test]
     fn reduced_motion_keeps_scale_and_slide_at_identity() {
         let mut mc = MorphCoordinator::new(0u8);
         mc.sync_mode(1u8, 200.0, 30.0, 600.0, 260.0);
@@ -451,5 +572,54 @@ mod tests {
         let ts = tt.step(1.0 / 60.0, false);
         assert_eq!(ts.incoming_dx, 0.0);
         assert_eq!(ts.outgoing_dx, 0.0);
+    }
+
+    #[test]
+    fn switch_animator_springs_smoothly_and_respects_reduced_motion() {
+        let mut sa = SwitchAnimator::new();
+        // First read initializes immediately without spurious animation
+        assert_eq!(sa.value(100, false, true), 0.0);
+        assert!(!sa.is_animating());
+
+        // Toggle on: glides smoothly toward 1.0
+        let _ = sa.value(100, true, true);
+        assert!(sa.is_animating());
+        sa.step(1.0 / 60.0, true);
+        let mid = sa.value(100, true, true);
+        assert!(mid > 0.01 && mid < 0.99, "mid={mid}");
+
+        // Settles to 1.0 cleanly (0 FPS idle)
+        for _ in 0..120 {
+            sa.step(1.0 / 60.0, true);
+        }
+        assert!(!sa.is_animating());
+        assert!((sa.value(100, true, true) - 1.0).abs() < 0.01);
+
+        // Reduced motion snaps immediately
+        assert_eq!(sa.value(100, false, false), 0.0);
+        assert!(!sa.is_animating());
+    }
+
+    #[test]
+    fn press_tracker_glides_hover_rect_between_controls() {
+        let mut pt = PressTracker::new();
+        let r1 = Rect::new(10.0, 10.0, 80.0, 28.0);
+        let r2 = Rect::new(110.0, 10.0, 100.0, 28.0);
+        for _ in 0..20 {
+            pt.step(1.0 / 60.0, Some(r1), false, false, true);
+        }
+        let (h1, a1) = pt.active_hover().expect("hover active on r1");
+        assert!((h1.x - 10.0).abs() < 1.0 && a1 > 0.5);
+
+        // Move cursor to adjacent r2 (distance 100px, same height): hover highlight glides smoothly
+        pt.step(1.0 / 60.0, Some(r2), false, false, true);
+        let (h_mid, _) = pt.active_hover().expect("hover gliding to r2");
+        assert!(h_mid.x > 10.0 && h_mid.x < 110.0, "h_mid.x={}", h_mid.x);
+
+        // Move cursor to distant unrelated card r3 (distance > 110px): snaps immediately, no ghost box
+        let r3 = Rect::new(420.0, 200.0, 120.0, 40.0);
+        pt.step(1.0 / 60.0, Some(r3), false, false, true);
+        let (h_far, _) = pt.active_hover().expect("hover snapped to r3");
+        assert!((h_far.x - 420.0).abs() < 0.5 && (h_far.y - 200.0).abs() < 0.5);
     }
 }

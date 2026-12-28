@@ -101,13 +101,13 @@ impl NotchUi {
         let seg_r = Rect::new(cx - seg_w * 0.5, pad, seg_w, 27.0);
         gfx.draw_rounded_rect(seg_r, 12.0, al(rgba(255, 255, 255, 11)), 0, 0.0);
         let tw = (seg_w - 6.0) / 3.0;
+        let pill_x = seg_r.x + 2.0 + self.voice_tab_pill_spr.value.clamp(0.0, 2.0) * (tw + 1.0);
+        gfx.draw_elevated_card(Rect::new(pill_x, seg_r.y + 2.0, tw, 23.0), 9.0, al(rgba(255, 255, 255, 34)), al(top_hl));
         for (i, lbl) in tabs.iter().enumerate() {
             let tr = Rect::new(seg_r.x + 2.0 + i as f32 * (tw + 1.0), seg_r.y + 2.0, tw, 23.0);
             let act = self.voice_tab == i;
             let hv = tr.contains(mx, my);
-            if act {
-                gfx.draw_elevated_card(tr, 9.0, al(rgba(255, 255, 255, 34)), al(top_hl));
-            } else if hv {
+            if !act && hv {
                 gfx.draw_rounded_rect(tr, 9.0, al(rgba(255, 255, 255, 14)), 0, 0.0);
             }
             gfx.draw_text(tr, lbl, 11.0, 600, al(if act { COL_PRIMARY } else { COL_SECONDARY }), AlignH::Center, AlignV::Center, 0, 0.0);
@@ -181,7 +181,7 @@ impl NotchUi {
                     -0.02,
                 );
                 let hold_sub = format!(
-                    "In-place voice typing · Hold {} to Ask J.A.R.V.I.S.",
+                    "In-place voice typing · Hold {} to Ask NotchFly",
                     self.prefs.keybinds.dictate_hold.label()
                 );
                 gfx.draw_text(
@@ -233,7 +233,7 @@ impl NotchUi {
                 gfx.draw_elevated_card(lcard, 16.0, al(card_bg), al(top_hl));
                 gfx.draw_text(Rect::new(lcard.x + 12.0, lcard.y + 10.0, 140.0, 16.0), "LAST TRANSCRIPT", 10.0, 600, al(COL_MUTED), AlignH::Left, AlignV::Center, 0, 0.06);
                 let fallback_hint = format!(
-                    "Press {} in any app to dictate. Hold {} to Ask J.A.R.V.I.S.",
+                    "Press {} in any app to dictate. Hold {} to Ask NotchFly.",
                     self.prefs.keybinds.dictate_toggle,
                     self.prefs.keybinds.dictate_hold.label()
                 );
@@ -558,7 +558,7 @@ impl NotchUi {
             gfx.draw_elevated_card(comp, 14.0, al(card_bg), al(top_hl));
         }
         let show = if self.chat_input.is_empty() {
-            "Ask J.A.R.V.I.S. anything..."
+            "Ask NotchFly anything..."
         } else {
             self.chat_input.as_str()
         };
@@ -674,13 +674,13 @@ impl NotchUi {
         let seg_r = Rect::new(cx - seg_w * 0.5, pad, seg_w, 27.0);
         gfx.draw_rounded_rect(seg_r, 12.0, al(rgba(255, 255, 255, 11)), 0, 0.0);
         let tw = (seg_w - 6.0) / 3.0;
+        let pill_x = seg_r.x + 2.0 + self.tools_tab_pill_spr.value.clamp(0.0, 2.0) * (tw + 1.0);
+        gfx.draw_elevated_card(Rect::new(pill_x, seg_r.y + 2.0, tw, 23.0), 9.0, al(rgba(255, 255, 255, 34)), al(top_hl));
         for (i, lbl) in tabs.iter().enumerate() {
             let tr = Rect::new(seg_r.x + 2.0 + i as f32 * (tw + 1.0), seg_r.y + 2.0, tw, 23.0);
             let act = self.tools_tab == i;
             let hv = tr.contains(mx, my);
-            if act {
-                gfx.draw_elevated_card(tr, 9.0, al(rgba(255, 255, 255, 34)), al(top_hl));
-            } else if hv {
+            if !act && hv {
                 gfx.draw_rounded_rect(tr, 9.0, al(rgba(255, 255, 255, 14)), 0, 0.0);
             }
             gfx.draw_text(tr, lbl, 11.0, 600, al(if act { COL_PRIMARY } else { COL_SECONDARY }), AlignH::Center, AlignV::Center, 0, 0.0);
@@ -1010,7 +1010,7 @@ impl NotchUi {
         }
     }
 
-    // ==================== PAGE: LIVE SYNCED LYRICS (604 x 248) ====================
+    // ==================== PAGE: LIVE SYNCED LYRICS (604 x 290) ====================
     pub(crate) fn draw_lyrics_page(
         &mut self,
         gfx: &mut GpuRenderer,
@@ -1026,52 +1026,167 @@ impl NotchUi {
         let left = cx - w * 0.5;
         let right = cx + w * 0.5;
         let pad = 12.0;
+        let accent = self.prefs.customization.accent_col();
         let al = move |c: u32| with_alpha(c, a);
 
+        // Header: < Home | Art + Song (Artist) | -0.5s  +0.0s  +0.5s | ×
         self.draw_home_pill(gfx, left + pad, pad, a, mx, my);
 
-        let song = if !hw.media.song.is_empty() { hw.media.song.as_str() } else { "Live Synced Lyrics" };
-        let cov_r = Rect::new(cx - 108.0, pad + 1.0, 24.0, 24.0);
-        let _ = gfx.draw_album_art(cov_r, 6.0, a);
-        gfx.draw_text(Rect::new(cx - 78.0, pad, 186.0, 26.0), song, 12.5, 600, al(COL_PRIMARY), AlignH::Left, AlignV::Center, FL_DISPLAY, -0.02);
+        let song = if !hw.media.song.is_empty() {
+            hw.media.song.as_str()
+        } else {
+            "Live Synced Lyrics"
+        };
+        let cov_r = Rect::new(left + pad + 76.0, pad + 1.0, 24.0, 24.0);
+        if !gfx.draw_album_art(cov_r, 6.0, a) {
+            gfx.draw_rounded_rect(cov_r, 6.0, al(rgba(255, 255, 255, 16)), 0, 0.0);
+            gfx.draw_icon(Icon::MusicNote, cov_r.x + 12.0, cov_r.y + 12.0, 11.0, al(COL_MUTED));
+        }
 
-        // Offset controls (-0.5s | 0.0s | +0.5s) — borderless tonal pills
-        let om = Rect::new(right - pad - 122.0, pad + 2.0, 38.0, 22.0);
-        let op = Rect::new(right - pad - 38.0, pad + 2.0, 38.0, 22.0);
+        let offset_left = right - pad - 156.0;
+        let title_x = cov_r.x + cov_r.w + 8.0;
+        let title_w = (offset_left - title_x - 8.0).max(80.0);
+        if !hw.media.artist.is_empty() {
+            gfx.draw_text(
+                Rect::new(title_x, pad - 1.0, title_w, 15.0),
+                song,
+                12.0,
+                600,
+                al(COL_PRIMARY),
+                AlignH::Left,
+                AlignV::Center,
+                FL_DISPLAY,
+                -0.02,
+            );
+            gfx.draw_text(
+                Rect::new(title_x, pad + 13.0, title_w, 13.0),
+                &hw.media.artist,
+                10.0,
+                400,
+                al(COL_MUTED),
+                AlignH::Left,
+                AlignV::Center,
+                0,
+                0.0,
+            );
+        } else {
+            gfx.draw_text(
+                Rect::new(title_x, pad, title_w, 26.0),
+                song,
+                12.5,
+                600,
+                al(COL_PRIMARY),
+                AlignH::Left,
+                AlignV::Center,
+                FL_DISPLAY,
+                -0.02,
+            );
+        }
+
+        // Offset controls (-0.5s | +0.0s reset | +0.5s) — borderless tonal pills
+        let om = Rect::new(right - pad - 156.0, pad + 2.0, 38.0, 22.0);
+        let oz = Rect::new(right - pad - 116.0, pad + 2.0, 44.0, 22.0);
+        let op = Rect::new(right - pad - 70.0, pad + 2.0, 38.0, 22.0);
         gfx.draw_rounded_rect(om, 7.0, al(rgba(255, 255, 255, if om.contains(mx, my) { 26 } else { 12 })), 0, 0.0);
         gfx.draw_text(om, "-0.5s", 10.0, 600, al(COL_SECONDARY), AlignH::Center, AlignV::Center, FL_TABULAR, 0.0);
         self.hits.push(HitZone { rect: om, kind: HitKind::LyricsOffset(-0.5) });
 
-        gfx.draw_text(Rect::new(right - pad - 82.0, pad + 2.0, 42.0, 22.0), &format!("{:+.1}s", self.lyrics_offset), 10.0, 600, al(COL_PRIMARY), AlignH::Center, AlignV::Center, FL_TABULAR, 0.0);
+        let has_offset = self.lyrics_offset.abs() > 0.05;
+        let oz_hv = oz.contains(mx, my);
+        if has_offset || oz_hv {
+            gfx.draw_rounded_rect(
+                oz,
+                7.0,
+                al(if has_offset {
+                    with_alpha(accent, if oz_hv { 0.28 } else { 0.18 })
+                } else {
+                    rgba(255, 255, 255, 16)
+                }),
+                0,
+                0.0,
+            );
+        }
+        gfx.draw_text(
+            oz,
+            &format!("{:+.1}s", self.lyrics_offset),
+            10.0,
+            600,
+            al(if has_offset { accent } else { COL_PRIMARY }),
+            AlignH::Center,
+            AlignV::Center,
+            FL_TABULAR,
+            0.0,
+        );
+        self.hits.push(HitZone { rect: oz, kind: HitKind::LyricsResetOffset });
 
         gfx.draw_rounded_rect(op, 7.0, al(rgba(255, 255, 255, if op.contains(mx, my) { 26 } else { 12 })), 0, 0.0);
         gfx.draw_text(op, "+0.5s", 10.0, 600, al(COL_SECONDARY), AlignH::Center, AlignV::Center, FL_TABULAR, 0.0);
         self.hits.push(HitZone { rect: op, kind: HitKind::LyricsOffset(0.5) });
 
-        let stage = Rect::new(left + pad, 46.0, w - pad * 2.0, h - 108.0);
-        if hw.media.song.is_empty() {
-            gfx.draw_text(stage, "Play a track to see Apple Music-style live synced lyrics", 13.0, 500, al(COL_MUTED), AlignH::Center, AlignV::Center, FL_DISPLAY, -0.01);
-        } else if hw.lyrics.loading {
-            gfx.draw_text(stage, "Fetching live synced lyrics...", 13.0, 500, al(COL_SECONDARY), AlignH::Center, AlignV::Center, FL_DISPLAY, -0.01);
-        } else if !hw.lyrics.lines.is_empty() {
-            // Smooth Apple Music-style sub-pixel spring scroll clipped cleanly to stage
-            gfx.push_rounded_clip(stage, 10.0);
+        self.draw_close_circle(gfx, right - pad - 26.0, pad, a, mx, my);
 
-            let glow_col = if self.has_alb_palette { self.alb_c1 } else { self.prefs.customization.accent_col() };
+        let stage = Rect::new(left + pad, 46.0, w - pad * 2.0, h - 114.0);
+        let has_synced = !hw.lyrics.lines.is_empty();
+        let has_plain = !hw.lyrics.plain.is_empty();
+
+        if hw.media.song.is_empty() {
+            gfx.draw_text(
+                stage,
+                "Play a track to see Apple Music-style live synced lyrics",
+                13.0,
+                500,
+                al(COL_MUTED),
+                AlignH::Center,
+                AlignV::Center,
+                FL_DISPLAY,
+                -0.01,
+            );
+        } else if hw.lyrics.loading {
+            gfx.draw_text(
+                stage,
+                "Fetching live synced lyrics...",
+                13.0,
+                500,
+                al(COL_SECONDARY),
+                AlignH::Center,
+                AlignV::Center,
+                FL_DISPLAY,
+                -0.01,
+            );
+        } else if has_synced || has_plain {
+            // Unified Apple Music-style smooth sub-pixel spring scroller for both synced & plain lyrics
+            let anim_on = hw.windows_animations && !self.prefs.customization.reduced_motion;
+            let glow_col = if self.prefs.customization.oklch_tint {
+                self.tint_anim.colors_rgba().0
+            } else if self.has_alb_palette {
+                self.alb_c1
+            } else {
+                accent
+            };
+
+            gfx.push_rounded_clip(stage, 12.0);
             gfx.draw_ambient_glow(
                 stage,
-                10.0,
+                12.0,
                 cx,
                 stage.y + stage.h * 0.5,
-                145.0,
+                165.0,
                 glow_col,
-                0.14 * a,
+                0.16 * a,
             );
 
+            let line_count = if has_synced {
+                hw.lyrics.lines.len() as i32
+            } else {
+                hw.lyrics.plain.len() as i32
+            };
             let scroll_idx = self.lyrics_scroll_px.value / LYRIC_ROW_H;
             let center_i = scroll_idx.round() as i32;
             let mid_y = stage.y + stage.h * 0.5 - LYRIC_ROW_H * 0.5;
-            let line_count = hw.lyrics.lines.len() as i32;
+            let surf_rgb = self.prefs.customization.surface_col();
+
+            // Bypass active press_scope while drawing transformed lyric lines
+            gfx.set_press_scope(None);
 
             for idx in (center_i - 3)..=(center_i + 3) {
                 if idx < 0 || idx >= line_count {
@@ -1087,39 +1202,67 @@ impl NotchUi {
                 let f = (1.0 - abs_d).clamp(0.0, 1.0);
                 let focus = f * f * (3.0 - 2.0 * f);
 
+                // Apple Music asymmetric opacity curve: upcoming lines stay slightly brighter than past lines
+                let is_past = dist < 0.0;
                 let mut line_alpha = if abs_d < 1.0 {
-                    0.48 + 0.52 * focus
+                    if is_past {
+                        0.30 + 0.70 * focus
+                    } else {
+                        0.50 + 0.50 * focus
+                    }
                 } else if abs_d < 2.0 {
                     let t = abs_d - 1.0;
-                    0.48 * (1.0 - t) + 0.18 * t
+                    if is_past {
+                        0.30 * (1.0 - t) + 0.15 * t
+                    } else {
+                        0.50 * (1.0 - t) + 0.24 * t
+                    }
                 } else {
-                    (0.18 * (1.0 - (abs_d - 2.0) / 0.85)).clamp(0.0, 0.18)
+                    let end_a = if is_past { 0.15 } else { 0.24 };
+                    (end_a * (1.0 - (abs_d - 2.0) / 0.85)).clamp(0.0, end_a)
                 };
                 if line_alpha <= 0.015 {
                     continue;
                 }
 
                 let ry = mid_y + dist * LYRIC_ROW_H;
-                let line_r = Rect::new(stage.x + 14.0, ry, stage.w - 28.0, LYRIC_ROW_H);
-                let hovered = stage.contains(mx, my) && line_r.contains(mx, my);
+                let line_cy = ry + LYRIC_ROW_H * 0.5;
+                let line_r = Rect::new(stage.x + 18.0, ry, stage.w - 36.0, LYRIC_ROW_H);
+                let hovered = has_synced && stage.contains(mx, my) && line_r.contains(mx, my);
                 if hovered && abs_d >= 0.45 {
-                    line_alpha = (line_alpha + 0.24).min(0.92);
+                    line_alpha = (line_alpha + 0.26).min(0.95);
                 }
 
-                // Quantize font size to 0.5pt steps so DirectWrite format cache stays tiny & fast
-                let raw_sz = if abs_d < 1.0 {
-                    12.5 + 4.5 * focus
+                // Smooth GPU sub-pixel scale (0.80 -> 1.04) + elastic velocity cascade wave
+                let scale = 0.80 + 0.24 * focus;
+                let cascade_dy = if anim_on {
+                    (dist * (-self.lyrics_scroll_px.velocity * 0.015)).clamp(-12.0, 12.0)
                 } else {
-                    (12.5 - 1.0 * (abs_d - 1.0).min(1.0)).max(11.5)
+                    0.0
                 };
-                let sz = (raw_sz * 2.0).round() * 0.5;
-                let wt = if focus > 0.52 { 700 } else if abs_d < 1.15 { 500 } else { 400 };
-                let (ts, ref txt) = hw.lyrics.lines[idx as usize];
 
+                let (ts_opt, txt) = if has_synced {
+                    let (ts, ref t) = hw.lyrics.lines[idx as usize];
+                    (Some(ts), t.as_str())
+                } else {
+                    (None, hw.lyrics.plain[idx as usize].as_str())
+                };
+
+                let wt = if focus > 0.52 { 700 } else if abs_d < 1.15 { 500 } else { 400 };
+                gfx.push_transform(0.0, cascade_dy, scale, scale, cx, line_cy);
+                if hovered && abs_d >= 0.45 {
+                    gfx.draw_rounded_rect(
+                        Rect::new(line_r.x + 24.0, line_r.y + 3.0, line_r.w - 48.0, line_r.h - 6.0),
+                        10.0,
+                        al(rgba(255, 255, 255, 16)),
+                        0,
+                        0.0,
+                    );
+                }
                 gfx.draw_text(
                     line_r,
                     txt,
-                    sz,
+                    17.0,
                     wt,
                     al(with_alpha(COL_PRIMARY, line_alpha)),
                     AlignH::Center,
@@ -1127,34 +1270,108 @@ impl NotchUi {
                     FL_DISPLAY,
                     -0.02,
                 );
+                gfx.pop_transform();
 
-                // Click any lyric line to seek the track straight to that line
-                if stage.contains(line_r.x + line_r.w * 0.5, line_r.y + line_r.h * 0.5) {
-                    self.hits.push(HitZone { rect: line_r, kind: HitKind::LyricsSeek(ts) });
+                // Click any synced lyric line to seek straight to that line
+                if let Some(ts) = ts_opt {
+                    if stage.contains(line_r.x + line_r.w * 0.5, line_cy) {
+                        self.hits.push(HitZone {
+                            rect: line_r,
+                            kind: HitKind::LyricsSeek(ts),
+                        });
+                    }
                 }
             }
 
-            gfx.pop_clip();
-        } else if !hw.lyrics.plain.is_empty() {
-            for (i, line) in hw.lyrics.plain.iter().take(5).enumerate() {
+            // Soft top & bottom glass edge fades so lyrics dissolve smoothly into obsidian surface
+            let fade_h = 26.0;
+            gfx.draw_v_fade(
+                Rect::new(stage.x, stage.y, stage.w, fade_h),
+                with_alpha(surf_rgb, a),
+                with_alpha(surf_rgb, 0.0),
+            );
+            gfx.draw_v_fade(
+                Rect::new(stage.x, stage.y + stage.h - fade_h, stage.w, fade_h),
+                with_alpha(surf_rgb, 0.0),
+                with_alpha(surf_rgb, a),
+            );
+
+            // Subtle badge for unsynced plain lyrics
+            if !has_synced && has_plain {
+                let ub = Rect::new(stage.x + stage.w - 102.0, stage.y + 6.0, 94.0, 19.0);
+                gfx.draw_rounded_rect(ub, 9.5, al(rgba(255, 255, 255, 18)), 0, 0.0);
                 gfx.draw_text(
-                    Rect::new(stage.x + 12.0, stage.y + 8.0 + i as f32 * 26.0, stage.w - 24.0, 24.0),
-                    line,
-                    12.5,
-                    500,
-                    al(if i == 0 { COL_PRIMARY } else { COL_SECONDARY }),
+                    ub,
+                    "Unsynced · Scroll",
+                    9.5,
+                    600,
+                    al(COL_SECONDARY),
                     AlignH::Center,
                     AlignV::Center,
                     0,
                     0.0,
                 );
             }
+
+            // Compact "Follow" pill when user manually scrolled away from live playback
+            if self.lyrics_browse_until.is_some() {
+                let fb = Rect::new(stage.x + stage.w - 64.0, stage.y + stage.h - 26.0, 56.0, 20.0);
+                let fhv = fb.contains(mx, my);
+                gfx.draw_rounded_rect(
+                    fb,
+                    10.0,
+                    al(with_alpha(accent, if fhv { 0.34 } else { 0.22 })),
+                    al(with_alpha(accent, 0.50)),
+                    1.0,
+                );
+                gfx.draw_text(
+                    fb,
+                    "Follow",
+                    10.0,
+                    600,
+                    al(COL_PRIMARY),
+                    AlignH::Center,
+                    AlignV::Center,
+                    0,
+                    0.0,
+                );
+                self.hits.push(HitZone {
+                    rect: fb,
+                    kind: HitKind::LyricsResumeFollow,
+                });
+            }
+
+            gfx.pop_clip();
         } else {
-            gfx.draw_text(Rect::new(stage.x, stage.y + 34.0, stage.w, 28.0), &hw.media.song, 18.0, 700, al(COL_PRIMARY), AlignH::Center, AlignV::Center, FL_DISPLAY, -0.02);
-            gfx.draw_text(Rect::new(stage.x, stage.y + 66.0, stage.w, 20.0), &hw.media.artist, 12.5, 500, al(COL_SECONDARY), AlignH::Center, AlignV::Center, 0, 0.0);
             gfx.draw_text(
-                Rect::new(stage.x, stage.y + 92.0, stage.w, 18.0),
-                &format!("No synced lyrics found · {} / {}", fmt_mmss(hw.media.live_pos_sec()), fmt_mmss(hw.media.dur_sec)),
+                Rect::new(stage.x, stage.y + 38.0, stage.w, 28.0),
+                &hw.media.song,
+                18.0,
+                700,
+                al(COL_PRIMARY),
+                AlignH::Center,
+                AlignV::Center,
+                FL_DISPLAY,
+                -0.02,
+            );
+            gfx.draw_text(
+                Rect::new(stage.x, stage.y + 70.0, stage.w, 20.0),
+                &hw.media.artist,
+                12.5,
+                500,
+                al(COL_SECONDARY),
+                AlignH::Center,
+                AlignV::Center,
+                0,
+                0.0,
+            );
+            gfx.draw_text(
+                Rect::new(stage.x, stage.y + 96.0, stage.w, 18.0),
+                &format!(
+                    "No synced lyrics found · {} / {}",
+                    fmt_mmss(hw.media.live_pos_sec()),
+                    fmt_mmss(hw.media.dur_sec)
+                ),
                 11.0,
                 500,
                 al(COL_MUTED),
@@ -1165,11 +1382,49 @@ impl NotchUi {
             );
         }
 
-        let seek_r = Rect::new(left + pad + 12.0, h - 56.0, w - pad * 2.0 - 24.0, 4.0);
+        // Bottom seek bar + live timestamps + centered transport controls
+        let dur_s = if hw.media.dur_sec > 0.5 { hw.media.dur_sec } else { be.media.dur_sec };
+        let pos_s = if let Some(f) = self.seek_scrub_frac {
+            f * dur_s
+        } else if let Some((f, _)) = self.seek_hold {
+            f * dur_s
+        } else if hw.media.dur_sec > 0.5 {
+            hw.media.live_pos_sec()
+        } else {
+            be.media.pos_sec
+        };
+
+        let seek_r = Rect::new(left + pad + 48.0, h - 55.0, w - pad * 2.0 - 96.0, 4.0);
+        gfx.draw_text(
+            Rect::new(left + pad + 4.0, h - 61.0, 40.0, 16.0),
+            &fmt_mmss(pos_s),
+            10.0,
+            500,
+            al(COL_MUTED),
+            AlignH::Left,
+            AlignV::Center,
+            FL_TABULAR,
+            0.0,
+        );
         self.draw_smooth_seek_bar(gfx, seek_r, a, mx, my);
+        gfx.draw_text(
+            Rect::new(right - pad - 44.0, h - 61.0, 40.0, 16.0),
+            &fmt_mmss(dur_s),
+            10.0,
+            500,
+            al(COL_MUTED),
+            AlignH::Right,
+            AlignV::Center,
+            FL_TABULAR,
+            0.0,
+        );
 
         let playing = hw.media.playing || be.media.playing;
-        let btns = [(Icon::Prev, "prev_track", false), (if playing { Icon::Pause } else { Icon::Play }, "play_pause", true), (Icon::Next, "next_track", false)];
+        let btns = [
+            (Icon::Prev, "prev_track", false),
+            (if playing { Icon::Pause } else { Icon::Play }, "play_pause", true),
+            (Icon::Next, "next_track", false),
+        ];
         for (i, (ico, cmd, primary)) in btns.iter().enumerate() {
             let bw = if *primary { 34.0 } else { 28.0 };
             let bx = match i {
@@ -1177,7 +1432,7 @@ impl NotchUi {
                 1 => cx - 17.0,
                 _ => cx + 25.0,
             };
-            let br = Rect::new(bx, h - 42.0, bw, 25.0);
+            let br = Rect::new(bx, h - 41.0, bw, 25.0);
             let hv = br.contains(mx, my);
             if *primary {
                 gfx.draw_rounded_rect(br, 10.0, al(rgba(255, 255, 255, if hv { 255 } else { 236 })), 0, 0.0);

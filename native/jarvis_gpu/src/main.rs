@@ -1102,7 +1102,7 @@ fn main() {
         if let Some(u_txt) = update_msg.lock().ok().and_then(|mut g| g.take()) {
             let avail = u_txt.contains("available");
             ui.on_update_result(if avail { u_txt.clone() } else { "v3.0.0".into() }, avail, u_txt.clone());
-            ui.push_toast("J.A.R.V.I.S Updater", u_txt, rgba(48, 209, 88, 255), 4);
+            ui.push_toast("NotchFly Updater", u_txt, rgba(48, 209, 88, 255), 4);
         }
 
         // Drain AirDrop legacy received file notifications + Workstream G Mobile Companion v2 items
@@ -1651,13 +1651,9 @@ fn main() {
         let just_released = !lbtn && prev_lbtn;
         prev_lbtn = lbtn;
 
-        // Per-pixel Win32 click-through tracking horizontal offset cleanly!
+        // Per-pixel Win32 click-through tracking horizontal offset + trailing live-activity bubbles!
         let cx = ui.center_x();
-        let inside_notch = if ui.cur_h <= 2.0 && !ui.is_expanded() {
-            false
-        } else {
-            (mx - cx).abs() <= (ui.cur_w * 0.5 + ui.cur_ear) && my >= -2.0 && my <= (ui.cur_h + 2.0)
-        };
+        let inside_notch = ui.hit_test_overlay(mx, my);
         // Only activate OLE file-drop capture if a drag started OUTSIDE the top bar (never hijack normal clicks on tabs/buttons near the notch!)
         let in_drag_zone = (mx - cx).abs() <= (ui.cur_w * 0.5 + 48.0).max(200.0)
             && my >= -4.0

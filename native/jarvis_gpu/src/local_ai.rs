@@ -36,6 +36,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const LOCAL_ENDPOINTS: &[(&str, &str)] = &[
     ("127.0.0.1:1234", "LM Studio"),
+    ("127.0.0.1:11434", "Ollama"),
     ("127.0.0.1:8080", "llama.cpp"),
 ];
 
@@ -365,7 +366,7 @@ pub fn chat_completion_sync(user_prompt: &str) -> Option<String> {
         "messages": [
             {
                 "role": "system",
-                "content": "You are J.A.R.V.I.S, a sharp, concise British desktop AI assistant. Address the user as 'Sir' when natural and reply concisely without <think> blocks."
+                "content": "You are NotchFly, a sharp, concise desktop AI assistant. Reply concisely and clearly without <think> blocks."
             },
             { "role": "user", "content": user_prompt }
         ]
@@ -512,7 +513,7 @@ fn run_tool_and_summarize(ep: &LocalAiStatus, user_prompt: &str, name: &str, arg
         "messages": [
             {
                 "role": "system",
-                "content": "You are J.A.R.V.I.S. Summarize the tool result concisely in 1-2 plain sentences for Sir. Never output <tool_call> or <think> tags."
+                "content": "You are NotchFly. Summarize the tool result concisely in 1-2 plain sentences. Never output <tool_call> or <think> tags."
             },
             {
                 "role": "user",
@@ -547,8 +548,8 @@ fn run_tool_and_summarize(ep: &LocalAiStatus, user_prompt: &str, name: &str, arg
 }
 
 fn read_bridge_token() -> Option<String> {
-    let appdata = std::env::var("APPDATA").ok()?;
-    let p = PathBuf::from(appdata).join("JARVIS-Notch").join("bridge_token");
+    let _ = std::env::var("APPDATA").ok()?;
+    let p = crate::prefs::data_dir().join("bridge_token");
     let tok = std::fs::read_to_string(p).ok()?.trim().to_string();
     if tok.len() >= 16 { Some(tok) } else { None }
 }

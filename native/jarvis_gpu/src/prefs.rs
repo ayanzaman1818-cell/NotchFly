@@ -227,10 +227,10 @@ impl Default for CustomizationPrefs {
             fullscreen_mode: FullscreenMode::Hide,
             fullscreen_allow_apps: Vec::new(),
             fullscreen_deny_apps: Vec::new(),
-            orb_v2: false,
-            micro_morphs: false,
-            oklch_tint: false,
-            improved_glass: false,
+            orb_v2: true,
+            micro_morphs: true,
+            oklch_tint: true,
+            improved_glass: true,
             reduced_motion: false,
         }
     }
@@ -482,11 +482,94 @@ impl Default for TtsBackend {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub enum AiProvider {
+    Local,
+    OpenAI,
+    Anthropic,
+    Gemini,
+    Groq,
+    OpenRouter,
+    Custom,
+}
+
+impl AiProvider {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Local => "Local (LM Studio / Ollama)",
+            Self::OpenAI => "OpenAI",
+            Self::Anthropic => "Anthropic (Claude)",
+            Self::Gemini => "Google Gemini",
+            Self::Groq => "Groq",
+            Self::OpenRouter => "OpenRouter",
+            Self::Custom => "Custom OpenAI-Compat",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Local => "Local",
+            Self::OpenAI => "OpenAI",
+            Self::Anthropic => "Anthropic",
+            Self::Gemini => "Gemini",
+            Self::Groq => "Groq",
+            Self::OpenRouter => "OpenRouter",
+            Self::Custom => "Custom",
+        }
+    }
+
+    pub fn default_base_url(self) -> &'static str {
+        match self {
+            Self::Local => "http://127.0.0.1:1234/v1",
+            Self::OpenAI => "https://api.openai.com/v1",
+            Self::Anthropic => "https://api.anthropic.com/v1",
+            Self::Gemini => "https://generativelanguage.googleapis.com/v1beta/openai",
+            Self::Groq => "https://api.groq.com/openai/v1",
+            Self::OpenRouter => "https://openrouter.ai/api/v1",
+            Self::Custom => "",
+        }
+    }
+
+    pub fn default_model(self) -> &'static str {
+        match self {
+            Self::Local => "local-model",
+            Self::OpenAI => "gpt-4o-mini",
+            Self::Anthropic => "claude-sonnet-4-5",
+            Self::Gemini => "gemini-2.5-flash",
+            Self::Groq => "llama-3.3-70b-versatile",
+            Self::OpenRouter => "openai/gpt-4o-mini",
+            Self::Custom => "",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Local => Self::OpenAI,
+            Self::OpenAI => Self::Anthropic,
+            Self::Anthropic => Self::Gemini,
+            Self::Gemini => Self::Groq,
+            Self::Groq => Self::OpenRouter,
+            Self::OpenRouter => Self::Custom,
+            Self::Custom => Self::Local,
+        }
+    }
+}
+
+impl Default for AiProvider {
+    fn default() -> Self {
+        Self::Local
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GeneralPrefs {
     pub user_name: String,
     pub city: String,
+    pub ai_provider: AiProvider,
+    pub ai_api_key: String,
+    pub ai_model: String,
+    pub ai_base_url: String,
     pub gemini_key: String,
     pub groq_key: String,
     pub wake_word: bool,
@@ -509,8 +592,12 @@ pub struct GeneralPrefs {
 impl Default for GeneralPrefs {
     fn default() -> Self {
         Self {
-            user_name: "Sir".into(),
+            user_name: "User".into(),
             city: "Dhaka".into(),
+            ai_provider: AiProvider::Local,
+            ai_api_key: String::new(),
+            ai_model: String::new(),
+            ai_base_url: String::new(),
             gemini_key: String::new(),
             groq_key: String::new(),
             wake_word: true,
@@ -558,6 +645,7 @@ pub struct TaskItem {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NotchPrefs {
+    pub prefs_version: u32,
     pub customization: CustomizationPrefs,
     pub keybinds: KeybindPrefs,
     pub general: GeneralPrefs,
@@ -570,6 +658,7 @@ pub struct NotchPrefs {
 impl Default for NotchPrefs {
     fn default() -> Self {
         Self {
+            prefs_version: 1,
             customization: CustomizationPrefs::default(),
             keybinds: KeybindPrefs::default(),
             general: GeneralPrefs::default(),
@@ -584,11 +673,29 @@ impl Default for NotchPrefs {
     }
 }
 
-fn prefs_path() -> PathBuf {
+/// Returns `%APPDATA%\NotchFly`, automatically migrating saved settings & tokens from legacy
+/// `%APPDATA%\JARVIS-Notch` on first run so existing users lose nothing.
+pub fn data_dir() -> PathBuf {
     let base = std::env::var_os("APPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
-    base.join("JARVIS-Notch").join("prefs.json")
+    let new_dir = base.join("NotchFly");
+    let legacy_dir = base.join("JARVIS-Notch");
+    if !new_dir.join("prefs.json").exists() && legacy_dir.exists() {
+        let _ = fs::create_dir_all(&new_dir);
+        for fname in ["prefs.json", "bridge_token", "activity_token"] {
+            let src = legacy_dir.join(fname);
+            let dst = new_dir.join(fname);
+            if src.exists() && !dst.exists() {
+                let _ = fs::copy(&src, &dst);
+            }
+        }
+    }
+    new_dir
+}
+
+fn prefs_path() -> PathBuf {
+    data_dir().join("prefs.json")
 }
 
 fn read_env_key(key: &str) -> Option<String> {
@@ -651,6 +758,16 @@ impl NotchPrefs {
         } else {
             Self::default()
         };
+
+        // Migrate v0 prefs once to enable transitions & polish flags by default
+        if prefs.prefs_version < 1 {
+            prefs.customization.orb_v2 = true;
+            prefs.customization.micro_morphs = true;
+            prefs.customization.oklch_tint = true;
+            prefs.customization.improved_glass = true;
+            prefs.prefs_version = 1;
+            prefs.save();
+        }
 
         // Auto-hydrate Groq & Gemini keys from .env when not explicitly set in prefs.json
         if prefs.general.groq_key.trim().is_empty() {
