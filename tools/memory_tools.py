@@ -59,3 +59,51 @@ async def list_memories(ctx: ToolContext, query: str = "") -> str:
 async def set_preference(ctx: ToolContext, key: str, value: str) -> str:
     db.set_preference(key, value, user_id=ctx.user_id)
     return f"Preference '{key.strip().lower()}' saved."
+
+
+@tool(
+    "list_learned_knowledge",
+    "Inspect facts, behavioral rules, playbooks, daily episodes, or world knowledge JARVIS has silently learned over time.",
+    {
+        "kind": {
+            "type": "string",
+            "enum": ["", "fact", "rule", "playbook", "episode", "world_fact"],
+            "description": "Optional filter by kind (leave empty for all).",
+        },
+        "query": {
+            "type": "string",
+            "description": "Optional keyword filter.",
+        },
+        "limit": {
+            "type": "integer",
+            "description": "Maximum number of items to return (default 15).",
+        },
+    },
+)
+async def list_learned_knowledge(
+    ctx: ToolContext, kind: str = "", query: str = "", limit: int = 15
+) -> str:
+    items = db.list_learned_items(
+        kind=kind,
+        query=query,
+        limit=max(1, min(int(limit or 15), 40)),
+        user_id=ctx.user_id,
+    )
+    if not items:
+        return "No silently learned items stored yet."
+    lines = [
+        f"- [{str(it['kind']).upper()}] {it['title']}: {str(it['content'])[:180]}"
+        for it in items
+    ]
+    return "\n".join(lines)
+
+
+@tool(
+    "forget_learned_item",
+    "Delete silently learned facts, rules, playbooks, or world knowledge matching a keyword.",
+    {"query": {"type": "string", "description": "Keyword or title substring to delete."}},
+    ["query"],
+)
+async def forget_learned_item(ctx: ToolContext, query: str) -> str:
+    removed = db.delete_learned_items(query, user_id=ctx.user_id)
+    return f"Deleted {removed} learned item(s)."

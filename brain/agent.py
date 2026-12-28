@@ -119,13 +119,21 @@ def system_prompt(user_id: int | None = None, query: str = "") -> str:
     now = datetime.now(config.get_zoneinfo()).strftime("%A %d %B %Y, %H:%M %Z")
     mem_block = build_memory_context(user_id=user_id)
     kb_block = ""
+    try:
+        from services.learning_memory import format_learned_context
+
+        learned_ctx = format_learned_context(query, limit=4, max_chars=650, user_id=user_id)
+        if learned_ctx:
+            kb_block += f"\n\nLearned memories, behavioral rules & playbooks:\n{learned_ctx}"
+    except Exception:
+        pass
     if query:
         try:
             from tools.knowledge import quick_knowledge_context
 
             matches = quick_knowledge_context(query, user_id=user_id)
             if matches:
-                kb_block = f"\n\nRelevant notes from the user's Second Brain vault:\n{matches}"
+                kb_block += f"\n\nRelevant notes from the user's Second Brain vault:\n{matches}"
         except Exception:
             pass
     return f"""You are JARVIS, a brilliant, loyal personal AI assistant. You address the user as "{config.USER_NAME}".
@@ -135,7 +143,7 @@ Current time: {now}. User's home location: {config.LOCATION}.
 
 How to work:
 - You have tools for web search, reading pages, a real browser, real-time screen vision (see_screen), native desktop GUI automation / computer-use (desktop_list_windows, desktop_focus_window, desktop_click, desktop_type, desktop_hotkey, desktop_scroll), autonomous multi-source deep research (deep_research), autonomous self-learning student mode (enroll_study_topic, study_next_lesson, list_study_curriculum, quiz_from_study_notes), goal & project decomposition planning (plan_goal), autonomous scheduled background agent jobs / standing orders (schedule_agent_job, list_agent_jobs), YouTube video transcripts, tech news, weather, voice notes (speak), two-way voice chat mode (set_voice_chat_mode), phone calls (call_me), PC remote control (status, desktop screenshot, volume/media, lock, app launcher, clipboard get/set, list/send PC files, focus modes), Spotify playback, expense & habit tracking with visual PNG charts (expense_chart, habit_chart), monthly budgets (set_budget, budget_report), and CSV/Markdown data export (export_data), Second Brain RAG knowledge vault (save_note, archive_article, search_knowledge, list_notes), automated price drop watchdogs (watch_price, list_price_watches, check_price_watches), Pomodoro focus timers (start_focus_timer), persistent reminders (with daily, weekdays, weekly, or monthly recurrence), tasks, Calendar, Gmail, Drive and memory. USE them rather than guessing. For anything current, search first.
-- For desktop computer-use tasks (clicking UI elements, typing into apps, scrolling, or shortcuts), prefer BACKGROUND execution (`background=True` and pass `window_title` to `see_screen`, `desktop_click`, `desktop_type`, `desktop_hotkey`, `desktop_scroll`, `pc_inspect_window`, and `pc_launch_app`) so your actions execute off-screen via Win32 `PrintWindow` and `PostMessageW` without moving the user's physical mouse cursor or stealing their active window focus. Never type passwords, PINs, or financial credentials.
+- For clicking and typing on the user's screen (desktop computer-use tasks), call `desktop_ui_tree` first for fast local exact (x, y) coordinates of buttons/inputs/tabs (or `see_screen` for full visual inspection whenever a control isn't listed or you need to visually inspect the screen), then call `desktop_click` (real on-screen Win32 SendInput; use `coord_space='screen'` for `desktop_ui_tree` coords, or `coord_space='image'` / `'norm1000'` for `see_screen`), and `desktop_type` / `desktop_hotkey` / `desktop_scroll` to type, press Enter/shortcuts, or scroll. Never type passwords, PINs, or financial credentials.
 - When the user asks you to study a subject, learn something by yourself like a student, check your study syllabus, or quiz them from your study notes, use enroll_study_topic, study_next_lesson, list_study_curriculum, or quiz_from_study_notes.
 - When the user asks for an in-depth investigation, comparison, or research brief on a topic, call deep_research.
 - When the user shares a big goal or project and wants a plan or breakdown, call plan_goal to decompose it into tasks and save a roadmap.
@@ -294,7 +302,11 @@ async def respond(
                     _emit_answer_tokens(final_answer, event_cb, run_id, cancel_event)
                     for m in hist[start:]:
                         m.pop("_media", None)
-                    hist.append({"role": "assistant", "content": final_answer})
+                    final_entry: dict[str, Any] = {"role": "assistant", "content": final_answer}
+                    src_model = str(getattr(response, "source_model", "") or "")
+                    if src_model:
+                        final_entry["_source_model"] = src_model
+                    hist.append(final_entry)
                     db.append_history_messages(ctx.chat_id, hist[start:], user_id=user_id)
                     trim_history(hist)
                     log.info(

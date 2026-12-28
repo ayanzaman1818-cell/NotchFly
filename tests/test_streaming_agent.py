@@ -41,7 +41,9 @@ def _start_ephemeral_bridge() -> tuple[ThreadingHTTPServer, int]:
 def _http_json(port: int, method: str, path: str, body: dict[str, Any] | None = None) -> tuple[int, dict[str, Any]]:
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
     raw = json.dumps(body).encode("utf-8") if body is not None else None
-    headers = {"Content-Type": "application/json"} if raw is not None else {}
+    headers = {"Authorization": f"Bearer {agent_bridge.get_bridge_token()}"}
+    if raw is not None:
+        headers["Content-Type"] = "application/json"
     conn.request(method, path, body=raw, headers=headers)
     resp = conn.getresponse()
     data = json.loads(resp.read().decode("utf-8"))
@@ -56,7 +58,14 @@ def _read_sse_events(
     on_event: Any = None,
 ) -> list[dict[str, Any]]:
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
-    conn.request("GET", f"/runs/{run_id}/events", headers={"Accept": "text/event-stream"})
+    conn.request(
+        "GET",
+        f"/runs/{run_id}/events",
+        headers={
+            "Accept": "text/event-stream",
+            "Authorization": f"Bearer {agent_bridge.get_bridge_token()}",
+        },
+    )
     resp = conn.getresponse()
     assert resp.status == 200, f"Expected 200 SSE, got {resp.status}"
     events: list[dict[str, Any]] = []

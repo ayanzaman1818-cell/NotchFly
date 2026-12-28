@@ -461,6 +461,13 @@ impl BackendBridge {
     }
 }
 
+fn read_bridge_token() -> Option<String> {
+    let appdata = std::env::var("APPDATA").ok()?;
+    let p = std::path::PathBuf::from(appdata).join("JARVIS-Notch").join("bridge_token");
+    let tok = std::fs::read_to_string(p).ok()?.trim().to_string();
+    if tok.len() >= 16 { Some(tok) } else { None }
+}
+
 fn http_request(method: &str, path: &str, body: Option<&[u8]>, timeout_ms: u64) -> Option<Vec<u8>> {
     let addr: SocketAddr = BACKEND_ADDR.parse().ok()?;
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(220)).ok()?;
@@ -472,6 +479,9 @@ fn http_request(method: &str, path: &str, body: Option<&[u8]>, timeout_ms: u64) 
     let mut req = format!(
         "{method} {path} HTTP/1.1\r\nHost: {BACKEND_ADDR}\r\nConnection: close\r\n"
     );
+    if let Some(tok) = read_bridge_token() {
+        req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
+    }
     if !body_bytes.is_empty() {
         req.push_str(&format!(
             "Content-Type: application/json\r\nContent-Length: {}\r\n",

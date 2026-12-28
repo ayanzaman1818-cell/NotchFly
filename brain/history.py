@@ -82,7 +82,13 @@ def history_to_gemini(messages: list[dict[str, Any]]) -> tuple[str, list[dict[st
                     }
                     if call.get("id"):
                         function_call["id"] = call["id"]
-                    parts.append({"functionCall": function_call})
+                    parts.append(
+                        {
+                            "functionCall": function_call,
+                            # Official Gemini 3.x sentinel for cross-model/synthesized tool calls (e.g. Qwen3-4B -> Gemini Vision Bridge)
+                            "thoughtSignature": "context_engineering_is_the_way_to_go",
+                        }
+                    )
                 contents.append({"role": "model", "parts": parts})
             elif message.get("content"):
                 contents.append(

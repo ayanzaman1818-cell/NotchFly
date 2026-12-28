@@ -26,6 +26,7 @@ mod notifications;
 mod orb;
 mod prefs;
 mod spring;
+mod theme_tokens;
 mod tint;
 mod tray;
 mod ui;
@@ -487,7 +488,7 @@ fn enumerate_monitors() -> Vec<MonitorRect> {
     list
 }
 
-fn apply_overlay_styles(hwnd: HWND, ignore_cursor: bool, allow_activate: bool, pure_dcomp: bool) {
+fn apply_overlay_styles(hwnd: HWND, ignore_cursor: bool, allow_activate: bool) {
     unsafe {
         let cur_style = GetWindowLongPtrW(hwnd, GWL_STYLE);
         let vis_bit = cur_style & (WS_VISIBLE as isize);
@@ -495,12 +496,11 @@ fn apply_overlay_styles(hwnd: HWND, ignore_cursor: bool, allow_activate: bool, p
             ((WS_POPUP | WS_CLIPSIBLINGS | WS_CLIPCHILDREN) as isize) | vis_bit;
 
         let cur_ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        // NOTE: On Windows, WS_EX_TRANSPARENT only passes clicks through to other processes
+        // when paired with WS_EX_LAYERED! Omitting WS_EX_LAYERED causes the 920x540 canvas
+        // to intercept clicks surrounding the notch.
         let click_through_bits = if ignore_cursor {
-            if pure_dcomp {
-                WS_EX_TRANSPARENT
-            } else {
-                WS_EX_TRANSPARENT | WS_EX_LAYERED
-            }
+            WS_EX_TRANSPARENT | WS_EX_LAYERED
         } else {
             0
         };
@@ -574,20 +574,6 @@ fn get_clipboard_text() -> Option<String> {
     }
 }
 
-fn days_in_month(year: i32, month: i32) -> i32 {
-    match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        _ => {
-            if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 {
-                29
-            } else {
-                28
-            }
-        }
-    }
-}
-
 fn local_clock_strings(use_24h: bool) -> (String, String, String) {
     unsafe {
         let mut st = zeroed();
@@ -631,7 +617,32 @@ fn local_clock_strings(use_24h: bool) -> (String, String, String) {
 }
 
 fn open_url(url: &str) {
-    let wide: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.contains(['\r', '\n', '\0']) {
+        return;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    let is_web = low.starts_with("https://") || low.starts_with("http://");
+    if !is_web {
+        // Only allow opening existing non-executable local files (never ms-msdt:, .exe, .bat, .ps1, .lnk, etc.)
+        let p = std::path::Path::new(trimmed);
+        if !p.is_file() {
+            return;
+        }
+        let ext = p
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        const BLOCKED_EXTS: &[&str] = &[
+            "exe", "bat", "cmd", "ps1", "vbs", "vbe", "js", "jse", "msi", "msp",
+            "scr", "com", "hta", "lnk", "reg", "pif", "cpl", "wsf", "wsh", "jar",
+        ];
+        if BLOCKED_EXTS.contains(&ext.as_str()) {
+            return;
+        }
+    }
+    let wide: Vec<u16> = trimmed.encode_utf16().chain(std::iter::once(0)).collect();
     let op: Vec<u16> = "open".encode_utf16().chain(std::iter::once(0)).collect();
     unsafe {
         ShellExecuteW(null_mut(), op.as_ptr(), wide.as_ptr(), null_mut(), null_mut(), SW_SHOWNORMAL);
@@ -1005,8 +1016,9 @@ fn main() {
     let mut last_cover_seq: u64 = 0;
     let mut last_gsmtc_cover_seq: u64 = 0;
     let mut prev_lbtn = false;
-    let mut prev_hk: [bool; 7] = [false; 7];
-    let mut prev_hold_dict = false;
+    let mut prev_hk: [bool; 9] = [false; 9];
+    let mut prev_hold_ask = false;
+    let mut prev_voice_rec = false;
     let mut pre_duck_vol: Option<f32> = None;
     let mut prev_hk_esc = false;
     let mut prev_fg: isize = 0;
@@ -1020,7 +1032,7 @@ fn main() {
     let mut idle_clean_frames: u8 = 0;
     let mut last_ignore = true;
     let mut last_allow_act = false;
-    let mut last_pure_dcomp = ui.prefs.customization.win_event_fullscreen;
+    let mut drag_started_outside = false;
     let mut barge_speech_since: Option<Instant> = None;
     let mut cached_win_anims = windows_animations_enabled();
     let mut last_win_anims_poll = Instant::now();
@@ -1198,6 +1210,7 @@ fn main() {
         // Drain Native VoiceOS Whisper outcomes
         if let Some(out) = voice_engine.pop_outcome() {
             ui.voice_listening = false;
+            ui.voice_is_dictating = false;
             if let Some(vol) = pre_duck_vol.take() {
                 let _ = audio_tx.send(AudioCmd::SetVolume(vol));
             }
@@ -1304,7 +1317,7 @@ fn main() {
             UiAction::CopyText(t) => set_clipboard_text(&t),
             UiAction::UpdateCity(c) => weather_watcher.set_city(c),
             UiAction::NeedsWindowFocus(true) => {
-                apply_overlay_styles(hwnd, false, true, ui.prefs.customization.win_event_fullscreen);
+                apply_overlay_styles(hwnd, false, true);
                 unsafe { SetForegroundWindow(hwnd) };
             }
             _ => {}
@@ -1315,7 +1328,7 @@ fn main() {
                 CMD_EXPAND => ui.toggle_hud(),
                 CMD_CHAT => {
                     ui.open_chat();
-                    apply_overlay_styles(hwnd, false, true, ui.prefs.customization.win_event_fullscreen);
+                    apply_overlay_styles(hwnd, false, true);
                     unsafe { SetForegroundWindow(hwnd) };
                 }
                 CMD_MONITOR => {
@@ -1376,21 +1389,31 @@ fn main() {
                 hotkey_pressed(&kb.dropzone, ctrl, alt, shift),
                 hotkey_pressed(&kb.quick_memo, ctrl, alt, shift),
                 hotkey_pressed(&kb.mute_voice, ctrl, alt, shift),
+                hotkey_pressed(&kb.dictate_toggle, ctrl, alt, shift),
+                hotkey_pressed(&kb.repaste, ctrl, alt, shift),
             ];
             if checks[0] && !prev_hk[0] { ui.toggle_hud(); }
+            // Ask J.A.R.V.I.S. hotkey (default Ctrl+Alt+Space) -> same sleek compact Listening pill as Dictate / Wake Word!
             if checks[1] && !prev_hk[1] {
-                ui.open_orb();
-                if ui.prefs.general.duck_audio && pre_duck_vol.is_none() {
-                    pre_duck_vol = Some(hw_snap.master_vol);
-                    let _ = audio_tx.send(AudioCmd::SetVolume((hw_snap.master_vol * 0.25).min(0.22)));
-                }
-                voice_engine.start_recording(ui.prefs.general.groq_key.clone(), ui.voice_polish_style, false);
-                bridge.post_async("/voice-toggle", "{}".to_string());
-                if ui.prefs.customization.sound_effects {
-                    play_wav_async(&cache_wav("ping.wav"));
+                if voice_engine.is_recording() {
+                    ui.voice_listening = false;
+                    ui.voice_is_dictating = false;
+                    voice_engine.stop_recording();
+                } else {
+                    ui.start_compact_wake_listening();
+                    ui.speak_next_reply = ui.prefs.general.speak_reply;
+                    if ui.prefs.general.duck_audio && pre_duck_vol.is_none() {
+                        pre_duck_vol = Some(hw_snap.master_vol);
+                        let _ = audio_tx.send(AudioCmd::SetVolume((hw_snap.master_vol * 0.25).min(0.22)));
+                    }
+                    voice_engine.start_vad_recording(ui.prefs.general.groq_key.clone(), ui.voice_polish_style);
+                    bridge.post_async("/voice-toggle", "{}".to_string());
+                    if ui.prefs.customization.sound_effects {
+                        play_wav_async(&cache_wav("ping.wav"));
+                    }
                 }
             }
-            // Hold-to-Dictate Key (Right Alt / Right Ctrl / Caps Lock / F8)
+            // Hold-to-Ask J.A.R.V.I.S. Key (default Right Alt / Right Ctrl / Caps Lock / F8) -> Compact Notch Pill!
             let hold_vk: Option<u16> = match ui.prefs.keybinds.dictate_hold {
                 prefs::HoldKey::RightAlt => Some(0xA5),
                 prefs::HoldKey::RightCtrl => Some(0xA3),
@@ -1399,37 +1422,82 @@ fn main() {
                 prefs::HoldKey::Disabled => None,
             };
             let hold_now = hold_vk.map(key_down).unwrap_or(false);
-            if hold_now && !prev_hold_dict && !voice_engine.is_recording() {
+            if hold_now && !prev_hold_ask && !voice_engine.is_recording() {
+                ui.start_compact_wake_listening();
+                ui.speak_next_reply = ui.prefs.general.speak_reply;
                 if ui.prefs.general.duck_audio && pre_duck_vol.is_none() {
                     pre_duck_vol = Some(hw_snap.master_vol);
                     let _ = audio_tx.send(AudioCmd::SetVolume((hw_snap.master_vol * 0.25).min(0.22)));
                 }
-                voice_engine.start_recording(ui.prefs.general.groq_key.clone(), ui.voice_polish_style, true);
-            } else if !hold_now && prev_hold_dict && voice_engine.is_recording() {
+                voice_engine.start_recording(ui.prefs.general.groq_key.clone(), ui.voice_polish_style, false);
+                if ui.prefs.customization.sound_effects {
+                    play_wav_async(&cache_wav("ping.wav"));
+                }
+            } else if !hold_now && prev_hold_ask && voice_engine.is_recording() {
+                ui.voice_listening = false;
                 voice_engine.stop_recording();
             }
-            prev_hold_dict = hold_now;
+            prev_hold_ask = hold_now;
             if checks[2] && !prev_hk[2] {
                 ui.open_spotlight();
-                apply_overlay_styles(hwnd, false, true, ui.prefs.customization.win_event_fullscreen);
+                apply_overlay_styles(hwnd, false, true);
                 unsafe { SetForegroundWindow(hwnd) };
             }
             if checks[3] && !prev_hk[3] { ui.open_settings(1); }
             if checks[4] && !prev_hk[4] { ui.open_dropzone(); }
             if checks[5] && !prev_hk[5] {
                 ui.open_quick_memo();
-                apply_overlay_styles(hwnd, false, true, ui.prefs.customization.win_event_fullscreen);
+                apply_overlay_styles(hwnd, false, true);
                 unsafe { SetForegroundWindow(hwnd) };
             }
             if checks[6] && !prev_hk[6] {
                 let _ = audio_tx.send(AudioCmd::ToggleMicMute);
             }
+            // VoiceOS Dictation toggle (default Ctrl+Shift+D) -> compact dictation pill
+            if checks[7] && !prev_hk[7] {
+                if voice_engine.is_recording() {
+                    ui.voice_listening = false;
+                    ui.voice_is_dictating = false;
+                    voice_engine.stop_recording();
+                } else {
+                    ui.start_compact_dictate();
+                    if ui.prefs.general.duck_audio && pre_duck_vol.is_none() {
+                        pre_duck_vol = Some(hw_snap.master_vol);
+                        let _ = audio_tx.send(AudioCmd::SetVolume((hw_snap.master_vol * 0.25).min(0.22)));
+                    }
+                    voice_engine.start_recording(ui.prefs.general.groq_key.clone(), ui.voice_polish_style, true);
+                    if ui.prefs.customization.sound_effects {
+                        play_wav_async(&cache_wav("ping.wav"));
+                    }
+                }
+            }
+            // Re-Paste Last Transcript (default Alt+Shift+Z)
+            if checks[8] && !prev_hk[8] {
+                if let Some(last) = ui.voice_history.first().cloned() {
+                    set_clipboard_text(&last);
+                    native_voice::inject_ctrl_v();
+                    ui.push_toast("Re-Pasted", last, rgba(48, 209, 88, 255), 2);
+                }
+            }
             prev_hk = checks;
         }
 
-        let hk_esc = key_down(VK_ESCAPE) && (ui.is_expanded() || ui.recording_kb.is_some());
+        let hk_esc = key_down(VK_ESCAPE)
+            && (ui.is_expanded()
+                || ui.recording_kb.is_some()
+                || voice_engine.is_recording()
+                || ui.compact_reply_until.is_some());
         if hk_esc && !prev_hk_esc {
-            ui.handle_esc();
+            if voice_engine.is_recording() {
+                voice_engine.cancel_recording();
+                ui.voice_listening = false;
+                ui.voice_is_dictating = false;
+                if let Some(vol) = pre_duck_vol.take() {
+                    let _ = audio_tx.send(AudioCmd::SetVolume(vol));
+                }
+            } else {
+                ui.handle_esc();
+            }
         }
         prev_hk_esc = hk_esc;
 
@@ -1588,15 +1656,23 @@ fn main() {
         let inside_notch = if ui.cur_h <= 2.0 && !ui.is_expanded() {
             false
         } else {
-            (mx - cx).abs() <= (ui.cur_w * 0.5 + ui.cur_ear) && my >= -2.0 && my <= (ui.cur_h + 4.0)
+            (mx - cx).abs() <= (ui.cur_w * 0.5 + ui.cur_ear) && my >= -2.0 && my <= (ui.cur_h + 2.0)
         };
-        let top_strip = (mx - cx).abs() <= (ui.cur_w * 0.5 + 32.0).max(155.0)
+        // Only activate OLE file-drop capture if a drag started OUTSIDE the top bar (never hijack normal clicks on tabs/buttons near the notch!)
+        let in_drag_zone = (mx - cx).abs() <= (ui.cur_w * 0.5 + 48.0).max(200.0)
+            && my >= -4.0
+            && my <= (ui.cur_h + 36.0).max(56.0);
+        if just_clicked {
+            drag_started_outside = !in_drag_zone;
+        } else if !lbtn {
+            drag_started_outside = false;
+        }
+        let drag_near_top = ui.file_drag_hover || (lbtn && drag_started_outside && in_drag_zone);
+        // Only capture top-edge wake strip when tucked so normal browser tabs beside a visible pill stay 100% clickable!
+        let top_strip = ui.cur_h <= 2.0
+            && (mx - cx).abs() <= 96.0
             && my >= -2.0
             && my <= 2.0;
-        let in_drag_zone = (mx - cx).abs() <= (ui.cur_w * 0.5 + 56.0).max(240.0)
-            && my >= -4.0
-            && my <= (ui.cur_h + 40.0).max(64.0);
-        let drag_near_top = (lbtn || ui.file_drag_hover) && in_drag_zone;
         let want_ignore = if passive_active {
             true
         } else {
@@ -1604,14 +1680,10 @@ fn main() {
         };
         let want_allow_act = !passive_active && ui.wants_keyboard();
 
-        if want_ignore != last_ignore
-            || want_allow_act != last_allow_act
-            || use_event_fs != last_pure_dcomp
-        {
+        if want_ignore != last_ignore || want_allow_act != last_allow_act {
             last_ignore = want_ignore;
             last_allow_act = want_allow_act;
-            last_pure_dcomp = use_event_fs;
-            apply_overlay_styles(hwnd, want_ignore, want_allow_act, use_event_fs);
+            apply_overlay_styles(hwnd, want_ignore, want_allow_act);
         }
 
         // Sync Live Activities Plugin API enable flag
@@ -1628,7 +1700,20 @@ fn main() {
         hw_frame.media = media_watcher.snapshot();
         lyrics_watcher.update_track(&hw_frame.media.song, &hw_frame.media.artist);
         hw_frame.lyrics = lyrics_watcher.snapshot();
-        hw_frame.voice_recording = voice_engine.is_recording();
+        let voice_rec_now = voice_engine.is_recording();
+        let voice_trans_now = voice_engine.is_transcribing();
+        // If recording stopped without transcribing (e.g. <0.1s tap or Esc cancel), clean up pill & volume immediately
+        if prev_voice_rec && !voice_rec_now && !voice_trans_now {
+            ui.voice_listening = false;
+            ui.voice_is_dictating = false;
+            if let Some(vol) = pre_duck_vol.take() {
+                let _ = audio_tx.send(AudioCmd::SetVolume(vol));
+            }
+        }
+        prev_voice_rec = voice_rec_now;
+
+        hw_frame.voice_recording = voice_rec_now;
+        hw_frame.voice_transcribing = voice_trans_now;
         hw_frame.mic_rms = voice_engine.live_mic_rms();
         if last_win_anims_poll.elapsed() >= Duration::from_secs(5) {
             cached_win_anims = windows_animations_enabled();
@@ -1695,7 +1780,7 @@ fn main() {
 
         match act {
             UiAction::NeedsWindowFocus(true) => {
-                apply_overlay_styles(hwnd, false, true, use_event_fs);
+                apply_overlay_styles(hwnd, false, true);
                 unsafe { SetForegroundWindow(hwnd) };
             }
             UiAction::CycleMonitor => {
@@ -1751,6 +1836,16 @@ fn main() {
                     let _ = audio_tx.send(AudioCmd::SetVolume((hw_frame.master_vol * 0.25).min(0.22)));
                 }
                 voice_engine.start_recording(ui.prefs.general.groq_key.clone(), ui.voice_polish_style, is_dict);
+                if ui.prefs.customization.sound_effects {
+                    play_wav_async(&cache_wav("ping.wav"));
+                }
+            }
+            UiAction::StartVoiceVad => {
+                if ui.prefs.general.duck_audio && pre_duck_vol.is_none() {
+                    pre_duck_vol = Some(hw_frame.master_vol);
+                    let _ = audio_tx.send(AudioCmd::SetVolume((hw_frame.master_vol * 0.25).min(0.22)));
+                }
+                voice_engine.start_vad_recording(ui.prefs.general.groq_key.clone(), ui.voice_polish_style);
                 if ui.prefs.customization.sound_effects {
                     play_wav_async(&cache_wav("ping.wav"));
                 }

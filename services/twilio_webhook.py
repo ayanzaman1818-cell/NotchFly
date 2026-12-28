@@ -71,15 +71,36 @@ def _normalize_phone(number: str) -> str:
 
 
 def is_authorized_caller(from_number: str, to_number: str, direction: str = "") -> bool:
-    """Verify the phone call is strictly between the owner's MY_PHONE and TWILIO_NUMBER."""
+    """Verify the phone call is strictly between the owner's MY_PHONE and TWILIO_NUMBER (fail-closed)."""
     if not config.MY_PHONE:
-        return True
+        return False
     owner_norm = _normalize_phone(config.MY_PHONE)
     if not owner_norm:
-        return True
+        return False
     from_norm = _normalize_phone(from_number)
     to_norm = _normalize_phone(to_number)
     return owner_norm in (from_norm, to_norm)
+
+
+def verify_twilio_signature(
+    request_url: str,
+    form_data: dict[str, str],
+    signature_header: str,
+    auth_token: str,
+) -> bool:
+    """Validate Twilio's X-Twilio-Signature HMAC-SHA1 header per Twilio security spec."""
+    import base64
+    import hashlib
+    import hmac
+
+    if not auth_token or not signature_header or not request_url:
+        return False
+    data = request_url
+    for k in sorted(form_data.keys()):
+        data += f"{k}{form_data[k]}"
+    digest = hmac.new(auth_token.encode("utf-8"), data.encode("utf-8"), hashlib.sha1).digest()
+    expected = base64.b64encode(digest).decode("ascii")
+    return hmac.compare_digest(expected, signature_header.strip())
 
 
 def is_goodbye_phrase(speech: str) -> bool:
@@ -1025,6 +1046,15 @@ async def _handle_client(
             parsed = parse_qs(form_raw, keep_blank_values=True)
             form_data = {k: (v[0] if v else "") for k, v in parsed.items()}
             base_url = _infer_base_url_from_headers(headers)
+            if getattr(config, "TWILIO_AUTH_TOKEN", ""):
+                sig = headers.get("x-twilio-signature", "")
+                full_url = f"{base_url.rstrip('/')}{path}" + (f"?{query_str}" if query_str and method == "GET" else "")
+                post_params = form_data if method == "POST" else {}
+                if not verify_twilio_signature(full_url, post_params, sig, config.TWILIO_AUTH_TOKEN):
+                    log.warning("Rejected Twilio webhook with invalid X-Twilio-Signature for path=%s", path)
+                    writer.write(_build_http_response(403, "Forbidden", "text/plain", b"Invalid Twilio signature"))
+                    await writer.drain()
+                    return
             twiml = await handle_twilio_voice_turn(
                 form_data,
                 base_url=base_url,

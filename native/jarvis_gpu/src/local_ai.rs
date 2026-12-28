@@ -212,9 +212,13 @@ pub fn start_agent_stream(
         let _ = stream.set_read_timeout(Some(Duration::from_secs(120)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
-        let req = format!(
-            "GET /runs/{run_id}/events HTTP/1.1\r\nHost: 127.0.0.1:18765\r\nAccept: text/event-stream\r\nConnection: close\r\n\r\n"
+        let mut req = format!(
+            "GET /runs/{run_id}/events HTTP/1.1\r\nHost: 127.0.0.1:18765\r\nAccept: text/event-stream\r\n"
         );
+        if let Some(tok) = read_bridge_token() {
+            req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
+        }
+        req.push_str("Connection: close\r\n\r\n");
         if stream.write_all(req.as_bytes()).is_err() {
             push(AgentStreamEvent::Error { message: "Failed to open event stream".into() });
             return;
@@ -542,6 +546,13 @@ fn run_tool_and_summarize(ep: &LocalAiStatus, user_prompt: &str, name: &str, arg
     trimmed.chars().take(240).collect()
 }
 
+fn read_bridge_token() -> Option<String> {
+    let appdata = std::env::var("APPDATA").ok()?;
+    let p = PathBuf::from(appdata).join("JARVIS-Notch").join("bridge_token");
+    let tok = std::fs::read_to_string(p).ok()?.trim().to_string();
+    if tok.len() >= 16 { Some(tok) } else { None }
+}
+
 fn raw_http(addr_str: &str, method: &str, path: &str, body: Option<&[u8]>, timeout_ms: u64) -> Option<Vec<u8>> {
     let addr: SocketAddr = addr_str.parse().ok()?;
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(200)).ok()?;
@@ -551,6 +562,11 @@ fn raw_http(addr_str: &str, method: &str, path: &str, body: Option<&[u8]>, timeo
 
     let b = body.unwrap_or(&[]);
     let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {addr_str}\r\nConnection: close\r\n");
+    if addr_str == "127.0.0.1:18765" {
+        if let Some(tok) = read_bridge_token() {
+            req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
+        }
+    }
     if !b.is_empty() {
         req.push_str(&format!(
             "Content-Type: application/json\r\nContent-Length: {}\r\n",

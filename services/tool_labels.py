@@ -8,6 +8,7 @@ from typing import Any
 TOOL_LABELS: dict[str, tuple[str, str]] = {
     # Desktop computer-use & screen vision
     "see_screen": ("Looking at screen…", "eye"),
+    "desktop_ui_tree": ("Reading screen UI…", "eye"),
     "pc_screenshot": ("Capturing screen…", "eye"),
     "pc_inspect_window": ("Inspecting window…", "eye"),
     "desktop_click": ("Clicking on screen…", "cursor"),
@@ -82,7 +83,9 @@ TOOL_LABELS: dict[str, tuple[str, str]] = {
     # Memory, Knowledge Vault & Study Mode
     "remember": ("Saving to memory…", "brain"),
     "list_memories": ("Checking memory…", "brain"),
+    "list_learned_knowledge": ("Checking learned memory…", "brain"),
     "forget_memory": ("Updating memory…", "brain"),
+    "forget_learned_item": ("Updating learned memory…", "brain"),
     "set_preference": ("Saving preference…", "settings"),
     "save_note": ("Saving note…", "note"),
     "list_notes": ("Checking notes…", "note"),

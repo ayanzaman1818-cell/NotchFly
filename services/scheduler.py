@@ -232,6 +232,30 @@ async def casual_reading_job(context: Any) -> None:
         log.debug("Background casual_reading_job skipped", exc_info=True)
 
 
+async def nightly_reflection_job(context: Any) -> None:
+    """Silent nightly sleep cycle: consolidate memories, rules, playbooks, and local-only SFT."""
+    if not config.OWNER_ID:
+        return
+    try:
+        from services.learner import run_nightly_reflection
+
+        await run_nightly_reflection(user_id=config.OWNER_ID)
+    except Exception:
+        log.debug("Background nightly_reflection_job skipped", exc_info=True)
+
+
+async def idle_reflection_catchup_job(context: Any) -> None:
+    """Silent hourly catch-up if PC was asleep at 02:30 and has been idle >=2 minutes."""
+    if not config.OWNER_ID:
+        return
+    try:
+        from services.learner import maybe_run_idle_catchup
+
+        await maybe_run_idle_catchup(user_id=config.OWNER_ID)
+    except Exception:
+        log.debug("Background idle_reflection_catchup_job skipped", exc_info=True)
+
+
 def register_jobs(app: Any) -> None:
     """Attach daily briefing and repeating reminder checks to the Telegram job queue."""
     job_queue = getattr(app, "job_queue", None)
@@ -322,3 +346,17 @@ def register_jobs(app: Any) -> None:
             name="casual_reading",
         )
         log.info("Casual reading knowledge-refresh loop scheduled every 3h")
+
+        # Silent nightly sleep cycle at 02:30 + hourly idle catch-up if PC was asleep
+        job_queue.run_daily(
+            nightly_reflection_job,
+            time=dtime(2, 30, tzinfo=config.get_zoneinfo()),
+            name="nightly_reflection",
+        )
+        job_queue.run_repeating(
+            idle_reflection_catchup_job,
+            interval=3600,
+            first=900,
+            name="idle_reflection_catchup",
+        )
+        log.info("Silent nightly reflection scheduled for 02:30 %s (+ hourly idle catch-up)", config.TIMEZONE)

@@ -17,17 +17,20 @@ Workstream C streaming & cooperative cancellation endpoints (event schema v=1):
 from __future__ import annotations
 
 import asyncio
+import hmac
 import io
 import json
 import logging
 import os
 import re
+import secrets
 import subprocess
 import threading
 import time
 import uuid
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any
 
 import config
@@ -40,6 +43,36 @@ from tools.base import REGISTRY, ToolContext
 log = logging.getLogger("jarvis.agent_bridge")
 
 _SERVER: ThreadingHTTPServer | None = None
+_BRIDGE_TOKEN: str = ""
+_BRIDGE_PORT: int = 18765
+
+
+def get_bridge_token() -> str:
+    """Load or generate a per-install 32-byte hex Bearer token for the localhost Agent Bridge."""
+    global _BRIDGE_TOKEN
+    if _BRIDGE_TOKEN:
+        return _BRIDGE_TOKEN
+    appdata = os.environ.get("APPDATA")
+    tok_path = (
+        Path(appdata) / "JARVIS-Notch" / "bridge_token"
+        if appdata
+        else Path.home() / ".jarvis_bridge_token"
+    )
+    try:
+        if tok_path.is_file():
+            existing = tok_path.read_text(encoding="utf-8").strip()
+            if len(existing) >= 32:
+                _BRIDGE_TOKEN = existing
+                return _BRIDGE_TOKEN
+    except Exception:
+        pass
+    _BRIDGE_TOKEN = secrets.token_hex(32)
+    try:
+        tok_path.parent.mkdir(parents=True, exist_ok=True)
+        tok_path.write_text(_BRIDGE_TOKEN, encoding="utf-8")
+    except Exception:
+        log.debug("Could not persist bridge_token", exc_info=True)
+    return _BRIDGE_TOKEN
 _LOOP: asyncio.AbstractEventLoop | None = None
 
 
@@ -407,9 +440,41 @@ class _Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, OSError):
             return
 
+    def _check_bridge_auth(self) -> bool:
+        """Enforce localhost Host header, block browser cross-origin Origin headers, and require Bearer token."""
+        origin = (self.headers.get("Origin") or "").strip()
+        if origin:
+            self._send_json(403, {"ok": False, "error": "forbidden_origin"})
+            return False
+        host = (self.headers.get("Host") or "").strip().lower()
+        actual_port = getattr(self.server, "server_port", _BRIDGE_PORT)
+        allowed_hosts = {
+            f"127.0.0.1:{actual_port}",
+            f"localhost:{actual_port}",
+            "127.0.0.1",
+            "localhost",
+        }
+        if host and host not in allowed_hosts:
+            self._send_json(403, {"ok": False, "error": "forbidden_host"})
+            return False
+        expected = get_bridge_token()
+        auth = (self.headers.get("Authorization") or "").strip()
+        provided = ""
+        if auth.lower().startswith("bearer "):
+            provided = auth[7:].strip()
+        if not provided or not hmac.compare_digest(provided, expected):
+            self._send_json(401, {"ok": False, "error": "unauthorized"})
+            return False
+        return True
+
     def do_GET(self) -> None:
         path = self.path.split("?", 1)[0]
-        if path in ("/health", "/status"):
+        if path == "/health":
+            self._send_json(200, {"ok": True})
+            return
+        if not self._check_bridge_auth():
+            return
+        if path == "/status":
             self._send_json(
                 200,
                 {
@@ -445,6 +510,8 @@ class _Handler(BaseHTTPRequestHandler):
         self._send_json(404, {"ok": False, "error": "not_found"})
 
     def do_POST(self) -> None:
+        if not self._check_bridge_auth():
+            return
         path = self.path.split("?", 1)[0]
 
         if path == "/permission-respond":
@@ -452,17 +519,14 @@ class _Handler(BaseHTTPRequestHandler):
             token = str(data.get("token") or "").strip()
             approved = bool(data.get("approved", False))
             session_allow = bool(data.get("session_allow", False))
-            if token:
-                ok, decision = permission_manager.resolve(
-                    token,
-                    approved=approved,
-                    session_allow=session_allow,
-                )
-            else:
-                ok, decision = permission_manager.resolve_latest(
-                    approved=approved,
-                    session_allow=session_allow,
-                )
+            if not token:
+                self._send_json(400, {"ok": False, "error": "missing_token"})
+                return
+            ok, decision = permission_manager.resolve(
+                token,
+                approved=approved,
+                session_allow=session_allow,
+            )
             self._send_json(200 if ok else 404, {"ok": ok, "decision": decision})
             return
 
@@ -474,7 +538,7 @@ class _Handler(BaseHTTPRequestHandler):
                 return
             with_screen = bool(data.get("with_screen", False))
             speak = bool(data.get("speak", False))
-            perm_gate = bool(data.get("permission_gate", False))
+            perm_gate = bool(data.get("permission_gate", True))
             perm_to = data.get("permission_timeout_sec")
             tts_be = str(data.get("tts_backend") or "sapi")
             rec = start_streaming_run(
@@ -503,7 +567,7 @@ class _Handler(BaseHTTPRequestHandler):
                 return
             with_screen = bool(data.get("with_screen", False))
             speak = bool(data.get("speak", False))
-            perm_gate = bool(data.get("permission_gate", False))
+            perm_gate = bool(data.get("permission_gate", True))
             tts_be = str(data.get("tts_backend") or "sapi")
             try:
                 res = _run_agent_turn(
@@ -535,9 +599,11 @@ class _Handler(BaseHTTPRequestHandler):
 
 
 def start_agent_bridge(port: int = 18765) -> bool:
-    global _SERVER
+    global _SERVER, _BRIDGE_PORT
     if _SERVER is not None:
         return True
+    _BRIDGE_PORT = int(port)
+    get_bridge_token()
     _ensure_loop()
     try:
         srv = ThreadingHTTPServer(("127.0.0.1", port), _Handler)

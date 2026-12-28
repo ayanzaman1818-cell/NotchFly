@@ -617,7 +617,8 @@ struct JarvisGpuRenderer {
         else if (weight >= 600) dw_weight = DWRITE_FONT_WEIGHT_SEMI_BOLD;
         else if (weight >= 500) dw_weight = DWRITE_FONT_WEIGHT_MEDIUM;
 
-        const bool want_disp = display_font != 0;
+        const bool want_disp = (display_font & 1) != 0;
+        const bool want_wrap = (display_font & 4) != 0;
         const wchar_t* fam = want_disp ? display_family.c_str() : text_family.c_str();
         IDWriteFontCollection* col = (want_disp ? use_custom_display : use_custom_text)
             ? custom_fonts.Get()
@@ -641,12 +642,15 @@ struct JarvisGpuRenderer {
             align_v == 2 ? DWRITE_PARAGRAPH_ALIGNMENT_FAR :
                            DWRITE_PARAGRAPH_ALIGNMENT_NEAR
         );
-        fmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-
-        ComPtr<IDWriteInlineObject> ellipsis;
-        if (SUCCEEDED(dwrite_factory->CreateEllipsisTrimmingSign(fmt.Get(), &ellipsis))) {
-            DWRITE_TRIMMING trim = { DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0 };
-            fmt->SetTrimming(&trim, ellipsis.Get());
+        if (want_wrap) {
+            fmt->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+        } else {
+            fmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            ComPtr<IDWriteInlineObject> ellipsis;
+            if (SUCCEEDED(dwrite_factory->CreateEllipsisTrimmingSign(fmt.Get(), &ellipsis))) {
+                DWRITE_TRIMMING trim = { DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0 };
+                fmt->SetTrimming(&trim, ellipsis.Get());
+            }
         }
 
         IDWriteTextFormat* raw = fmt.Get();

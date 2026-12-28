@@ -770,9 +770,9 @@ impl GpuRenderer {
         flags: u8,
         tracking_em: f32,
     ) {
-        let display_font = (flags & 1) != 0;
+        let font_flags = i32::from(flags & 5); // bit 0 = display font, bit 2 = word wrap
         let tabular_nums = (flags & 2) != 0;
-        self.draw_text_tracked(
+        self.draw_text_tracked_flags(
             rect,
             text,
             font_size,
@@ -780,7 +780,7 @@ impl GpuRenderer {
             color,
             align_h,
             align_v,
-            display_font,
+            font_flags,
             tabular_nums,
             tracking_em,
         );
@@ -797,6 +797,34 @@ impl GpuRenderer {
         align_h: AlignH,
         align_v: AlignV,
         display_font: bool,
+        tabular_nums: bool,
+        tracking_em: f32,
+    ) {
+        self.draw_text_tracked_flags(
+            rect,
+            text,
+            font_size,
+            weight,
+            color,
+            align_h,
+            align_v,
+            i32::from(display_font),
+            tabular_nums,
+            tracking_em,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_text_tracked_flags(
+        &mut self,
+        rect: Rect,
+        text: &str,
+        font_size: f32,
+        weight: i32,
+        color: u32,
+        align_h: AlignH,
+        align_v: AlignV,
+        font_flags: i32,
         tabular_nums: bool,
         tracking_em: f32,
     ) {
@@ -820,7 +848,7 @@ impl GpuRenderer {
                 color,
                 align_h as i32,
                 align_v as i32,
-                i32::from(display_font),
+                font_flags,
                 i32::from(tabular_nums),
                 tracking_em,
             );

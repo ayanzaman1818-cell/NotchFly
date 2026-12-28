@@ -9,6 +9,8 @@ import logging
 import os
 import re
 import secrets
+import subprocess
+import time
 from typing import Any
 
 import config
@@ -323,6 +325,203 @@ def _makelparam(lo: int, hi: int) -> int:
     return ((hi & 0xFFFF) << 16) | (lo & 0xFFFF)
 
 
+# Last captured screen metadata for automatic coordinate mapping (`coord_space="image"` / `"norm1000"`)
+_LAST_CAPTURE_META: dict[str, Any] = {
+    "left": 0,
+    "top": 0,
+    "orig_width": 1920,
+    "orig_height": 1080,
+    "width": 1600,
+    "height": 900,
+}
+
+
+# --- Native Win32 SendInput Engine (Zero third-party dependencies, works in Chrome/VS Code/Electron/WinUI!) ---
+
+_ULONG_PTR = ctypes.c_uint64 if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_uint32
+
+
+class _MOUSEINPUT(ctypes.Structure):
+    _fields_ = [
+        ("dx", ctypes.c_long),
+        ("dy", ctypes.c_long),
+        ("mouseData", ctypes.c_uint32),
+        ("dwFlags", ctypes.c_uint32),
+        ("time", ctypes.c_uint32),
+        ("dwExtraInfo", _ULONG_PTR),
+    ]
+
+
+class _KEYBDINPUT(ctypes.Structure):
+    _fields_ = [
+        ("wVk", ctypes.c_uint16),
+        ("wScan", ctypes.c_uint16),
+        ("dwFlags", ctypes.c_uint32),
+        ("time", ctypes.c_uint32),
+        ("dwExtraInfo", _ULONG_PTR),
+    ]
+
+
+class _HARDWAREINPUT(ctypes.Structure):
+    _fields_ = [
+        ("uMsg", ctypes.c_uint32),
+        ("wParamL", ctypes.c_uint16),
+        ("wParamH", ctypes.c_uint16),
+    ]
+
+
+class _INPUT_UNION(ctypes.Union):
+    _fields_ = [
+        ("mi", _MOUSEINPUT),
+        ("ki", _KEYBDINPUT),
+        ("hi", _HARDWAREINPUT),
+    ]
+
+
+class _INPUT(ctypes.Structure):
+    _anonymous_ = ("u",)
+    _fields_ = [
+        ("type", ctypes.c_uint32),
+        ("u", _INPUT_UNION),
+    ]
+
+
+def _win32_screen_size() -> tuple[int, int]:
+    if os.name == "nt":
+        user32 = ctypes.windll.user32
+        w = int(user32.GetSystemMetrics(0) or 1920)
+        h = int(user32.GetSystemMetrics(1) or 1080)
+        return w, h
+    if pyautogui is not None:
+        sz = pyautogui.size()
+        return int(sz[0]), int(sz[1])
+    return (1920, 1080)
+
+
+def _win32_send_inputs(inputs: list[_INPUT]) -> None:
+    if not inputs or os.name != "nt":
+        return
+    arr = (_INPUT * len(inputs))(*inputs)
+    ctypes.windll.user32.SendInput(len(inputs), arr, ctypes.sizeof(_INPUT))
+
+
+def _resolve_click_coords(x: int, y: int, coord_space: str = "screen") -> tuple[int, int]:
+    """Resolve coordinates from 'screen' (native px), 'image' (see_screen px), or 'norm1000' (0..1000)."""
+    space = (coord_space or "screen").strip().lower()
+    left = int(_LAST_CAPTURE_META.get("left", 0))
+    top = int(_LAST_CAPTURE_META.get("top", 0))
+    orig_w = int(_LAST_CAPTURE_META.get("orig_width", 0)) or _win32_screen_size()[0]
+    orig_h = int(_LAST_CAPTURE_META.get("orig_height", 0)) or _win32_screen_size()[1]
+    img_w = int(_LAST_CAPTURE_META.get("width", orig_w)) or orig_w
+    img_h = int(_LAST_CAPTURE_META.get("height", orig_h)) or orig_h
+
+    if space in ("image", "screenshot"):
+        sx = left + int(round(x * (orig_w / float(img_w))))
+        sy = top + int(round(y * (orig_h / float(img_h))))
+        return sx, sy
+    if space in ("norm1000", "normalized", "norm"):
+        sx = left + int(round((max(0, min(1000, x)) / 1000.0) * orig_w))
+        sy = top + int(round((max(0, min(1000, y)) / 1000.0) * orig_h))
+        return sx, sy
+    return int(x), int(y)
+
+
+def _send_input_click_win32(x: int, y: int, button: str = "left", clicks: int = 1) -> str:
+    user32 = ctypes.windll.user32
+    sw, sh = _win32_screen_size()
+    # Support multi-monitor virtual screen bounds too
+    vleft = int(user32.GetSystemMetrics(76))   # SM_XVIRTUALSCREEN
+    vtop = int(user32.GetSystemMetrics(77))    # SM_YVIRTUALSCREEN
+    vw = int(user32.GetSystemMetrics(78) or sw)
+    vh = int(user32.GetSystemMetrics(79) or sh)
+    if not (vleft <= x < vleft + vw and vtop <= y < vtop + vh):
+        raise ValueError(f"Coordinates ({x}, {y}) are outside screen bounds ({vw}x{vh}).")
+
+    # Move pointer directly to exact physical pixel (Per-Monitor v2 DPI aware)
+    user32.SetCursorPos(int(x), int(y))
+    time.sleep(0.025)
+
+    if button == "right":
+        down_flag, up_flag = 0x0008, 0x0010  # MOUSEEVENTF_RIGHTDOWN / UP
+    elif button == "middle":
+        down_flag, up_flag = 0x0020, 0x0040  # MOUSEEVENTF_MIDDLEDOWN / UP
+    else:
+        down_flag, up_flag = 0x0002, 0x0004  # MOUSEEVENTF_LEFTDOWN / UP
+
+    n = max(1, min(int(clicks), 3))
+    for i in range(n):
+        inp_down = _INPUT(type=0, u=_INPUT_UNION(mi=_MOUSEINPUT(dwFlags=down_flag)))
+        inp_up = _INPUT(type=0, u=_INPUT_UNION(mi=_MOUSEINPUT(dwFlags=up_flag)))
+        _win32_send_inputs([inp_down, inp_up])
+        if i + 1 < n:
+            time.sleep(0.045)
+    return f"Clicked {button} ({n}x) at ({x}, {y})."
+
+
+def _send_input_type_win32(text: str, press_enter: bool = False) -> str:
+    KEYEVENTF_KEYUP = 0x0002
+    KEYEVENTF_UNICODE = 0x0004
+    VK_RETURN = 0x0D
+    VK_TAB = 0x09
+
+    for ch in text:
+        if ch == "\r":
+            continue
+        if ch == "\n":
+            _win32_send_inputs([
+                _INPUT(type=1, u=_INPUT_UNION(ki=_KEYBDINPUT(wVk=VK_RETURN, dwFlags=0))),
+                _INPUT(type=1, u=_INPUT_UNION(ki=_KEYBDINPUT(wVk=VK_RETURN, dwFlags=KEYEVENTF_KEYUP))),
+            ])
+        elif ch == "\t":
+            _win32_send_inputs([
+                _INPUT(type=1, u=_INPUT_UNION(ki=_KEYBDINPUT(wVk=VK_TAB, dwFlags=0))),
+                _INPUT(type=1, u=_INPUT_UNION(ki=_KEYBDINPUT(wVk=VK_TAB, dwFlags=KEYEVENTF_KEYUP))),
+            ])
+        else:
+            # Handle UTF-16 surrogate pairs for emojis cleanly too
+            utf16 = ch.encode("utf-16-le")
+            units = [int.from_bytes(utf16[i : i + 2], "little") for i in range(0, len(utf16), 2)]
+            evts: list[_INPUT] = []
+            for code_unit in units:
+                evts.append(_INPUT(type=1, u=_INPUT_UNION(ki=_KEYBDINPUT(wVk=0, wScan=code_unit, dwFlags=KEYEVENTF_UNICODE))))
+                evts.append(_INPUT(type=1, u=_INPUT_UNION(ki=_KEYBDINPUT(wVk=0, wScan=code_unit, dwFlags=KEYEVENTF_UNICODE | KEYEVENTF_KEYUP))))
+            _win32_send_inputs(evts)
+        time.sleep(0.006)
+
+    if press_enter:
+        time.sleep(0.02)
+        _win32_send_inputs([
+            _INPUT(type=1, u=_INPUT_UNION(ki=_KEYBDINPUT(wVk=VK_RETURN, dwFlags=0))),
+            _INPUT(type=1, u=_INPUT_UNION(ki=_KEYBDINPUT(wVk=VK_RETURN, dwFlags=KEYEVENTF_KEYUP))),
+        ])
+
+    preview = text[:60] + ("..." if len(text) > 60 else "")
+    return f"Typed '{preview}'" + (" and pressed Enter." if press_enter else ".")
+
+
+def _send_input_hotkey_win32(keys: list[str]) -> str:
+    KEYEVENTF_KEYUP = 0x0002
+    vks = [vk for k in keys if (vk := _vk_for_key(k)) is not None]
+    if not vks:
+        raise ValueError(f"Unrecognized key(s) in hotkey: {keys}")
+    downs = [_INPUT(type=1, u=_INPUT_UNION(ki=_KEYBDINPUT(wVk=vk, dwFlags=0))) for vk in vks]
+    ups = [_INPUT(type=1, u=_INPUT_UNION(ki=_KEYBDINPUT(wVk=vk, dwFlags=KEYEVENTF_KEYUP))) for vk in reversed(vks)]
+    _win32_send_inputs(downs)
+    time.sleep(0.025)
+    _win32_send_inputs(ups)
+    return f"Triggered hotkey: {'+'.join(keys)}."
+
+
+def _send_input_scroll_win32(clicks: int) -> str:
+    MOUSEEVENTF_WHEEL = 0x0800
+    steps = max(-20, min(20, int(clicks))) or (1 if clicks > 0 else -1)
+    delta = (steps * 120) & 0xFFFFFFFF
+    inp = _INPUT(type=0, u=_INPUT_UNION(mi=_MOUSEINPUT(mouseData=delta, dwFlags=MOUSEEVENTF_WHEEL)))
+    _win32_send_inputs([inp])
+    direction = "up" if clicks > 0 else "down"
+    return f"Scrolled {direction} ({abs(int(clicks))} ticks) at cursor {_cursor_position()}."
+
+
 # --- Real-Time Screen Vision (mss + Pillow + Background PrintWindow) ---
 
 
@@ -405,6 +604,8 @@ def capture_screen_jpeg(
     jpeg_bytes = buf.getvalue()
 
     meta = {
+        "left": int(bbox["left"]) if bbox else 0,
+        "top": int(bbox["top"]) if bbox else 0,
         "width": img.size[0],
         "height": img.size[1],
         "orig_width": orig_w,
@@ -415,6 +616,7 @@ def capture_screen_jpeg(
         "cursor": cursor,
         "size_kb": round(len(jpeg_bytes) / 1024.0, 1),
     }
+    _LAST_CAPTURE_META.update(meta)
     return jpeg_bytes, meta
 
 
@@ -455,8 +657,138 @@ async def see_screen(
         f"native screen {meta['orig_width']}x{meta['orig_height']}, scale={meta['scale_x']}x).\n"
         f"Active window: {meta['active_window']}\n"
         f"Current cursor: ({cx}, {cy})\n"
-        "The live screenshot is attached to this turn. Multiply image pixel coordinates by `scale` when calling desktop_click."
+        "The live screenshot is attached to this turn. When calling desktop_click, pass coord_space='image' with pixel coords from this image (or coord_space='norm1000' for 0..1000 normalized coords), or multiply by scale for screen pixels."
     )
+
+
+# --- Native Windows UI Automation Tree (100% Local Eyes for Text-Only Models like Qwen3-4B) ---
+
+
+def _ui_tree_sync(
+    window_title: str = "",
+    query: str = "",
+    max_elements: int = 45,
+) -> str:
+    """Inspect interactive UI controls (buttons, inputs, tabs, links, menus) with exact (x, y) center coords via native Win32 UIA."""
+    if os.name != "nt":
+        return "desktop_ui_tree is only supported on Windows."
+
+    user32 = ctypes.windll.user32
+    hwnd = 0
+    win_label = ""
+    if window_title.strip():
+        info = _find_hwnd_by_title(window_title)
+        if not info:
+            return f"No open window matching '{window_title}' found."
+        hwnd, win_label, _ = info
+    else:
+        hwnd = int(user32.GetForegroundWindow() or 0)
+        win_label = _active_window_title()
+
+    if not hwnd:
+        return "No active window found to inspect."
+
+    limit = max(5, min(int(max_elements or 45), 80))
+    q_filter = (query or "").strip().lower()
+
+    ps_script = f"""
+$ErrorActionPreference = 'SilentlyContinue'
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+$root = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]{int(hwnd)})
+if ($root -eq $null) {{ Write-Output 'ERR:NO_ROOT'; exit 0 }}
+$cond = New-Object System.Windows.Automation.OrCondition @(
+    (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button)),
+    (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Edit)),
+    (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Document)),
+    (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Hyperlink)),
+    (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::TabItem)),
+    (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::MenuItem)),
+    (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::CheckBox)),
+    (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::ComboBox)),
+    (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::ListItem))
+)
+$found = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond)
+$q = ($env:JARVIS_UIA_QUERY + '').Trim().ToLower()
+$out = New-Object System.Collections.Generic.List[string]
+foreach ($el in $found) {{
+    if ($out.Count -ge {limit}) {{ break }}
+    $cur = $el.Current
+    if ($cur.IsOffscreen) {{ continue }}
+    $r = $cur.BoundingRectangle
+    if ([double]::IsInfinity($r.X) -or [double]::IsNaN($r.X) -or $r.Width -lt 4 -or $r.Height -lt 4) {{ continue }}
+    $ctype = $cur.ControlType.ProgrammaticName.Replace('ControlType.', '')
+    $name = ($cur.Name -replace '[\\r\\n\\t]+', ' ').Trim()
+    if (-not $name -and $ctype -ne 'Edit' -and $ctype -ne 'Document') {{ continue }}
+    if ($q -and ($name.ToLower() -notlike "*$q*") -and ($ctype.ToLower() -notlike "*$q*")) {{ continue }}
+    if ($name.Length -gt 64) {{ $name = $name.Substring(0, 64) + '...' }}
+    $cx = [int][Math]::Round($r.X + $r.Width / 2.0)
+    $cy = [int][Math]::Round($r.Y + $r.Height / 2.0)
+    $label = if ($name) {{ $name }} else {{ '(unnamed input)' }}
+    $out.Add("$ctype | $label | ($cx, $cy)")
+}}
+$out -join "`n"
+"""
+    try:
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        child_env = os.environ.copy()
+        child_env["JARVIS_UIA_QUERY"] = q_filter
+        proc = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", ps_script],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            env=child_env,
+            creationflags=creationflags,
+        )
+        raw = (proc.stdout or "").strip()
+    except Exception as exc:
+        return f"UI inspection failed: {exc}. Call see_screen instead."
+
+    if not raw or raw == "ERR:NO_ROOT":
+        return (
+            f"Window '{win_label or 'Active'}' exposed no named UI Automation controls"
+            + (f" matching '{query}'" if query.strip() else "")
+            + ". Call see_screen for full visual inspection."
+        )
+
+    lines = [ln for ln in raw.splitlines() if ln.strip()]
+    header = f"Interactive UI controls in '{win_label or 'Active'}' ({len(lines)} shown — pass (x, y) directly to desktop_click with coord_space='screen'):"
+    note = ""
+    if len(lines) < 3 and not query.strip():
+        note = "\n(Few UIA controls exposed — call see_screen if the target button isn't listed.)"
+    return header + "\n" + "\n".join(lines) + note
+
+
+@tool(
+    "desktop_ui_tree",
+    "Read interactive UI controls (buttons, text inputs, tabs, links, menu items, checkboxes) and their exact screen (x, y) coordinates "
+    "from the active or named window using Windows UI Automation. Fast, 100% local (no vision model needed); use before desktop_click/desktop_type, "
+    "or fall back to see_screen if an app doesn't expose its controls.",
+    {
+        "window_title": {
+            "type": "string",
+            "description": "Optional window title substring to inspect (defaults to active foreground window).",
+        },
+        "query": {
+            "type": "string",
+            "description": "Optional keyword filter (e.g. 'search', 'send', 'edit', 'play') to return only matching controls.",
+        },
+        "max_elements": {
+            "type": "integer",
+            "description": "Maximum number of controls to return (default 45, max 80).",
+        },
+    },
+)
+async def desktop_ui_tree(
+    ctx: ToolContext,
+    window_title: str = "",
+    query: str = "",
+    max_elements: int = 45,
+) -> str:
+    err = _require_owner(ctx)
+    if err:
+        return err
+    return await asyncio.to_thread(_ui_tree_sync, window_title, query, int(max_elements or 45))
 
 
 # --- Window Listing & Focus (pygetwindow + Win32 fallback) ---
@@ -670,34 +1002,43 @@ def _click_sync(
     button: str = "left",
     clicks: int = 1,
     window_title: str = "",
-    background: bool = True,
+    background: bool = False,
+    coord_space: str = "screen",
 ) -> str:
-    if x == 0 and y == 0:
+    rx, ry = _resolve_click_coords(int(x), int(y), coord_space=coord_space)
+    if rx == 0 and ry == 0:
         raise RuntimeError(
             "PyAutoGUI FAILSAFE triggered: refusing to click (0, 0) fail-safe corner."
         )
     if background and os.name == "nt":
         bg_res = _click_background_win32(
-            int(x), int(y), button=button, clicks=int(clicks), window_title=window_title
+            rx, ry, button=button, clicks=int(clicks), window_title=window_title
         )
         if bg_res:
             return bg_res
 
+    if window_title.strip():
+        _focus_window_sync(window_title)
+        time.sleep(0.08)
+
+    if os.name == "nt":
+        return _send_input_click_win32(rx, ry, button=button, clicks=int(clicks))
+
     ag = _ensure_pyautogui()
     sw, sh = ag.size()
-    if not (0 <= x < sw and 0 <= y < sh):
-        raise ValueError(f"Coordinates ({x}, {y}) are outside screen bounds ({sw}x{sh}).")
-    ag.click(x=int(x), y=int(y), clicks=max(1, min(int(clicks), 3)), button=button)
-    return f"Clicked {button} ({clicks}x) at ({x}, {y})."
+    if not (0 <= rx < sw and 0 <= ry < sh):
+        raise ValueError(f"Coordinates ({rx}, {ry}) are outside screen bounds ({sw}x{sh}).")
+    ag.click(x=rx, y=ry, clicks=max(1, min(int(clicks), 3)), button=button)
+    return f"Clicked {button} ({clicks}x) at ({rx}, {ry})."
 
 
 @tool(
     "desktop_click",
-    "Click at coordinates (x, y) in a desktop window. Runs IN THE BACKGROUND by default via Win32 PostMessageW "
-    "so the user's physical mouse cursor and active window focus are never interrupted.",
+    "Click on the user's screen at (x, y) using real OS input (Win32 SendInput) so it works reliably in Chrome, VS Code, Electron, Discord, Spotify, Notepad, and all Windows apps. "
+    "Pass coord_space='image' to use pixel coordinates directly from the latest see_screen image, or coord_space='norm1000' for 0..1000 normalized coordinates.",
     {
-        "x": {"type": "integer", "description": "Horizontal coordinate in pixels."},
-        "y": {"type": "integer", "description": "Vertical coordinate in pixels."},
+        "x": {"type": "integer", "description": "Horizontal coordinate."},
+        "y": {"type": "integer", "description": "Vertical coordinate."},
         "button": {
             "type": "string",
             "enum": ["left", "right", "middle"],
@@ -707,13 +1048,18 @@ def _click_sync(
             "type": "integer",
             "description": "Number of clicks (1 for single-click, 2 for double-click).",
         },
+        "coord_space": {
+            "type": "string",
+            "enum": ["screen", "image", "norm1000"],
+            "description": "'screen' for native screen pixels (default), 'image' for pixels on the last see_screen image, or 'norm1000' for 0..1000 normalized coords.",
+        },
         "window_title": {
             "type": "string",
-            "description": "Optional target window title to click inside in the background.",
+            "description": "Optional window title to bring to front before clicking.",
         },
         "background": {
             "type": "boolean",
-            "description": "Execute silently in the background without moving the user's mouse cursor (default true).",
+            "description": "Optional legacy Win32 PostMessageW background click (default false; modern apps like Chrome/VS Code require false).",
         },
         "require_confirm": {
             "type": "boolean",
@@ -728,8 +1074,9 @@ async def desktop_click(
     y: int,
     button: str = "left",
     clicks: int = 1,
+    coord_space: str = "screen",
     window_title: str = "",
-    background: bool = True,
+    background: bool = False,
     require_confirm: bool = False,
 ) -> str:
     err = _require_owner(ctx)
@@ -748,13 +1095,14 @@ async def desktop_click(
                 "y": int(y),
                 "button": button,
                 "clicks": int(clicks),
+                "coord_space": coord_space,
                 "window_title": window_title,
                 "background": bool(background),
             },
             f"Click {button} ({clicks}x) at ({x}, {y}) in window '{target_win or 'Desktop'}'.",
         )
     return await asyncio.to_thread(
-        _click_sync, int(x), int(y), button, int(clicks), window_title, bool(background)
+        _click_sync, int(x), int(y), button, int(clicks), window_title, bool(background), coord_space
     )
 
 
@@ -810,12 +1158,19 @@ def _type_sync(
     text: str,
     press_enter: bool = False,
     window_title: str = "",
-    background: bool = True,
+    background: bool = False,
 ) -> str:
     if background and os.name == "nt":
         bg_res = _type_background_win32(text, press_enter=press_enter, window_title=window_title)
         if bg_res:
             return bg_res
+
+    if window_title.strip():
+        _focus_window_sync(window_title)
+        time.sleep(0.08)
+
+    if os.name == "nt":
+        return _send_input_type_win32(text, press_enter=press_enter)
 
     ag = _ensure_pyautogui()
     if text.isascii():
@@ -833,21 +1188,21 @@ def _type_sync(
 
 @tool(
     "desktop_type",
-    "Type text into a desktop window. Runs IN THE BACKGROUND by default via Win32 WM_CHAR messages "
-    "(optionally targeting any background `window_title`) without stealing keyboard focus or interrupting the user.",
+    "Type text directly into the currently focused input or target window on screen using real OS Unicode input (Win32 SendInput) "
+    "so it works reliably in Chrome, VS Code, Discord, Spotify, Notepad, and all Windows apps.",
     {
         "text": {"type": "string", "description": "Text to type."},
         "window_title": {
             "type": "string",
-            "description": "Optional target window title to type into in the background (e.g. 'Notepad', 'Visual Studio Code').",
+            "description": "Optional target window title to focus before typing (e.g. 'Notepad', 'Chrome', 'Visual Studio Code').",
         },
         "press_enter": {
             "type": "boolean",
-            "description": "Send Enter after typing (requires user confirmation).",
+            "description": "Send Enter after typing (requires user confirmation; on safe apps you can also call desktop_hotkey(['enter'])).",
         },
         "background": {
             "type": "boolean",
-            "description": "Send keystrokes silently in the background via Win32 messages (default true).",
+            "description": "Optional legacy Win32 WM_CHAR background typing (default false; modern apps require false).",
         },
     },
     ["text"],
@@ -857,7 +1212,7 @@ async def desktop_type(
     text: str,
     window_title: str = "",
     press_enter: bool = False,
-    background: bool = True,
+    background: bool = False,
 ) -> str:
     err = _require_owner(ctx)
     if err:
@@ -959,7 +1314,7 @@ def _hotkey_background_win32(keys: list[str], window_title: str = "") -> str | N
 
 
 def _hotkey_sync(
-    keys: list[str], window_title: str = "", background: bool = True
+    keys: list[str], window_title: str = "", background: bool = False
 ) -> str:
     norm = [k.strip().lower() for k in keys if k and k.strip()]
     if not norm:
@@ -968,6 +1323,11 @@ def _hotkey_sync(
         bg_res = _hotkey_background_win32(norm, window_title=window_title)
         if bg_res:
             return bg_res
+    if window_title.strip():
+        _focus_window_sync(window_title)
+        time.sleep(0.08)
+    if os.name == "nt":
+        return _send_input_hotkey_win32(norm)
     ag = _ensure_pyautogui()
     ag.hotkey(*norm)
     return f"Triggered hotkey: {'+'.join(norm)}."
@@ -975,21 +1335,20 @@ def _hotkey_sync(
 
 @tool(
     "desktop_hotkey",
-    "Trigger a keyboard shortcut on the desktop (e.g. ['ctrl', 's'], ['ctrl', 'c']). "
-    "Pass `window_title` to send the keystrokes directly to a background window without stealing focus.",
+    "Trigger a keyboard shortcut or key press on the desktop (e.g. ['ctrl', 's'], ['ctrl', 'l'], ['enter'], ['alt', 'tab']) using real OS input (Win32 SendInput).",
     {
         "keys": {
             "type": "array",
             "items": {"type": "string"},
-            "description": "Ordered list of keys to press together, e.g. ['ctrl', 's'].",
+            "description": "Ordered list of keys to press together, e.g. ['ctrl', 's'] or ['enter'].",
         },
         "window_title": {
             "type": "string",
-            "description": "Optional target window title to receive the shortcut in the background.",
+            "description": "Optional target window title to focus before sending the shortcut.",
         },
         "background": {
             "type": "boolean",
-            "description": "Send in the background when window_title is provided (default true).",
+            "description": "Optional legacy background PostMessageW mode (default false).",
         },
     },
     ["keys"],
@@ -998,7 +1357,7 @@ async def desktop_hotkey(
     ctx: ToolContext,
     keys: list[str],
     window_title: str = "",
-    background: bool = True,
+    background: bool = False,
 ) -> str:
     err = _require_owner(ctx)
     if err:
@@ -1061,12 +1420,17 @@ def _scroll_background_win32(clicks: int, window_title: str = "") -> str | None:
 
 
 def _scroll_sync(
-    clicks: int, window_title: str = "", background: bool = True
+    clicks: int, window_title: str = "", background: bool = False
 ) -> str:
     if background and os.name == "nt":
         bg_res = _scroll_background_win32(int(clicks), window_title=window_title)
         if bg_res:
             return bg_res
+    if window_title.strip():
+        _focus_window_sync(window_title)
+        time.sleep(0.06)
+    if os.name == "nt":
+        return _send_input_scroll_win32(int(clicks))
     ag = _ensure_pyautogui()
     ag.scroll(int(clicks))
     direction = "up" if clicks > 0 else "down"
@@ -1075,7 +1439,7 @@ def _scroll_sync(
 
 @tool(
     "desktop_scroll",
-    "Scroll up (positive clicks) or down (negative clicks) in a window. Runs IN THE BACKGROUND by default via Win32 WM_MOUSEWHEEL.",
+    "Scroll up (positive clicks) or down (negative clicks) on screen using real OS mouse-wheel input (Win32 SendInput).",
     {
         "clicks": {
             "type": "integer",
@@ -1083,11 +1447,11 @@ def _scroll_sync(
         },
         "window_title": {
             "type": "string",
-            "description": "Optional target window title to scroll in the background.",
+            "description": "Optional target window title to focus before scrolling.",
         },
         "background": {
             "type": "boolean",
-            "description": "Scroll in the background without stealing focus (default true).",
+            "description": "Optional legacy background WM_MOUSEWHEEL mode (default false).",
         },
     },
     ["clicks"],
@@ -1096,7 +1460,7 @@ async def desktop_scroll(
     ctx: ToolContext,
     clicks: int,
     window_title: str = "",
-    background: bool = True,
+    background: bool = False,
 ) -> str:
     err = _require_owner(ctx)
     if err:
@@ -1114,7 +1478,8 @@ async def execute_confirmed_desktop_action(kind: str, payload: dict[str, Any]) -
             str(payload.get("button", "left")),
             int(payload.get("clicks", 1)),
             str(payload.get("window_title", "")),
-            bool(payload.get("background", True)),
+            bool(payload.get("background", False)),
+            str(payload.get("coord_space", "screen")),
         )
     if kind == "desktop_type":
         text = str(payload.get("text", ""))
@@ -1127,13 +1492,13 @@ async def execute_confirmed_desktop_action(kind: str, payload: dict[str, Any]) -
             text,
             bool(payload.get("press_enter", False)),
             win_title,
-            bool(payload.get("background", True)),
+            bool(payload.get("background", False)),
         )
     if kind == "desktop_hotkey":
         return await asyncio.to_thread(
             _hotkey_sync,
             list(payload.get("keys") or []),
             str(payload.get("window_title", "")),
-            bool(payload.get("background", True)),
+            bool(payload.get("background", False)),
         )
     return f"Unknown desktop confirmation kind: {kind}"

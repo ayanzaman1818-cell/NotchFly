@@ -26,25 +26,29 @@ use crate::native_weather::{WeatherInfo, WeatherKind};
 use crate::orb::{OrbAnimator, OrbFrameParams, OrbState};
 use crate::prefs::{NotchPrefs, TaskItem, ThemePreset};
 use crate::spring::Spring;
+use crate::theme_tokens::{
+    self, MotionTokens, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+};
 use crate::tint::AdaptiveTintAnimator;
 
 pub const CANVAS_W: f32 = 920.0;
 pub const CANVAS_H: f32 = 540.0;
 pub const BASE_CENTER_X: f32 = CANVAS_W * 0.5;
 
-// Apple HIG Semantic Palette
-pub(crate) const COL_PRIMARY: u32 = rgba(255, 255, 255, 255);
-pub(crate) const COL_SECONDARY: u32 = rgba(255, 255, 255, 166); // 65%
-pub(crate) const COL_MUTED: u32 = rgba(255, 255, 255, 108);     // 42%
-pub(crate) const COL_GREEN: u32 = rgba(48, 209, 88, 255);       // #30D158
-pub(crate) const COL_AMBER: u32 = rgba(255, 159, 10, 255);      // #FF9F0A
-pub(crate) const COL_RED: u32 = rgba(255, 69, 58, 255);         // #FF453A
-pub(crate) const COL_BLUE: u32 = rgba(10, 132, 255, 255);       // #0A84FF
-pub(crate) const COL_CYAN: u32 = rgba(90, 200, 250, 255);       // #5AC8FA
-pub(crate) const COL_VIOLET: u32 = rgba(175, 82, 222, 255);     // #AF52DE
+// Unified Semantic Palette (WCAG AA >= 4.5:1 verified across all 4 themes via theme_tokens.rs)
+pub(crate) const COL_PRIMARY: u32 = TEXT_PRIMARY;
+pub(crate) const COL_SECONDARY: u32 = TEXT_SECONDARY;
+pub(crate) const COL_MUTED: u32 = TEXT_MUTED;
+pub(crate) const COL_GREEN: u32 = theme_tokens::SEM_GREEN;
+pub(crate) const COL_AMBER: u32 = theme_tokens::SEM_AMBER;
+pub(crate) const COL_RED: u32 = theme_tokens::SEM_RED;
+pub(crate) const COL_BLUE: u32 = theme_tokens::SEM_BLUE;
+pub(crate) const COL_CYAN: u32 = theme_tokens::SEM_CYAN;
+pub(crate) const COL_VIOLET: u32 = theme_tokens::SEM_INDIGO;
 
 pub(crate) const FL_DISPLAY: u8 = 1;
 pub(crate) const FL_TABULAR: u8 = 2;
+pub(crate) const FL_WRAP: u8 = 4;
 
 pub(crate) const LYRIC_ROW_H: f32 = 31.0;
 pub(crate) const TIMER_DRUM_ROW_H: f32 = 28.0;
@@ -84,12 +88,13 @@ pub(crate) enum CompactVisual {
     Tucked,
     PassiveBar,
     Ambient,
-    LiveStrip {
-        music: bool,
-        call: bool,
-        timer: bool,
-    },
+    ActiveCall { has_timer: bool },
+    Timer { has_music: bool },
+    Music,
     Voice,
+    Thinking,
+    Acting,
+    AiReply,
     VoiceDone,
     HudSlider,
     LockKey,
@@ -130,6 +135,7 @@ pub enum UiAction {
     OpenSendQr(String),
     OpenReceiveQr,
     StartVoiceRecord(bool),
+    StartVoiceVad,
     StopVoiceRecord,
     ActivityActionClick(String, String),
 }
@@ -161,6 +167,7 @@ pub(crate) enum HitKind {
     Minimize,
     SwitchMode(PanelMode),
     TogglePin,
+    ToggleHudMore,
     ToggleMemo,
     SaveMemo,
     OpenNotes,
@@ -220,6 +227,8 @@ pub(crate) enum HitKind {
     // VoiceOS Studio
     VoiceTab(usize),
     ToggleVoiceOrb,
+    StartCompactAsk,
+    ToggleDictate,
     SetPolishStyle(usize),
     ToggleVoiceChip(usize),
     ClearVoiceHistory,
@@ -240,6 +249,7 @@ pub(crate) enum HitKind {
     // Compact interactive pills
     CopyOtp(String),
     ToastDismiss,
+    DismissCompactReply,
     IncomingAnswer,
     IncomingDecline,
     PluginActivityAction(String, String),
@@ -271,6 +281,7 @@ pub struct HardwareSnapshot {
     pub media: GsmtcSnapshot,
     pub lyrics: SyncedLyrics,
     pub voice_recording: bool,
+    pub voice_transcribing: bool,
     pub dnd_active: bool,
     pub activities: ActivitiesSnapshot,
 }
@@ -314,6 +325,7 @@ pub struct NotchUi {
     pub prefs: NotchPrefs,
     pub mode: PanelMode,
     pub pinned: bool,
+    pub hud_more_open: bool,
     pub memo_open: bool,
     pub stack_idx: usize,       // 0 = Focus & Study, 1 = Tasks, 2 = System & Network
     pub settings_tab: usize,    // 0 = General, 1 = Customize, 2 = Keybinds, 3 = Updates
@@ -346,6 +358,7 @@ pub struct NotchUi {
     pub seek_display_pct: f32,
     last_live_seek: Instant,
     last_live_seek_frac: f32,
+    pub gen_scroll: f32,
     pub cust_scroll: f32,
     pub chat_scroll: f32,
 
@@ -367,11 +380,14 @@ pub struct NotchUi {
     stream_chat_msg_idx: Option<usize>,
     pub ai_busy: bool,
     pub ai_status_note: String,
+    pub compact_reply_text: String,
+    pub compact_reply_until: Option<Instant>,
     pub memo_saved_until: Option<Instant>,
     pub settings_saved_until: Option<Instant>,
 
     // VoiceOS state
     pub voice_listening: bool,
+    pub voice_is_dictating: bool,
     pub voice_polish_style: usize, // 0=Raw, 1=Light, 2=Pro, 3=Code
     pub voice_history: Vec<String>,
     pub voice_status_text: String,
@@ -475,6 +491,7 @@ impl NotchUi {
             prefs,
             mode: PanelMode::Compact,
             pinned: false,
+            hud_more_open: false,
             memo_open: false,
             stack_idx: 0,
             settings_tab: 0,
@@ -501,6 +518,7 @@ impl NotchUi {
             seek_display_pct: 0.0,
             last_live_seek: Instant::now() - Duration::from_secs(1),
             last_live_seek_frac: -1.0,
+            gen_scroll: 0.0,
             cust_scroll: 0.0,
             chat_scroll: 0.0,
             active_input: ActiveInput::None,
@@ -518,9 +536,12 @@ impl NotchUi {
             stream_chat_msg_idx: None,
             ai_busy: false,
             ai_status_note: String::new(),
+            compact_reply_text: String::new(),
+            compact_reply_until: None,
             memo_saved_until: None,
             settings_saved_until: None,
             voice_listening: false,
+            voice_is_dictating: false,
             voice_polish_style: 1,
             voice_history: Vec::new(),
             voice_status_text: "Click orb or press Ctrl+Alt+Space".into(),
@@ -636,11 +657,22 @@ impl NotchUi {
         self.recording_kb = None;
     }
 
-    /// Hands-free wake-word reveal: compact pill matching the music notch size with blue icon + Listening.
+    /// Compact notch listening pill for Ask J.A.R.V.I.S. (wake word, Hold Right Alt, HUD CTA, Ctrl+Alt+Space).
     pub fn start_compact_wake_listening(&mut self) {
         self.mode = PanelMode::Compact;
         self.voice_listening = true;
+        self.voice_is_dictating = false;
         self.voice_status_text = "Listening...".into();
+        self.user_minimized = false;
+        self.recording_kb = None;
+    }
+
+    /// Compact notch listening pill for VoiceOS Dictation (Ctrl+Shift+D).
+    pub fn start_compact_dictate(&mut self) {
+        self.mode = PanelMode::Compact;
+        self.voice_listening = true;
+        self.voice_is_dictating = true;
+        self.voice_status_text = "Dictating...".into();
         self.user_minimized = false;
         self.recording_kb = None;
     }
@@ -676,6 +708,7 @@ impl NotchUi {
 
     pub fn collapse_to_compact(&mut self) {
         self.mode = PanelMode::Compact;
+        self.hud_more_open = false;
         self.memo_open = false;
         self.active_input = ActiveInput::None;
         self.recording_kb = None;
@@ -773,7 +806,24 @@ impl NotchUi {
         }
         if self.mode != PanelMode::Compact {
             self.collapse_to_compact();
+        } else if self.compact_reply_until.is_some() {
+            self.compact_reply_text.clear();
+            self.compact_reply_until = None;
         }
+    }
+
+    /// Morph the compact notch into a sleek inline text-box card showing J.A.R.V.I.S.'s words.
+    pub fn show_compact_reply(&mut self, reply: &str) {
+        let clean = crate::ui_pages::strip_chat_markdown(reply).trim().to_string();
+        if clean.is_empty() {
+            return;
+        }
+        let words = clean.split_whitespace().count() as u64;
+        let secs = (7 + words / 16).clamp(8, 15);
+        self.compact_reply_text = clean;
+        self.compact_reply_until = Some(Instant::now() + Duration::from_secs(secs));
+        self.local_toast = None;
+        self.user_minimized = false;
     }
 
     pub fn push_toast(&mut self, title: impl Into<String>, sub: impl Into<String>, accent: u32, secs: u64) {
@@ -906,8 +956,11 @@ impl NotchUi {
             self.lyrics_browse_until = Some(Instant::now() + Duration::from_millis(2400));
             return;
         }
+        if self.mode == PanelMode::Settings && self.settings_tab == 0 {
+            self.gen_scroll = (self.gen_scroll + (step as f32) * 30.0).clamp(0.0, 128.0);
+        }
         if self.mode == PanelMode::Settings && self.settings_tab == 1 {
-            self.cust_scroll = (self.cust_scroll + (step as f32) * 28.0).clamp(0.0, 82.0);
+            self.cust_scroll = (self.cust_scroll + (step as f32) * 30.0).clamp(0.0, 210.0);
         }
         if self.mode == PanelMode::Chat {
             self.chat_scroll = (self.chat_scroll + (step as f32) * 28.0).clamp(0.0, 600.0);
@@ -1047,10 +1100,16 @@ impl NotchUi {
         audio: &CoreAudioEngine,
     ) {
         self.chat_messages.push(ChatMessage { is_user: true, text: prompt.clone() });
+        self.compact_reply_text.clear();
+        self.compact_reply_until = None;
         match try_execute_fast(&prompt, audio, hw.metrics, hw.battery) {
             FastCmdResult::Handled(reply) => {
+                if self.mode == PanelMode::Compact {
+                    self.show_compact_reply(&reply);
+                } else {
+                    self.done_anim_started = Some(Instant::now());
+                }
                 self.chat_messages.push(ChatMessage { is_user: false, text: reply });
-                self.done_anim_started = Some(Instant::now());
                 return;
             }
             FastCmdResult::StartTimer(secs, lbl) => {
@@ -1168,10 +1227,15 @@ impl NotchUi {
             || self.lyrics_scroll_px.is_animating()
             || self.timer_wheel_spr.iter().any(|s| s.is_animating());
         let media_playing = hw.media.playing || be.media.playing;
-        let voice_live = self.voice_listening || hw.voice_recording || be.dictate.active || be.voice.recording;
+        let voice_live = self.voice_listening
+            || hw.voice_recording
+            || hw.voice_transcribing
+            || be.dictate.active
+            || be.voice.recording;
+        let anim_on = hw.windows_animations && !self.prefs.customization.reduced_motion;
         let orb_visible = self.mode == PanelMode::Voice && self.voice_tab == 1;
         let orb_animating = if self.prefs.customization.orb_v2 {
-            self.orb_anim.is_animating(orb_visible, hw.windows_animations)
+            self.orb_anim.is_animating(orb_visible, anim_on)
         } else {
             orb_visible
         };
@@ -1219,20 +1283,24 @@ impl NotchUi {
         let mut action = UiAction::None;
 
         // 1. Pull pending async AI reply
-        if let Ok(mut g) = self.ai_pending.lock() {
-            if let Some(reply) = g.take() {
-                self.ai_busy = false;
-                self.ai_status_note.clear();
-                if self.mode == PanelMode::Dropzone {
-                    self.drop_status = reply.chars().take(120).collect();
-                } else if self.mode == PanelMode::Voice {
+        let pending_reply = self.ai_pending.lock().ok().and_then(|mut g| g.take());
+        if let Some(reply) = pending_reply {
+            self.ai_busy = false;
+            self.ai_status_note.clear();
+            if self.mode == PanelMode::Dropzone {
+                self.drop_status = reply.chars().take(120).collect();
+            } else if self.mode == PanelMode::Voice {
+                self.voice_reply_text = reply.clone();
+                self.voice_status_text = "Reply ready".into();
+                self.voice_history.insert(0, reply);
+                self.voice_history.truncate(20);
+            } else {
+                if self.mode == PanelMode::Compact {
                     self.voice_reply_text = reply.clone();
                     self.voice_status_text = "Reply ready".into();
-                    self.voice_history.insert(0, reply);
-                    self.voice_history.truncate(20);
-                } else {
-                    self.chat_messages.push(ChatMessage { is_user: false, text: reply });
+                    self.show_compact_reply(&reply);
                 }
+                self.chat_messages.push(ChatMessage { is_user: false, text: reply });
             }
         }
 
@@ -1303,9 +1371,17 @@ impl NotchUi {
                     } else if let Some(idx) = self.stream_chat_msg_idx {
                         if let Some(m) = self.chat_messages.get_mut(idx) {
                             m.text.push_str(&text);
+                            if self.mode == PanelMode::Compact {
+                                self.compact_reply_text = crate::ui_pages::strip_chat_markdown(&m.text);
+                                self.compact_reply_until = Some(now + Duration::from_secs(10));
+                            }
                         }
                     } else {
                         self.stream_chat_msg_idx = Some(self.chat_messages.len());
+                        if self.mode == PanelMode::Compact {
+                            self.compact_reply_text = crate::ui_pages::strip_chat_markdown(&text);
+                            self.compact_reply_until = Some(now + Duration::from_secs(10));
+                        }
                         self.chat_messages.push(ChatMessage { is_user: false, text });
                     }
                 }
@@ -1326,12 +1402,25 @@ impl NotchUi {
                         self.voice_history.insert(0, final_text);
                         self.voice_history.truncate(20);
                     } else if let Some(idx) = self.stream_chat_msg_idx.take() {
-                        if let Some(m) = self.chat_messages.get_mut(idx) {
+                        let shown_reply = if let Some(m) = self.chat_messages.get_mut(idx) {
                             if m.text.trim().is_empty() {
-                                m.text = final_text;
+                                m.text = final_text.clone();
                             }
+                            m.text.clone()
+                        } else {
+                            final_text.clone()
+                        };
+                        if self.mode == PanelMode::Compact && !shown_reply.trim().is_empty() {
+                            self.voice_reply_text = shown_reply.clone();
+                            self.voice_status_text = "Reply ready".into();
+                            self.show_compact_reply(&shown_reply);
                         }
                     } else {
+                        if self.mode == PanelMode::Compact && !final_text.trim().is_empty() {
+                            self.voice_reply_text = final_text.clone();
+                            self.voice_status_text = "Reply ready".into();
+                            self.show_compact_reply(&final_text);
+                        }
                         self.chat_messages.push(ChatMessage { is_user: false, text: final_text });
                     }
                 }
@@ -1479,6 +1568,8 @@ impl NotchUi {
         let raw_energy = (hw.spk_peak.max(hw.mic_peak) * 1.65).clamp(0.0, 1.0);
         self.smooth_energy += (raw_energy - self.smooth_energy) * (dt * 12.0).min(1.0);
 
+        let motion = MotionTokens::resolve(&self.prefs.customization, hw.windows_animations);
+        let anim_on = motion.animations_enabled;
         let orb_visible = self.mode == PanelMode::Voice && self.voice_tab == 1;
         if self.prefs.customization.orb_v2 {
             // Workstream A1: Zero CPU/GPU work when hidden; continuous spring-driven living states when visible!
@@ -1499,7 +1590,7 @@ impl NotchUi {
                     orb_state,
                     mic_rms,
                     be.tts_envelope,
-                    hw.windows_animations,
+                    anim_on,
                 );
             }
         } else if orb_visible {
@@ -1671,6 +1762,16 @@ impl NotchUi {
         if let Some(ref t) = self.local_toast {
             if now >= t.until { self.local_toast = None; }
         }
+        if let Some(u) = self.compact_reply_until {
+            if self.hovering_pill || self.ai_busy || self.active_run_id.is_some() {
+                if u < now + Duration::from_secs(2) {
+                    self.compact_reply_until = Some(now + Duration::from_secs(2));
+                }
+            } else if now >= u {
+                self.compact_reply_until = None;
+                self.compact_reply_text.clear();
+            }
+        }
         if let Some((_, _, u)) = self.native_otp {
             if now >= u { self.native_otp = None; }
         }
@@ -1689,8 +1790,17 @@ impl NotchUi {
         let scale_w = self.prefs.customization.pill_width_scale.clamp(0.80, 1.30);
         let pill_h = self.prefs.customization.pill_height.clamp(24.0, 38.0);
         let (tw, th) = match self.mode {
-            PanelMode::Hud => (616.0, if self.memo_open { 314.0 } else { 268.0 }),
-            PanelMode::Dropzone => (564.0, 246.0),
+            PanelMode::Hud => {
+                let mut h = 288.0;
+                if self.hud_more_open {
+                    h += 42.0;
+                }
+                if self.memo_open {
+                    h += 48.0;
+                }
+                (636.0, h)
+            }
+            PanelMode::Dropzone => (592.0, 268.0),
             PanelMode::Permission => {
                 let expanded = self.perm_prompt.as_ref().map(|p| p.details_expanded).unwrap_or(false);
                 (476.0, if expanded { 246.0 } else { 202.0 })
@@ -1712,41 +1822,56 @@ impl NotchUi {
                 CompactVisual::PassiveBar => (84.0, 5.0),
                 CompactVisual::Ambient => {
                     let w = if self.prefs.customization.show_ambient_clock {
-                        if self.hovering_pill { 150.0 } else { 138.0 }
+                        if self.hovering_pill { 174.0 } else { 164.0 }
                     } else if self.hovering_pill {
-                        96.0
+                        108.0
                     } else {
-                        86.0
+                        98.0
                     };
-                    let h = if self.hovering_pill { pill_h + 4.0 } else { pill_h };
+                    let h = if self.hovering_pill { pill_h + 4.0 } else { pill_h.max(30.0) };
                     (w * scale_w, h)
                 }
-                CompactVisual::LiveStrip { music, call, timer } => {
-                    let hov = self.hovering_pill;
+                CompactVisual::ActiveCall { .. } => {
+                    let (bw, bh) = if self.hovering_pill { (210.0, pill_h + 4.0) } else { (182.0, pill_h.max(30.0)) };
+                    (bw * scale_w, bh)
+                }
+                CompactVisual::Timer { has_music } => {
                     let extra_hr = if timer_fmt.len() > 5 { 18.0 } else { 0.0 };
-                    let (bw, bh) = match (music, call, timer) {
-                        (true, false, false) => if hov { (284.0, pill_h + 4.0) } else { (252.0, pill_h) },
-                        (false, true, false) => if hov { (198.0, pill_h + 4.0) } else { (168.0, pill_h) },
-                        (false, false, true) => if hov { (172.0 + extra_hr, pill_h + 4.0) } else { (158.0 + extra_hr, pill_h) },
-                        (true, true, false) => if hov { (422.0, pill_h + 6.0) } else { (374.0, pill_h) },
-                        (true, false, true) => if hov { (374.0, pill_h + 6.0) } else { (336.0, pill_h) },
-                        (false, true, true) => if hov { (316.0, pill_h + 6.0) } else { (280.0, pill_h) },
-                        (true, true, true) => if hov { (504.0, pill_h + 6.0) } else { (456.0, pill_h) },
-                        (false, false, false) => (138.0, pill_h),
-                    };
+                    let extra_m = if has_music { 22.0 } else { 0.0 };
+                    let bw = (if self.hovering_pill { 208.0 } else { 196.0 }) + extra_hr + extra_m;
+                    let bh = if self.hovering_pill { pill_h + 4.0 } else { pill_h.max(30.0) };
+                    (bw * scale_w, bh)
+                }
+                CompactVisual::Music => {
+                    let (bw, bh) = if self.hovering_pill { (284.0, pill_h + 4.0) } else { (256.0, pill_h.max(30.0)) };
                     (bw * scale_w, bh)
                 }
                 CompactVisual::Voice => {
-                    // Match the exact music notch pill dimensions (252 x pill_h)
+                    // Consistent 252 x pill_h pill matching music notch
                     let vw = if self.hovering_pill { 284.0 } else { 252.0 };
-                    let vh = if self.hovering_pill { pill_h + 4.0 } else { pill_h };
+                    let vh = if self.hovering_pill { pill_h + 4.0 } else { pill_h.max(30.0) };
                     (vw * scale_w, vh)
+                }
+                CompactVisual::Thinking => {
+                    let vh = if self.hovering_pill { pill_h + 4.0 } else { pill_h.max(30.0) };
+                    (248.0 * scale_w, vh)
+                }
+                CompactVisual::Acting => {
+                    let vh = if self.hovering_pill { pill_h + 4.0 } else { pill_h.max(30.0) };
+                    (276.0 * scale_w, vh)
+                }
+                CompactVisual::AiReply => {
+                    let rw = 468.0f32;
+                    let chars_per_line = ((rw - 48.0) / 6.5).floor().max(32.0) as usize;
+                    let lines = crate::ui_pages::estimate_wrapped_lines(&self.compact_reply_text, chars_per_line).clamp(1, 9);
+                    let rh = (64.0 + lines as f32 * 17.5).clamp(88.0, 224.0);
+                    (rw, rh)
                 }
                 CompactVisual::VoiceDone => (68.0, pill_h),
                 CompactVisual::HudSlider => (212.0 * scale_w, (pill_h - 2.0).max(26.0)),
                 CompactVisual::LockKey => (104.0, 24.0),
                 CompactVisual::Otp => (260.0 * scale_w, pill_h),
-                CompactVisual::LiveActivity => (284.0 * scale_w, pill_h.max(28.0)),
+                CompactVisual::LiveActivity => (284.0 * scale_w, pill_h.max(30.0)),
                 CompactVisual::Toast => (436.0, 74.0),
                 CompactVisual::IncomingCall => (376.0, 66.0),
             },
@@ -1754,8 +1879,8 @@ impl NotchUi {
         self.target_w = tw;
         self.target_h = th;
 
-        // 9. Exact Critically Damped Spring Physics (zero bounce, live AnimSpeed omega!)
-        let (omega_open, omega_close) = self.prefs.customization.anim_speed.omegas();
+        // 9. Exact Critically Damped Spring Physics (zero bounce, live MotionTokens + Reduced Motion!)
+        let (omega_open, omega_close) = (motion.omega_expand, motion.omega_retract);
         let expanding = tw > self.cur_w || th > self.cur_h;
         let omega = if expanding { omega_open } else { omega_close };
         self.spr_w.set_target(tw, omega);
@@ -1892,20 +2017,23 @@ impl NotchUi {
             .rev()
             .find(|z| z.rect.contains(mx, my))
             .map(|z| z.rect);
-        if self.prefs.customization.micro_morphs {
+        let morph_weights = if self.prefs.customization.micro_morphs {
             self.press_tracker.step(
                 dt,
                 hovered_hit_rect,
                 lbtn,
                 just_clicked,
-                hw.windows_animations,
+                anim_on,
             );
             self.morph
                 .sync_mode(self.mode, self.cur_w, self.cur_h, self.target_w, self.target_h);
-            self.voice_tab_state = self.voice_tab_tr.step(dt, hw.windows_animations);
-            self.tools_tab_state = self.tools_tab_tr.step(dt, hw.windows_animations);
-            self.settings_tab_state = self.settings_tab_tr.step(dt, hw.windows_animations);
-        }
+            self.voice_tab_state = self.voice_tab_tr.step(dt, anim_on);
+            self.tools_tab_state = self.tools_tab_tr.step(dt, anim_on);
+            self.settings_tab_state = self.settings_tab_tr.step(dt, anim_on);
+            Some(self.morph.step_and_evaluate(dt, self.cur_w, self.cur_h, anim_on))
+        } else {
+            None
+        };
 
         if just_clicked && self.dragging.is_none() && self.timer_drum_drag.is_none() {
             if let Some(hit) = self.hits.iter().rev().find(|z| z.rect.contains(mx, my)).cloned() {
@@ -1924,7 +2052,7 @@ impl NotchUi {
         if right_clicked {
             if let Some(hit) = self.hits.iter().rev().find(|z| z.rect.contains(mx, my)).cloned() {
                 match hit.kind {
-                    HitKind::SwitchMode(PanelMode::Chat) => {
+                    HitKind::SwitchMode(PanelMode::Chat) | HitKind::StartCompactAsk => {
                         self.open_orb();
                     }
                     HitKind::SwitchMode(PanelMode::Tools) => {
@@ -1955,7 +2083,31 @@ impl NotchUi {
             };
 
             let fill_col = self.prefs.customization.surface_col();
-            let rim_col = self.prefs.customization.rim_col();
+            let base_rim = self.prefs.customization.rim_col();
+            // Subtle semantic state rim glow for Listening (Blue), Thinking (Indigo), Acting (Green)
+            let state_pulse = if anim_on { 0.5 + 0.5 * (t_sec * 3.0).sin() } else { 0.45 };
+            let (rim_col, shell_tint, shell_tint_str) = if self.mode == PanelMode::Compact {
+                match compact_visual {
+                    CompactVisual::Voice => (
+                        with_alpha(theme_tokens::SEM_BLUE, 0.36 + 0.16 * state_pulse),
+                        theme_tokens::SEM_BLUE,
+                        0.14 + 0.08 * state_pulse,
+                    ),
+                    CompactVisual::Thinking => (
+                        with_alpha(theme_tokens::SEM_INDIGO, 0.34 + 0.16 * state_pulse),
+                        theme_tokens::SEM_INDIGO,
+                        0.13 + 0.07 * state_pulse,
+                    ),
+                    CompactVisual::Acting => (
+                        with_alpha(theme_tokens::SEM_GREEN, 0.34 + 0.16 * state_pulse),
+                        theme_tokens::SEM_GREEN,
+                        0.13 + 0.07 * state_pulse,
+                    ),
+                    _ => (base_rim, 0, 0.0),
+                }
+            } else {
+                (base_rim, 0, 0.0)
+            };
             gfx.set_improved_glass(self.prefs.customization.improved_glass);
 
             gfx.draw_notch_shell(
@@ -1966,8 +2118,8 @@ impl NotchUi {
                 self.cur_ear,
                 fill_col,
                 rim_col,
-                0,
-                0.0,
+                shell_tint,
+                shell_tint_str,
             );
 
             // Subtle 3-lobe ambient album mesh glow (controlled by Customize: show_album_glow & album_tint!)
@@ -2021,12 +2173,9 @@ impl NotchUi {
             };
             let content_alpha = raw_alpha * raw_alpha * (3.0 - 2.0 * raw_alpha);
 
-            if self.prefs.customization.micro_morphs {
+            if let Some(mw) = morph_weights {
                 // Workstream A2: Shape-synchronized choreographed morph (40% outgoing / 60% incoming),
                 // strictly clipped to current notch silhouette + tactile 0.975 press scale & hover lift!
-                let mw = self
-                    .morph
-                    .step_and_evaluate(dt, self.cur_w, self.cur_h, hw.windows_animations);
 
                 let tuck_fade = if self.target_h <= 1.0 {
                     content_alpha
@@ -2198,7 +2347,7 @@ impl NotchUi {
                     my,
                 );
             }
-            PanelMode::Dropzone => self.draw_dropzone(gfx, content_alpha, mx, my),
+            PanelMode::Dropzone => self.draw_dropzone(gfx, content_alpha, t_sec, mx, my),
             PanelMode::Permission => self.draw_permission_gate(gfx, content_alpha, mx, my),
             PanelMode::Settings => self.draw_settings_studio(gfx, content_alpha, mx, my),
             PanelMode::Voice => self.draw_voice_studio(gfx, content_alpha, t_sec, mx, my),
@@ -2235,6 +2384,20 @@ impl NotchUi {
         if self.voice_listening || hw.voice_recording || be.dictate.active || be.voice.recording {
             return CompactVisual::Voice;
         }
+        // Clear AI state priority: Acting (active tool call) > Thinking (LLM generating)
+        let has_running_tool = self
+            .agent_steps
+            .iter()
+            .any(|s| s.state == AgentStepState::Running);
+        if has_running_tool {
+            return CompactVisual::Acting;
+        }
+        if self.compact_reply_until.is_some() && !self.compact_reply_text.trim().is_empty() {
+            return CompactVisual::AiReply;
+        }
+        if self.ai_busy || self.active_run_id.is_some() || hw.voice_transcribing {
+            return CompactVisual::Thinking;
+        }
         if self.native_otp.is_some() {
             return CompactVisual::Otp;
         }
@@ -2247,13 +2410,20 @@ impl NotchUi {
         if self.hud_slider_until.is_some() {
             return CompactVisual::HudSlider;
         }
+        // Single-focus priority stack: Active Call > Focus Timer > Music > Live Activity > Idle
         let music_live = hw.media.playing || be.media.playing;
-        if music_live || hw.call_active || timer_active {
-            return CompactVisual::LiveStrip {
-                music: music_live,
-                call: hw.call_active,
-                timer: timer_active,
+        if hw.call_active {
+            return CompactVisual::ActiveCall {
+                has_timer: timer_active,
             };
+        }
+        if timer_active {
+            return CompactVisual::Timer {
+                has_music: music_live,
+            };
+        }
+        if music_live {
+            return CompactVisual::Music;
         }
         if !be.live_activities.is_empty() {
             return CompactVisual::LiveActivity;
@@ -2353,6 +2523,10 @@ impl NotchUi {
                 self.pinned = !self.pinned;
                 UiAction::None
             }
+            HitKind::ToggleHudMore => {
+                self.hud_more_open = !self.hud_more_open;
+                UiAction::None
+            }
             HitKind::ToggleMemo => {
                 self.memo_open = !self.memo_open;
                 if self.memo_open {
@@ -2388,12 +2562,14 @@ impl NotchUi {
             }
             HitKind::ToggleMuteVoice => UiAction::ToggleMicMute,
             HitKind::ToggleOnlineVoice => {
-                self.voice_listening = !self.voice_listening;
-                bridge.post_async("/voice-toggle", "{}".into());
-                if self.voice_listening && self.prefs.customization.sound_effects {
-                    UiAction::PlayWav("ping.wav")
+                if self.voice_listening || hw.voice_recording {
+                    self.voice_listening = false;
+                    self.voice_is_dictating = false;
+                    UiAction::StopVoiceRecord
                 } else {
-                    UiAction::None
+                    self.start_compact_wake_listening();
+                    self.speak_next_reply = self.prefs.general.speak_reply;
+                    UiAction::StartVoiceVad
                 }
             }
             HitKind::StackPage(idx) => {
@@ -2670,6 +2846,7 @@ impl NotchUi {
                     9 => c.micro_morphs = !c.micro_morphs,
                     10 => c.oklch_tint = !c.oklch_tint,
                     11 => c.improved_glass = !c.improved_glass,
+                    12 => c.reduced_motion = !c.reduced_motion,
                     _ => {}
                 }
                 self.prefs.save();
@@ -2724,6 +2901,7 @@ impl NotchUi {
             }
             HitKind::ToggleVoiceOrb => {
                 self.voice_listening = !self.voice_listening;
+                self.voice_is_dictating = false;
                 self.voice_status_text = if self.voice_listening {
                     "Listening... speak naturally".into()
                 } else {
@@ -2734,6 +2912,23 @@ impl NotchUi {
                     UiAction::StartVoiceRecord(false)
                 } else {
                     UiAction::StopVoiceRecord
+                }
+            }
+            HitKind::StartCompactAsk => {
+                self.start_compact_wake_listening();
+                self.speak_next_reply = self.prefs.general.speak_reply;
+                UiAction::StartVoiceVad
+            }
+            HitKind::ToggleDictate => {
+                if self.voice_listening || hw.voice_recording {
+                    self.voice_listening = false;
+                    self.voice_is_dictating = false;
+                    UiAction::StopVoiceRecord
+                } else {
+                    self.voice_listening = true;
+                    self.voice_is_dictating = true;
+                    self.voice_status_text = "Dictating...".into();
+                    UiAction::StartVoiceRecord(true)
                 }
             }
             HitKind::SetPolishStyle(idx) => {
@@ -2855,6 +3050,11 @@ impl NotchUi {
                 self.local_toast = None;
                 UiAction::None
             }
+            HitKind::DismissCompactReply => {
+                self.compact_reply_text.clear();
+                self.compact_reply_until = None;
+                UiAction::None
+            }
             HitKind::IncomingAnswer => {
                 bridge.post_async("/incoming-call-action", serde_json::json!({ "action": "answer" }).to_string());
                 UiAction::None
@@ -2912,33 +3112,38 @@ impl NotchUi {
 
         match visual {
             CompactVisual::Tucked | CompactVisual::PassiveBar => {}
-            // Tightened Idle / Ambient pill (compact desktop layout, zero dead camera gap)
+            // Calm Idle / Status pill: shows ONLY status + crisp tabular clock (surfaces muted/offline only when actionable!)
             CompactVisual::Ambient => {
-                let dot_col = if hw.net_online { COL_GREEN } else { COL_AMBER };
-                gfx.draw_circle(left + 15.0, cy, 3.2, al(dot_col), 0, 0.0);
-                let mic_col = if hw.mic_muted {
-                    COL_RED
-                } else if self.voice_listening {
-                    accent
+                let (dot_col, status_lbl) = if hw.mic_muted {
+                    (COL_RED, "Muted")
+                } else if !hw.net_online {
+                    (COL_AMBER, "Offline")
                 } else {
-                    COL_SECONDARY
+                    (COL_GREEN, "Ready")
                 };
-                gfx.draw_icon(
-                    if hw.mic_muted { Icon::MicOff } else { Icon::Mic },
-                    left + 31.0,
-                    cy,
-                    12.0,
-                    al(mic_col),
+                gfx.draw_circle(left + 15.0, cy, 3.2, al(dot_col), 0, 0.0);
+                gfx.draw_text(
+                    Rect::new(left + 24.0, 0.0, 62.0, h),
+                    status_lbl,
+                    theme_tokens::TYPE_CAPTION,
+                    500,
+                    al(if hw.mic_muted {
+                        theme_tokens::SEM_RED_TEXT
+                    } else if !hw.net_online {
+                        COL_AMBER
+                    } else {
+                        COL_SECONDARY
+                    }),
+                    AlignH::Left,
+                    AlignV::Center,
+                    0,
+                    0.0,
                 );
-
-                // Right side: crisp tabular clock + wifi icon
-                let wifi_col = if hw.net_online { COL_SECONDARY } else { COL_AMBER };
-                gfx.draw_icon(Icon::Wifi, right - 16.0, cy, 12.0, al(wifi_col));
                 if self.prefs.customization.show_ambient_clock {
                     gfx.draw_text(
-                        Rect::new(right - 80.0, 0.0, 53.0, h),
+                        Rect::new(right - 68.0, 0.0, 54.0, h),
                         &hw.time_short,
-                        12.0,
+                        theme_tokens::TYPE_BODY,
                         600,
                         al(COL_PRIMARY),
                         AlignH::Right,
@@ -2948,249 +3153,197 @@ impl NotchUi {
                     );
                 }
             }
-            // Composable Multi-Activity Dynamic Island: Music, Call, and Focus Timer coexist cleanly!
-            CompactVisual::LiveStrip { music, call, timer } => {
-                // Solo Focus Timer: tightened center gap + high-contrast glanceable countdown
-                if !music && !call && timer {
-                    gfx.draw_ring(
-                        left + 17.0,
-                        cy,
-                        6.8,
-                        2.2,
-                        timer_frac.max(0.08),
-                        al(rgba(255, 255, 255, 52)),
-                        al(COL_GREEN),
-                    );
-                    gfx.draw_text(
-                        Rect::new(left + 30.0, 0.0, 74.0, h),
-                        timer_fmt,
-                        13.0,
-                        700,
-                        al(rgba(56, 224, 102, 255)),
-                        AlignH::Left,
-                        AlignV::Center,
-                        FL_DISPLAY | FL_TABULAR,
-                        -0.02,
-                    );
-                    gfx.draw_text(
-                        Rect::new(right - 64.0, 0.0, 50.0, h),
-                        &hw.time_short,
-                        11.5,
-                        500,
-                        al(rgba(255, 255, 255, 192)),
-                        AlignH::Right,
-                        AlignV::Center,
-                        FL_DISPLAY | FL_TABULAR,
-                        -0.02,
-                    );
-                } else {
-                    // Allocate clean right-to-left segments with 1px hairline dividers between active modules
-                    let pad_x = 12.0;
-                    let mut seg_right = right - pad_x;
+            // Single-Focus Active Call Pill (+ quiet green timer indicator dot if focus timer also runs)
+            CompactVisual::ActiveCall { has_timer } => {
+                let dur_sec = self
+                    .call_started_at
+                    .map(|s| s.elapsed().as_secs_f32())
+                    .unwrap_or(0.0);
+                let dur_txt = fmt_mmss(dur_sec);
 
-                    // --- RIGHT WING: FOCUS TIMER MODULE (when combined with Music or Call) ---
-                    if timer {
-                        let tw = 74.0;
-                        let tx = seg_right - tw;
-                        gfx.draw_ring(
-                            tx + 12.0,
-                            cy,
-                            6.0,
-                            1.8,
-                            timer_frac.max(0.08),
-                            al(rgba(255, 255, 255, 36)),
-                            al(COL_GREEN),
-                        );
-                        gfx.draw_text(
-                            Rect::new(tx + 22.0, 0.0, tw - 22.0, h),
-                            timer_fmt,
-                            11.5,
-                            600,
-                            al(COL_GREEN),
-                            AlignH::Left,
-                            AlignV::Center,
-                            FL_DISPLAY | FL_TABULAR,
-                            -0.02,
-                        );
-                        seg_right = tx - 8.0;
-                        if music || call {
-                            gfx.draw_line(
-                                seg_right + 4.0,
-                                cy - 7.0,
-                                seg_right + 4.0,
-                                cy + 7.0,
-                                1.0,
-                                al(rgba(255, 255, 255, 40)),
-                            );
-                        }
-                    }
+                gfx.draw_icon(Icon::Phone, left + 16.0, cy, 11.5, al(COL_GREEN));
+                gfx.draw_text(
+                    Rect::new(left + 27.0, 0.0, 48.0, h),
+                    &dur_txt,
+                    theme_tokens::TYPE_BODY,
+                    600,
+                    al(COL_GREEN),
+                    AlignH::Left,
+                    AlignV::Center,
+                    FL_DISPLAY | FL_TABULAR,
+                    -0.02,
+                );
 
-                    // --- CALL MODULE (solo OR paired beside Music / Timer) ---
-                    if call {
-                        let cw = if !music {
-                            (seg_right - (left + pad_x)).max(120.0)
-                        } else if self.hovering_pill {
-                            148.0
+                let bars_r = right - 12.0;
+                gfx.draw_waveform(
+                    Rect::new(bars_r - 36.0, cy - 6.5, 16.0, 13.0),
+                    &self.call_bars[0..3],
+                    al(if hw.mic_muted { COL_MUTED } else { COL_GREEN }),
+                    al(if hw.mic_muted { COL_MUTED } else { COL_GREEN }),
+                );
+                gfx.draw_waveform(
+                    Rect::new(bars_r - 17.0, cy - 6.5, 16.0, 13.0),
+                    &self.call_bars[3..6],
+                    al(COL_AMBER),
+                    al(COL_AMBER),
+                );
+
+                if self.hovering_pill {
+                    let mb = Rect::new(bars_r - 60.0, cy - 9.5, 19.0, 19.0);
+                    let mhv = mb.contains(mx, my);
+                    gfx.draw_circle(
+                        mb.x + 9.5,
+                        mb.y + 9.5,
+                        9.5,
+                        al(if hw.mic_muted {
+                            with_alpha(COL_RED, 0.24)
+                        } else if mhv {
+                            rgba(255, 255, 255, 48)
                         } else {
-                            126.0
-                        };
-                        let cx_left = seg_right - cw;
-                        let dur_sec = self
-                            .call_started_at
-                            .map(|s| s.elapsed().as_secs_f32())
-                            .unwrap_or(0.0);
-                        let dur_txt = fmt_mmss(dur_sec);
-
-                        gfx.draw_icon(Icon::Phone, cx_left + 7.0, cy, 11.5, al(COL_GREEN));
-                        gfx.draw_text(
-                            Rect::new(cx_left + 17.0, 0.0, 48.0, h),
-                            &dur_txt,
-                            11.5,
-                            600,
-                            al(COL_GREEN),
-                            AlignH::Left,
-                            AlignV::Center,
-                            FL_DISPLAY | FL_TABULAR,
-                            -0.02,
-                        );
-
-                        // Dual-Voice Bars: 3 Green (your mic) + 3 Amber (caller)
-                        let bars_r = seg_right;
-                        gfx.draw_waveform(
-                            Rect::new(bars_r - 36.0, cy - 6.5, 16.0, 13.0),
-                            &self.call_bars[0..3],
-                            al(if hw.mic_muted { COL_MUTED } else { COL_GREEN }),
-                            al(if hw.mic_muted { COL_MUTED } else { COL_GREEN }),
-                        );
-                        gfx.draw_waveform(
-                            Rect::new(bars_r - 17.0, cy - 6.5, 16.0, 13.0),
-                            &self.call_bars[3..6],
-                            al(COL_AMBER),
-                            al(COL_AMBER),
-                        );
-
-                        // Hover quick Mic Mute button right beside the bars
-                        if self.hovering_pill && cw >= 138.0 {
-                            let mb = Rect::new(bars_r - 60.0, cy - 9.5, 19.0, 19.0);
-                            let mhv = mb.contains(mx, my);
-                            gfx.draw_circle(
-                                mb.x + 9.5,
-                                mb.y + 9.5,
-                                9.5,
-                                al(if hw.mic_muted {
-                                    with_alpha(COL_RED, 0.24)
-                                } else if mhv {
-                                    rgba(255, 255, 255, 48)
-                                } else {
-                                    rgba(255, 255, 255, 24)
-                                }),
-                                0,
-                                0.0,
-                            );
-                            gfx.draw_icon(
-                                if hw.mic_muted { Icon::MicOff } else { Icon::Mic },
-                                mb.x + 9.5,
-                                mb.y + 9.5,
-                                9.5,
-                                al(if hw.mic_muted { COL_RED } else { COL_PRIMARY }),
-                            );
-                            self.hits.push(HitZone { rect: mb, kind: HitKind::ToggleMuteVoice });
-                        }
-
-                        seg_right = cx_left - 8.0;
-                        if music {
-                            gfx.draw_line(
-                                seg_right + 4.0,
-                                cy - 7.0,
-                                seg_right + 4.0,
-                                cy + 7.0,
-                                1.0,
-                                al(rgba(255, 255, 255, 40)),
-                            );
-                        }
-                    }
-
-                    // --- LEFT WING: MUSIC MODULE (Album Cover + Track/Controls + Progress + 6-Bar Album FFT) ---
-                    if music {
-                        let mx_left = left + pad_x;
-                        let mw = (seg_right - mx_left).max(110.0);
-
-                        let art_r = Rect::new(mx_left, cy - 9.0, 18.0, 18.0);
-                        if !gfx.draw_album_art(art_r, 5.0, a) {
-                            gfx.draw_rounded_rect(
-                                art_r,
-                                5.0,
-                                al(rgba(28, 28, 34, 255)),
-                                al(rgba(255, 255, 255, 26)),
-                                1.0,
-                            );
-                            gfx.draw_icon(Icon::MusicNote, art_r.x + 9.0, art_r.y + 9.0, 9.5, al(COL_SECONDARY));
-                        }
-
-                        let c1 = if self.has_alb_palette { self.alb_c1 } else { accent };
-                        let c2 = if self.has_alb_palette { self.alb_c2 } else { COL_CYAN };
-                        let vis_w = 33.0;
-                        gfx.draw_waveform(
-                            Rect::new(seg_right - vis_w, cy - 7.25, vis_w, 14.5),
-                            &self.vis_bars[..6],
-                            al(c1),
-                            al(c2),
-                        );
-
-                        let mid_x = mx_left + 24.0;
-                        let mid_w = (mw - 24.0 - vis_w - 8.0).max(40.0);
-                        if self.hovering_pill {
-                            let bsz = 20.0;
-                            let gap = 6.0;
-                            let gx = mid_x + (mid_w - (bsz * 3.0 + gap * 2.0)) * 0.5;
-                            let btns = [
-                                (Icon::Prev, "prev_track"),
-                                (if hw.media.playing { Icon::Pause } else { Icon::Play }, "play_pause"),
-                                (Icon::Next, "next_track"),
-                            ];
-                            for (i, (ico, cmd)) in btns.iter().enumerate() {
-                                let br = Rect::new(gx + i as f32 * (bsz + gap), cy - 10.0, bsz, 18.0);
-                                if br.contains(mx, my) {
-                                    gfx.draw_rounded_rect(br, 6.0, al(rgba(255, 255, 255, 34)), 0, 0.0);
-                                }
-                                gfx.draw_icon(*ico, br.x + br.w * 0.5, br.y + br.h * 0.5, 10.5, al(COL_PRIMARY));
-                                self.hits.push(HitZone { rect: br, kind: HitKind::MediaAction(cmd) });
-                            }
-                        } else {
-                            let title = if !hw.media.song.is_empty() {
-                                hw.media.song.as_str()
-                            } else if !be.media.song.is_empty() {
-                                be.media.song.as_str()
-                            } else {
-                                "Now Playing"
-                            };
-                            gfx.draw_text(
-                                Rect::new(mid_x, 2.0, mid_w, h - 8.0),
-                                title,
-                                11.0,
-                                500,
-                                al(COL_PRIMARY),
-                                AlignH::Center,
-                                AlignV::Center,
-                                0,
-                                0.0,
-                            );
-                        }
-
-                        gfx.draw_capsule_bar(
-                            Rect::new(mid_x + 2.0, h - 4.5, mid_w - 4.0, 2.0),
-                            self.seek_display_pct.clamp(0.0, 1.0),
-                            al(rgba(255, 255, 255, 30)),
-                            al(c1),
-                            false,
-                        );
-                    }
+                            rgba(255, 255, 255, 24)
+                        }),
+                        0,
+                        0.0,
+                    );
+                    gfx.draw_icon(
+                        if hw.mic_muted { Icon::MicOff } else { Icon::Mic },
+                        mb.x + 9.5,
+                        mb.y + 9.5,
+                        9.5,
+                        al(if hw.mic_muted { COL_RED } else { COL_PRIMARY }),
+                    );
+                    self.hits.push(HitZone { rect: mb, kind: HitKind::ToggleMuteVoice });
+                } else if has_timer {
+                    // Quiet secondary indicator dot for active background focus timer
+                    gfx.draw_circle(bars_r - 45.0, cy, 3.0, al(COL_GREEN), 0, 0.0);
                 }
             }
-            // Hands-free / Voice Listening pill (exact music-notch size, clean blue mic icon + Listening)
+            // Single-Focus Timer Pill (+ quiet music badge when music plays in background)
+            CompactVisual::Timer { has_music } => {
+                gfx.draw_ring(
+                    left + 17.0,
+                    cy,
+                    6.8,
+                    2.2,
+                    timer_frac.max(0.08),
+                    al(rgba(255, 255, 255, 52)),
+                    al(COL_GREEN),
+                );
+                gfx.draw_text(
+                    Rect::new(left + 30.0, 0.0, 74.0, h),
+                    timer_fmt,
+                    13.0,
+                    700,
+                    al(rgba(56, 224, 102, 255)),
+                    AlignH::Left,
+                    AlignV::Center,
+                    FL_DISPLAY | FL_TABULAR,
+                    -0.02,
+                );
+                if has_music {
+                    // Subtle secondary background-music badge beside clock
+                    let mc1 = if self.has_alb_palette { self.alb_c1 } else { accent };
+                    let mc2 = if self.has_alb_palette { self.alb_c2 } else { COL_CYAN };
+                    gfx.draw_waveform(
+                        Rect::new(right - 74.0, cy - 5.5, 16.0, 11.0),
+                        &self.vis_bars[0..3],
+                        al(mc1),
+                        al(mc2),
+                    );
+                }
+                gfx.draw_text(
+                    Rect::new(right - 56.0, 0.0, 44.0, h),
+                    &hw.time_short,
+                    theme_tokens::TYPE_CAPTION,
+                    500,
+                    al(COL_SECONDARY),
+                    AlignH::Right,
+                    AlignV::Center,
+                    FL_DISPLAY | FL_TABULAR,
+                    -0.02,
+                );
+            }
+            // Single-Focus Music Pill (Album Art + Track / Hover Controls + Seek Bar + 6-Bar FFT)
+            CompactVisual::Music => {
+                let mx_left = left + 12.0;
+                let seg_right = right - 12.0;
+                let mw = (seg_right - mx_left).max(110.0);
+
+                let art_r = Rect::new(mx_left, cy - 9.0, 18.0, 18.0);
+                if !gfx.draw_album_art(art_r, 5.0, a) {
+                    gfx.draw_rounded_rect(
+                        art_r,
+                        5.0,
+                        al(rgba(28, 28, 34, 255)),
+                        al(rgba(255, 255, 255, 26)),
+                        1.0,
+                    );
+                    gfx.draw_icon(Icon::MusicNote, art_r.x + 9.0, art_r.y + 9.0, 9.5, al(COL_SECONDARY));
+                }
+
+                let c1 = if self.has_alb_palette { self.alb_c1 } else { accent };
+                let c2 = if self.has_alb_palette { self.alb_c2 } else { COL_CYAN };
+                let vis_w = 33.0;
+                gfx.draw_waveform(
+                    Rect::new(seg_right - vis_w, cy - 7.25, vis_w, 14.5),
+                    &self.vis_bars[..6],
+                    al(c1),
+                    al(c2),
+                );
+
+                let mid_x = mx_left + 24.0;
+                let mid_w = (mw - 24.0 - vis_w - 8.0).max(40.0);
+                if self.hovering_pill {
+                    let bsz = 20.0;
+                    let gap = 6.0;
+                    let gx = mid_x + (mid_w - (bsz * 3.0 + gap * 2.0)) * 0.5;
+                    let btns = [
+                        (Icon::Prev, "prev_track"),
+                        (if hw.media.playing { Icon::Pause } else { Icon::Play }, "play_pause"),
+                        (Icon::Next, "next_track"),
+                    ];
+                    for (i, (ico, cmd)) in btns.iter().enumerate() {
+                        let br = Rect::new(gx + i as f32 * (bsz + gap), cy - 10.0, bsz, 18.0);
+                        if br.contains(mx, my) {
+                            gfx.draw_rounded_rect(br, 6.0, al(rgba(255, 255, 255, 34)), 0, 0.0);
+                        }
+                        gfx.draw_icon(*ico, br.x + br.w * 0.5, br.y + br.h * 0.5, 10.5, al(COL_PRIMARY));
+                        self.hits.push(HitZone { rect: br, kind: HitKind::MediaAction(cmd) });
+                    }
+                } else {
+                    let title = if !hw.media.song.is_empty() {
+                        hw.media.song.as_str()
+                    } else if !be.media.song.is_empty() {
+                        be.media.song.as_str()
+                    } else {
+                        "Now Playing"
+                    };
+                    gfx.draw_text(
+                        Rect::new(mid_x, 2.0, mid_w, h - 8.0),
+                        title,
+                        theme_tokens::TYPE_BODY,
+                        500,
+                        al(COL_PRIMARY),
+                        AlignH::Center,
+                        AlignV::Center,
+                        0,
+                        0.0,
+                    );
+                }
+
+                gfx.draw_capsule_bar(
+                    Rect::new(mid_x + 2.0, h - 4.5, mid_w - 4.0, 2.0),
+                    self.seek_display_pct.clamp(0.0, 1.0),
+                    al(rgba(255, 255, 255, 30)),
+                    al(c1),
+                    false,
+                );
+            }
+            // Hands-free / Voice Listening pill (subtle Blue rim glow + pulsing mic icon + compact wave)
             CompactVisual::Voice => {
+                let anim_on = hw.windows_animations && !self.prefs.customization.reduced_motion;
                 let icon_cx = left + 20.0;
-                let pulse = 1.0 + 0.08 * (t_sec * 4.5).sin();
+                let pulse = if anim_on { 1.0 + 0.08 * (t_sec * 4.5).sin() } else { 1.0 };
                 gfx.draw_circle(
                     icon_cx,
                     cy,
@@ -3203,13 +3356,15 @@ impl NotchUi {
 
                 let txt = if !be.dictate.preview.is_empty() {
                     be.dictate.preview.as_str()
+                } else if self.voice_is_dictating {
+                    "Dictating..."
                 } else {
                     "Listening..."
                 };
                 gfx.draw_text(
-                    Rect::new(left + 38.0, 0.0, (w - 56.0).max(80.0), h),
+                    Rect::new(left + 38.0, 0.0, (w - 86.0).max(80.0), h),
                     txt,
-                    12.5,
+                    theme_tokens::TYPE_LABEL,
                     600,
                     al(COL_PRIMARY),
                     AlignH::Left,
@@ -3217,6 +3372,178 @@ impl NotchUi {
                     FL_DISPLAY,
                     -0.015,
                 );
+                let wave = if anim_on {
+                    &self.voice_bars[0..4]
+                } else {
+                    &[0.45f32, 0.72, 0.56, 0.38][..]
+                };
+                gfx.draw_waveform(
+                    Rect::new(right - 36.0, cy - 6.0, 22.0, 12.0),
+                    wave,
+                    al(COL_BLUE),
+                    al(COL_CYAN),
+                );
+                // Clicking the active Listening pill stops recording immediately and sends!
+                self.hits.push(HitZone {
+                    rect: Rect::new(left, 0.0, w, h),
+                    kind: HitKind::ToggleVoiceOrb,
+                });
+            }
+            // AI Thinking pill (subtle Indigo rim glow + orbiting ring + "Thinking..." + AI badge)
+            CompactVisual::Thinking => {
+                let anim_on = hw.windows_animations && !self.prefs.customization.reduced_motion;
+                let icon_cx = left + 20.0;
+                gfx.draw_circle(icon_cx, cy, 9.5, al(with_alpha(COL_VIOLET, 0.20)), 0, 0.0);
+                let pct = if anim_on { 0.35 + 0.45 * (t_sec * 1.4).sin().abs() } else { 0.65 };
+                gfx.draw_ring(icon_cx, cy, 5.5, 1.8, pct, al(rgba(255, 255, 255, 32)), al(COL_VIOLET));
+
+                gfx.draw_text(
+                    Rect::new(left + 38.0, 0.0, (w - 84.0).max(80.0), h),
+                    "Thinking...",
+                    theme_tokens::TYPE_LABEL,
+                    600,
+                    al(COL_PRIMARY),
+                    AlignH::Left,
+                    AlignV::Center,
+                    FL_DISPLAY,
+                    -0.015,
+                );
+                theme_tokens::draw_badge(
+                    gfx,
+                    Rect::new(right - 40.0, cy - 8.5, 28.0, 17.0),
+                    "AI",
+                    Some(COL_VIOLET),
+                    false,
+                    a,
+                );
+                self.hits.push(HitZone {
+                    rect: Rect::new(left, 0.0, w, h),
+                    kind: HitKind::SwitchMode(PanelMode::Chat),
+                });
+            }
+            // Morphed inline AI Reply text box (shows J.A.R.V.I.S.'s words directly in the notch — no notification toast!)
+            CompactVisual::AiReply => {
+                let card_bg = self.prefs.customization.card_col();
+                let top_hl = self.prefs.customization.top_highlight_col();
+                let hdr_y = 10.0;
+                gfx.draw_icon(Icon::Spark4, left + 20.0, hdr_y + 10.0, 11.5, al(accent));
+                gfx.draw_text(
+                    Rect::new(left + 32.0, hdr_y, 92.0, 20.0),
+                    "J.A.R.V.I.S.",
+                    12.0,
+                    600,
+                    al(COL_PRIMARY),
+                    AlignH::Left,
+                    AlignV::Center,
+                    FL_DISPLAY,
+                    -0.015,
+                );
+                if self.ai_busy || self.active_run_id.is_some() {
+                    let pulse = 0.55 + 0.45 * (t_sec * 5.0).sin().abs();
+                    gfx.draw_circle(left + 114.0, hdr_y + 10.0, 3.0, al(with_alpha(accent, pulse)), 0, 0.0);
+                }
+
+                // Quiet "Chat" pill + Close circle on top-right
+                let close_r = Rect::new(right - 32.0, hdr_y, 20.0, 20.0);
+                let chv = close_r.contains(mx, my);
+                gfx.draw_circle(
+                    close_r.x + 10.0,
+                    close_r.y + 10.0,
+                    10.0,
+                    al(rgba(255, 255, 255, if chv { 30 } else { 14 })),
+                    0,
+                    0.0,
+                );
+                gfx.draw_icon(Icon::Close, close_r.x + 10.0, close_r.y + 10.0, 8.0, al(if chv { COL_PRIMARY } else { COL_SECONDARY }));
+
+                let open_r = Rect::new(close_r.x - 54.0, hdr_y, 48.0, 20.0);
+                let ohv = open_r.contains(mx, my);
+                gfx.draw_rounded_rect(
+                    open_r,
+                    10.0,
+                    al(rgba(255, 255, 255, if ohv { 28 } else { 12 })),
+                    0,
+                    0.0,
+                );
+                gfx.draw_text(
+                    open_r,
+                    "Chat",
+                    10.5,
+                    600,
+                    al(if ohv { COL_PRIMARY } else { COL_SECONDARY }),
+                    AlignH::Center,
+                    AlignV::Center,
+                    0,
+                    0.0,
+                );
+
+                // Elevated inner text box showing J.A.R.V.I.S.'s wrapped words
+                let box_r = Rect::new(left + 12.0, 36.0, (w - 24.0).max(80.0), (h - 48.0).max(32.0));
+                gfx.draw_elevated_card(box_r, 12.0, al(card_bg), al(top_hl));
+                gfx.draw_text(
+                    Rect::new(box_r.x + 12.0, box_r.y + 9.0, (box_r.w - 24.0).max(60.0), (box_r.h - 16.0).max(20.0)),
+                    &self.compact_reply_text,
+                    12.0,
+                    400,
+                    al(COL_PRIMARY),
+                    AlignH::Left,
+                    AlignV::Top,
+                    FL_WRAP,
+                    0.0,
+                );
+
+                // Clicking text box or "Chat" opens full Chat; clicking X dismisses immediately
+                self.hits.push(HitZone { rect: box_r, kind: HitKind::SwitchMode(PanelMode::Chat) });
+                self.hits.push(HitZone { rect: open_r, kind: HitKind::SwitchMode(PanelMode::Chat) });
+                self.hits.push(HitZone { rect: close_r, kind: HitKind::DismissCompactReply });
+            }
+            // AI Acting / Tool Running pill (subtle Emerald rim glow + Spark icon + active tool label + count)
+            CompactVisual::Acting => {
+                let icon_cx = left + 20.0;
+                gfx.draw_circle(icon_cx, cy, 9.5, al(with_alpha(COL_GREEN, 0.20)), 0, 0.0);
+                gfx.draw_icon(Icon::Spark4, icon_cx, cy, 10.5, al(COL_GREEN));
+
+                let active_lbl = self
+                    .agent_steps
+                    .iter()
+                    .rev()
+                    .find(|s| s.state == AgentStepState::Running)
+                    .map(|s| s.label.as_str())
+                    .unwrap_or("Working...");
+                let done_cnt = self
+                    .agent_steps
+                    .iter()
+                    .filter(|s| s.state == AgentStepState::Done)
+                    .count()
+                    + 1;
+                let tot_cnt = self.agent_steps.len().max(1);
+
+                gfx.draw_text(
+                    Rect::new(left + 38.0, 0.0, (w - 88.0).max(90.0), h),
+                    active_lbl,
+                    theme_tokens::TYPE_LABEL,
+                    600,
+                    al(COL_PRIMARY),
+                    AlignH::Left,
+                    AlignV::Center,
+                    FL_DISPLAY,
+                    -0.015,
+                );
+                gfx.draw_text(
+                    Rect::new(right - 44.0, 0.0, 32.0, h),
+                    &format!("{done_cnt}/{tot_cnt}"),
+                    theme_tokens::TYPE_MICRO,
+                    600,
+                    al(COL_SECONDARY),
+                    AlignH::Right,
+                    AlignV::Center,
+                    FL_DISPLAY | FL_TABULAR,
+                    0.0,
+                );
+                self.hits.push(HitZone {
+                    rect: Rect::new(left, 0.0, w, h),
+                    kind: HitKind::SwitchMode(PanelMode::Chat),
+                });
             }
             // Animated green tickmark completion pill
             CompactVisual::VoiceDone => {
@@ -3423,6 +3750,12 @@ impl NotchUi {
                         0,
                         0.0,
                     );
+                    if t.title == "J.A.R.V.I.S." {
+                        self.hits.push(HitZone {
+                            rect: Rect::new(left, 0.0, w - 74.0, h),
+                            kind: HitKind::SwitchMode(PanelMode::Chat),
+                        });
+                    }
                     let dm = Rect::new(right - 68.0, cy - 13.0, 54.0, 26.0);
                     gfx.draw_rounded_rect(dm, 10.0, al(rgba(255, 255, 255, if dm.contains(mx, my) { 30 } else { 16 })), 0, 0.0);
                     gfx.draw_text(dm, "Dismiss", 10.5, 600, al(COL_PRIMARY), AlignH::Center, AlignV::Center, 0, 0.0);
@@ -3515,20 +3848,20 @@ impl NotchUi {
         let w = self.cur_w;
         let left = cx - w * 0.5;
         let right = cx + w * 0.5;
-        let pad = 12.0;
-        let inner_r = (self.prefs.customization.corner_radius - pad).clamp(10.0, 22.0);
+        let pad = theme_tokens::SPACE_LG; // 16px generous breathing room
+        let inner_r = theme_tokens::concentric_radius(self.prefs.customization.corner_radius, 12.0);
         let card_bg = self.prefs.customization.card_col();
         let top_hl = self.prefs.customization.top_highlight_col();
         let rim = self.prefs.customization.rim_col();
         let accent = self.prefs.customization.accent_col();
         let al = move |c: u32| with_alpha(c, a);
 
-        // --- 1. HEADER BAR: "Jarvis" + Status Pill | Weather + Clock + borderless utility icons ---
-        let hdr_y = pad;
+        // --- 1. CALMER HEADER BAR: "J.A.R.V.I.S." + Semantic Status | Weather · Clock | [More] [Settings] [Pin] ---
+        let hdr_y = 14.0;
         gfx.draw_text(
-            Rect::new(left + pad + 2.0, hdr_y, 56.0, 26.0),
-            "Jarvis",
-            16.0,
+            Rect::new(left + pad, hdr_y, 82.0, theme_tokens::HEADER_H),
+            "J.A.R.V.I.S.",
+            theme_tokens::TYPE_TITLE,
             600,
             al(COL_PRIMARY),
             AlignH::Left,
@@ -3538,46 +3871,31 @@ impl NotchUi {
         );
 
         let listening = self.voice_listening || be.dictate.active || be.voice.recording;
+        let acting = self.agent_steps.iter().any(|s| s.state == AgentStepState::Running);
+        let thinking = self.ai_busy || self.active_run_id.is_some();
         let (st_txt, st_col, st_w) = if listening {
             ("Listening", accent, 76.0)
+        } else if acting {
+            ("Acting", COL_GREEN, 64.0)
+        } else if thinking {
+            ("Thinking", COL_VIOLET, 74.0)
         } else if hw.net_online {
             ("Online", COL_GREEN, 64.0)
         } else {
             ("Offline", COL_AMBER, 64.0)
         };
-        let st_rect = Rect::new(left + pad + 58.0, hdr_y + 3.0, st_w, 20.0);
-        gfx.draw_rounded_rect(
-            st_rect,
-            10.0,
-            al(with_alpha(st_col, if st_rect.contains(mx, my) { 0.22 } else { 0.14 })),
-            al(if listening { with_alpha(st_col, 0.40) } else { 0 }),
-            if listening { 1.0 } else { 0.0 },
-        );
-        gfx.draw_circle(st_rect.x + 10.0, st_rect.y + 10.0, 3.0, al(st_col), 0, 0.0);
-        gfx.draw_text(
-            Rect::new(st_rect.x + 17.0, st_rect.y, st_rect.w - 20.0, st_rect.h),
-            st_txt,
-            10.5,
-            500,
-            al(st_col),
-            AlignH::Left,
-            AlignV::Center,
-            0,
-            0.0,
-        );
+        let st_rect = Rect::new(left + pad + 84.0, hdr_y + 4.0, st_w, 20.0);
+        theme_tokens::draw_badge(gfx, st_rect, st_txt, Some(st_col), true, a);
         self.hits.push(HitZone { rect: st_rect, kind: HitKind::ToggleOnlineVoice });
 
-        // Header right icons: borderless tonal hover pills (crisp ring strictly on active states)
-        let nav_icons: [(Icon, HitKind, bool); 6] = [
-            (Icon::Spark4, HitKind::SwitchMode(PanelMode::Chat), false),
-            (Icon::DropFile, HitKind::SwitchMode(PanelMode::Dropzone), false),
-            (Icon::Bento, HitKind::SwitchMode(PanelMode::Tools), false),
-            (Icon::Hub, HitKind::SwitchMode(PanelMode::Voice), listening),
+        // Only 3 clean header utility pills: [More Tools (tucks Chat/Dropzone/Shelf/Lyrics)] [Settings] [Pin]
+        let nav_icons: [(Icon, HitKind, bool); 3] = [
+            (Icon::Bento, HitKind::ToggleHudMore, self.hud_more_open),
             (Icon::Gear, HitKind::SwitchMode(PanelMode::Settings), false),
             (Icon::Pin, HitKind::TogglePin, self.pinned),
         ];
-        let ico_sz = 26.0;
-        let ico_gap = 4.0;
+        let ico_sz = 28.0;
+        let ico_gap = 6.0;
         let total_ico_w = nav_icons.len() as f32 * ico_sz + (nav_icons.len() - 1) as f32 * ico_gap;
         let ico_start_x = right - pad - total_ico_w;
         for (i, (ico, hk, active)) in nav_icons.into_iter().enumerate() {
@@ -3585,27 +3903,25 @@ impl NotchUi {
             let hv = r.contains(mx, my);
             let is_pin = matches!(hk, HitKind::TogglePin);
             let (bg, bd, bw, ic) = if active && is_pin {
-                (with_alpha(COL_AMBER, 0.18), with_alpha(COL_AMBER, 0.42), 1.0, COL_AMBER)
+                (with_alpha(COL_AMBER, 0.18), with_alpha(COL_AMBER, 0.44), 1.0, COL_AMBER)
             } else if active {
-                (with_alpha(accent, 0.18), with_alpha(accent, 0.42), 1.0, accent)
+                (with_alpha(accent, 0.18), with_alpha(accent, 0.44), 1.0, accent)
             } else if hv {
-                (rgba(255, 255, 255, 26), 0, 0.0, COL_PRIMARY)
+                (theme_tokens::FILL_HOVER, 0, 0.0, COL_PRIMARY)
             } else {
-                (0, 0, 0.0, COL_SECONDARY)
+                (theme_tokens::FILL_SUBTLE, 0, 0.0, COL_SECONDARY)
             };
-            if bg != 0 || bw > 0.0 {
-                gfx.draw_rounded_rect(r, 9.0, al(bg), al(bd), bw);
-            }
+            gfx.draw_rounded_rect(r, 9.5, al(bg), al(bd), bw);
             gfx.draw_icon(ico, r.x + r.w * 0.5, r.y + r.h * 0.5, 12.5, al(ic));
             self.hits.push(HitZone { rect: r, kind: hk });
         }
 
-        // Clock & Weather directly to the left of the header icons
-        let clk_r = Rect::new(ico_start_x - 68.0, hdr_y, 60.0, 26.0);
+        // Weather · Clock cleanly separated to the left of the 3 utility buttons
+        let clk_r = Rect::new(ico_start_x - 74.0, hdr_y, 62.0, theme_tokens::HEADER_H);
         gfx.draw_text(
             clk_r,
             &hw.time_str,
-            12.0,
+            theme_tokens::TYPE_BODY,
             500,
             al(COL_SECONDARY),
             AlignH::Right,
@@ -3614,21 +3930,21 @@ impl NotchUi {
             -0.02,
         );
         if self.prefs.customization.show_weather && hw.weather.ok {
-            let wx = clk_r.x - 50.0;
-            let wr = Rect::new(wx - 2.0, hdr_y + 1.0, 50.0, 24.0);
+            let wx = clk_r.x - 54.0;
+            let wr = Rect::new(wx - 4.0, hdr_y + 2.0, 52.0, 24.0);
             if wr.contains(mx, my) {
-                gfx.draw_rounded_rect(wr, 8.0, al(rgba(255, 255, 255, 22)), 0, 0.0);
+                gfx.draw_rounded_rect(wr, theme_tokens::RADIUS_SM, al(theme_tokens::FILL_HOVER), 0, 0.0);
             }
             let (w_ico, w_col) = match hw.weather.kind {
                 WeatherKind::Sun => (Icon::Sun, COL_AMBER),
                 WeatherKind::Rain => (Icon::Rain, COL_BLUE),
                 WeatherKind::Cloud => (Icon::Cloud, rgba(203, 213, 225, 255)),
             };
-            gfx.draw_icon(w_ico, wx + 8.0, hdr_y + 13.0, 13.0, al(w_col));
+            gfx.draw_icon(w_ico, wx + 7.0, hdr_y + 14.0, 13.0, al(w_col));
             gfx.draw_text(
-                Rect::new(wx + 16.0, hdr_y, 32.0, 26.0),
+                Rect::new(wx + 16.0, hdr_y, 32.0, theme_tokens::HEADER_H),
                 &format!("{}°", hw.weather.temp_c),
-                12.0,
+                theme_tokens::TYPE_BODY,
                 500,
                 al(if wr.contains(mx, my) { COL_PRIMARY } else { COL_SECONDARY }),
                 AlignH::Left,
@@ -3639,10 +3955,41 @@ impl NotchUi {
             self.hits.push(HitZone { rect: wr, kind: HitKind::SwitchMode(PanelMode::Weather) });
         }
 
-        // --- 2. TWO-COLUMN CONCENTRIC BENTO GRID (r = 16px inside r = 28px outer + 12px pad) ---
-        let grid_y = 48.0;
-        let card_h = 166.0;
-        let gap = 10.0;
+        // --- 1b. TUCKED SECONDARY TOOLS DRAWER (opened by header Bento/More icon) ---
+        let mut grid_y = 54.0;
+        if self.hud_more_open {
+            let dr = Rect::new(left + pad, grid_y, w - pad * 2.0, 32.0);
+            gfx.draw_elevated_card(dr, theme_tokens::RADIUS_MD, al(card_bg), al(top_hl));
+            let tools: [(Icon, &str, PanelMode); 5] = [
+                (Icon::Spark4, "Quick Chat", PanelMode::Chat),
+                (Icon::Mic, "Voice Studio", PanelMode::Voice),
+                (Icon::DropFile, "AI Dropzone", PanelMode::Dropzone),
+                (Icon::Document, "File Shelf", PanelMode::Tools),
+                (Icon::Lyrics, "Synced Lyrics", PanelMode::Lyrics),
+            ];
+            let tw = (dr.w - 16.0 - 24.0) / 5.0;
+            for (i, (ico, lbl, pm)) in tools.into_iter().enumerate() {
+                let tr = Rect::new(dr.x + 8.0 + i as f32 * (tw + 6.0), dr.y + 3.0, tw, 26.0);
+                let hv = tr.contains(mx, my);
+                theme_tokens::draw_button(
+                    gfx,
+                    tr,
+                    lbl,
+                    Some(ico),
+                    theme_tokens::ButtonVariant::Tonal,
+                    hv,
+                    false,
+                    accent,
+                    a,
+                );
+                self.hits.push(HitZone { rect: tr, kind: HitKind::SwitchMode(pm) });
+            }
+            grid_y += 42.0;
+        }
+
+        // --- 2. TWO-COLUMN CONCENTRIC BENTO GRID (16px outer pad, 12px card gap, breathing room) ---
+        let card_h = 168.0;
+        let gap = theme_tokens::SPACE_MD;
         let card_w = (w - pad * 2.0 - gap) * 0.5;
         let left_card = Rect::new(left + pad, grid_y, card_w, card_h);
         let right_card = Rect::new(left + pad + card_w + gap, grid_y, card_w, card_h);
@@ -3651,31 +3998,31 @@ impl NotchUi {
         gfx.draw_elevated_card(left_card, inner_r, al(card_bg), al(top_hl));
 
         let stack_title = match self.stack_idx {
-            0 => "Focus & Study",
+            0 => "Focus Session",
             1 => "Quick Tasks",
             _ => "System & Network",
         };
         gfx.draw_text(
-            Rect::new(left_card.x + 12.0, left_card.y + 10.0, 108.0, 18.0),
+            Rect::new(left_card.x + 14.0, left_card.y + 11.0, 96.0, 18.0),
             stack_title,
-            11.0,
+            theme_tokens::TYPE_BODY,
             500,
             al(COL_SECONDARY),
             AlignH::Left,
             AlignV::Center,
             0,
-            0.01,
+            0.0,
         );
         if self.stack_idx == 0 {
-            let pill_x = left_card.x + 92.0;
-            let pill_r = Rect::new(pill_x, left_card.y + 10.0, if timer_active { 44.0 } else { 44.0 }, 17.0);
-            let (pb, pt, ptxt) = if timer_active {
-                (with_alpha(COL_GREEN, 0.16), COL_GREEN, "Active")
-            } else {
-                (rgba(255, 255, 255, 15), COL_MUTED, "Ready")
-            };
-            gfx.draw_rounded_rect(pill_r, 8.5, al(pb), 0, 0.0);
-            gfx.draw_text(pill_r, ptxt, 10.0, 500, al(pt), AlignH::Center, AlignV::Center, 0, 0.0);
+            let pill_r = Rect::new(left_card.x + 106.0, left_card.y + 11.5, 48.0, 17.0);
+            theme_tokens::draw_badge(
+                gfx,
+                pill_r,
+                if timer_active { "Active" } else { "Ready" },
+                if timer_active { Some(COL_GREEN) } else { None },
+                false,
+                a,
+            );
         }
 
         // Smart Stack pager dots ([===] · ·) top-right
@@ -4243,14 +4590,14 @@ impl NotchUi {
         );
 
         // --- 3. INLINE QUICK MEMO BAR ---
-        let mut actions_y = grid_y + card_h + 10.0;
+        let mut actions_y = grid_y + card_h + theme_tokens::SPACE_MD;
         if self.memo_open {
-            let memo_r = Rect::new(left + pad, actions_y, w - pad * 2.0, 36.0);
+            let memo_r = Rect::new(left + pad, actions_y, w - pad * 2.0, theme_tokens::BTN_CTA);
             let focused = self.active_input == ActiveInput::QuickMemo;
             if focused {
-                gfx.draw_rounded_rect(memo_r, 14.0, al(card_bg), al(with_alpha(accent, 0.78)), 1.2);
+                gfx.draw_rounded_rect(memo_r, theme_tokens::RADIUS_MD, al(card_bg), al(with_alpha(accent, 0.78)), 1.2);
             } else {
-                gfx.draw_elevated_card(memo_r, 14.0, al(card_bg), al(top_hl));
+                gfx.draw_elevated_card(memo_r, theme_tokens::RADIUS_MD, al(card_bg), al(top_hl));
             }
             gfx.draw_icon(Icon::Memo, memo_r.x + 18.0, memo_r.y + 18.0, 12.5, al(COL_SECONDARY));
 
@@ -4260,9 +4607,9 @@ impl NotchUi {
                 self.memo_input.as_str()
             };
             gfx.draw_text(
-                Rect::new(memo_r.x + 32.0, memo_r.y, memo_r.w - 154.0, memo_r.h),
+                Rect::new(memo_r.x + 34.0, memo_r.y, memo_r.w - 156.0, memo_r.h),
                 show_memo,
-                12.0,
+                theme_tokens::TYPE_BODY,
                 400,
                 al(if self.memo_input.is_empty() { COL_MUTED } else { COL_PRIMARY }),
                 AlignH::Left,
@@ -4271,17 +4618,17 @@ impl NotchUi {
                 0.0,
             );
             self.hits.push(HitZone {
-                rect: Rect::new(memo_r.x, memo_r.y, memo_r.w - 116.0, memo_r.h),
+                rect: Rect::new(memo_r.x, memo_r.y, memo_r.w - 118.0, memo_r.h),
                 kind: HitKind::FocusInput(ActiveInput::QuickMemo),
             });
 
             if let Some(until) = self.memo_saved_until {
                 if Instant::now() < until {
                     gfx.draw_text(
-                        Rect::new(memo_r.x + memo_r.w - 156.0, memo_r.y, 44.0, memo_r.h),
+                        Rect::new(memo_r.x + memo_r.w - 158.0, memo_r.y, 44.0, memo_r.h),
                         "Saved",
-                        10.5,
-                        500,
+                        theme_tokens::TYPE_MICRO,
+                        600,
                         al(COL_GREEN),
                         AlignH::Right,
                         AlignV::Center,
@@ -4291,116 +4638,99 @@ impl NotchUi {
                 }
             }
 
-            let save_r = Rect::new(memo_r.x + memo_r.w - 108.0, memo_r.y + 6.0, 46.0, 24.0);
-            let notes_r = Rect::new(memo_r.x + memo_r.w - 56.0, memo_r.y + 6.0, 48.0, 24.0);
-            gfx.draw_rounded_rect(
-                save_r,
-                9.0,
-                al(if save_r.contains(mx, my) { accent } else { with_alpha(accent, 0.88) }),
-                0,
-                0.0,
-            );
-            gfx.draw_text(save_r, "Save", 10.5, 600, al(COL_PRIMARY), AlignH::Center, AlignV::Center, 0, 0.0);
+            let save_r = Rect::new(memo_r.x + memo_r.w - 110.0, memo_r.y + 5.0, 48.0, 26.0);
+            let notes_r = Rect::new(memo_r.x + memo_r.w - 56.0, memo_r.y + 5.0, 50.0, 26.0);
+            theme_tokens::draw_button(gfx, save_r, "Save", None, theme_tokens::ButtonVariant::Primary, save_r.contains(mx, my), false, accent, a);
             self.hits.push(HitZone { rect: save_r, kind: HitKind::SaveMemo });
-
-            gfx.draw_rounded_rect(
-                notes_r,
-                9.0,
-                al(rgba(255, 255, 255, if notes_r.contains(mx, my) { 28 } else { 15 })),
-                0,
-                0.0,
-            );
-            gfx.draw_text(notes_r, "Notes", 10.5, 500, al(COL_SECONDARY), AlignH::Center, AlignV::Center, 0, 0.0);
+            theme_tokens::draw_button(gfx, notes_r, "Notes", None, theme_tokens::ButtonVariant::Tonal, notes_r.contains(mx, my), false, accent, a);
             self.hits.push(HitZone { rect: notes_r, kind: HitKind::OpenNotes });
 
-            actions_y += 46.0;
+            actions_y += 48.0;
         }
 
-        // --- 4. BOTTOM ROW: Unified Primary Action Group (Quick Memo | Ask Screen | Mute Voice) + Ghost Minimize ---
-        let qa_h = 34.0;
-        let min_w = 104.0;
-        let sep_gap = 12.0;
-        let grp_r = Rect::new(left + pad, actions_y, w - pad * 2.0 - min_w - sep_gap, qa_h);
-        gfx.draw_elevated_card(grp_r, 14.0, al(card_bg), al(top_hl));
+        // --- 4. CLEAR ACTION HIERARCHY: Primary "Ask J.A.R.V.I.S." CTA + Secondary Tonal Pills + Ghost Tuck ---
+        let qa_h = theme_tokens::BTN_CTA;
+        let btn_gap = theme_tokens::SPACE_SM;
+        let tuck_w = 72.0;
+        let ask_w = 148.0;
+        let sec_avail = (w - pad * 2.0 - ask_w - tuck_w - btn_gap * 4.0).max(240.0);
+        let screen_w = sec_avail * 0.36;
+        let memo_w = sec_avail * 0.36;
+        let mute_w = sec_avail - screen_w - memo_w;
 
-        let primary_items: [(Icon, &str, HitKind, u8); 3] = [
-            (Icon::Memo, "Quick Memo", HitKind::ToggleMemo, if self.memo_open { 1 } else { 0 }),
-            (Icon::Monitor, "Ask Screen", HitKind::AskScreen, 2),
-            (
-                if hw.mic_muted { Icon::MicOff } else { Icon::Mic },
-                if hw.mic_muted { "Unmute Voice" } else { "Mute Voice" },
-                HitKind::ToggleMuteVoice,
-                if hw.mic_muted { 3 } else { 0 },
-            ),
-        ];
-        let seg_pad = 3.0;
-        let seg_gap = 3.0;
-        let seg_w = (grp_r.w - seg_pad * 2.0 - seg_gap * 2.0) / 3.0;
-        let seg_h = qa_h - seg_pad * 2.0;
-        for (i, (ico, lbl, hk, style)) in primary_items.into_iter().enumerate() {
-            let r = Rect::new(grp_r.x + seg_pad + i as f32 * (seg_w + seg_gap), grp_r.y + seg_pad, seg_w, seg_h);
-            let hv = r.contains(mx, my);
-            let (bg, bd, bw, fg) = match style {
-                3 => (
-                    with_alpha(COL_RED, if hv { 0.26 } else { 0.16 }),
-                    with_alpha(COL_RED, 0.42),
-                    1.0,
-                    COL_RED,
-                ),
-                1 => (
-                    rgba(255, 255, 255, if hv { 34 } else { 26 }),
-                    rgba(255, 255, 255, 48),
-                    1.0,
-                    COL_PRIMARY,
-                ),
-                2 if hv => (with_alpha(accent, 0.18), 0, 0.0, COL_CYAN),
-                _ if hv => (rgba(255, 255, 255, 20), 0, 0.0, COL_PRIMARY),
-                _ => (0, 0, 0.0, COL_PRIMARY),
-            };
-            if bg != 0 || bw > 0.0 {
-                gfx.draw_rounded_rect(r, 11.0, al(bg), al(bd), bw);
-            }
-            if i < 2 && bg == 0 {
-                let div_x = r.x + r.w + seg_gap * 0.5;
-                gfx.draw_line(div_x, grp_r.y + 9.0, div_x, grp_r.y + qa_h - 9.0, 1.0, al(rgba(255, 255, 255, 16)));
-            }
-            let est_txt_w = lbl.len() as f32 * 5.9;
-            let grp_x = r.x + (r.w - (17.0 + est_txt_w)) * 0.5;
-            gfx.draw_icon(ico, grp_x + 5.5, r.y + seg_h * 0.5, 12.0, al(fg));
-            gfx.draw_text(
-                Rect::new(grp_x + 16.0, r.y, est_txt_w + 16.0, seg_h),
-                lbl,
-                11.5,
-                500,
-                al(fg),
-                AlignH::Left,
-                AlignV::Center,
-                0,
-                0.0,
-            );
-            self.hits.push(HitZone { rect: r, kind: hk });
-        }
+        // #1 Solid Primary CTA: Ask J.A.R.V.I.S. (Compact Notch Listening Pill — right-click for Voice Studio)
+        let ask_r = Rect::new(left + pad, actions_y, ask_w, qa_h);
+        theme_tokens::draw_button(
+            gfx,
+            ask_r,
+            if listening { "Stop Voice" } else { "Ask J.A.R.V.I.S." },
+            Some(Icon::Mic),
+            if listening { theme_tokens::ButtonVariant::Danger } else { theme_tokens::ButtonVariant::Primary },
+            ask_r.contains(mx, my),
+            false,
+            accent,
+            a,
+        );
+        self.hits.push(HitZone {
+            rect: ask_r,
+            kind: if listening { HitKind::ToggleVoiceOrb } else { HitKind::StartCompactAsk },
+        });
 
-        // Separate low-emphasis ghost Minimize button on the right
-        let min_r = Rect::new(right - pad - min_w, actions_y, min_w, qa_h);
-        let min_hv = min_r.contains(mx, my);
-        if min_hv {
-            gfx.draw_rounded_rect(min_r, 13.0, al(rgba(255, 255, 255, 16)), 0, 0.0);
-        }
-        let min_fg = if min_hv { COL_SECONDARY } else { COL_MUTED };
-        let min_est = "Minimize".len() as f32 * 5.8;
-        let min_gx = min_r.x + (min_r.w - (16.0 + min_est)) * 0.5;
-        gfx.draw_icon(Icon::Minimize, min_gx + 5.0, min_r.y + qa_h * 0.5, 11.5, al(min_fg));
-        gfx.draw_text(
-            Rect::new(min_gx + 15.0, min_r.y, min_est + 12.0, qa_h),
-            "Minimize",
-            11.0,
-            500,
-            al(min_fg),
-            AlignH::Left,
-            AlignV::Center,
-            0,
-            0.0,
+        // Secondary Tonal Actions: Ask Screen · Quick Memo · Mute
+        let scr_r = Rect::new(ask_r.x + ask_w + btn_gap, actions_y, screen_w, qa_h);
+        theme_tokens::draw_button(
+            gfx,
+            scr_r,
+            "Ask Screen",
+            Some(Icon::Monitor),
+            theme_tokens::ButtonVariant::Tonal,
+            scr_r.contains(mx, my),
+            false,
+            accent,
+            a,
+        );
+        self.hits.push(HitZone { rect: scr_r, kind: HitKind::AskScreen });
+
+        let qm_r = Rect::new(scr_r.x + screen_w + btn_gap, actions_y, memo_w, qa_h);
+        theme_tokens::draw_button(
+            gfx,
+            qm_r,
+            "Quick Memo",
+            Some(Icon::Memo),
+            if self.memo_open { theme_tokens::ButtonVariant::Secondary } else { theme_tokens::ButtonVariant::Tonal },
+            qm_r.contains(mx, my),
+            false,
+            accent,
+            a,
+        );
+        self.hits.push(HitZone { rect: qm_r, kind: HitKind::ToggleMemo });
+
+        let mt_r = Rect::new(qm_r.x + memo_w + btn_gap, actions_y, mute_w, qa_h);
+        theme_tokens::draw_button(
+            gfx,
+            mt_r,
+            if hw.mic_muted { "Unmute" } else { "Mute" },
+            Some(if hw.mic_muted { Icon::MicOff } else { Icon::Mic }),
+            if hw.mic_muted { theme_tokens::ButtonVariant::Danger } else { theme_tokens::ButtonVariant::Tonal },
+            mt_r.contains(mx, my),
+            false,
+            accent,
+            a,
+        );
+        self.hits.push(HitZone { rect: mt_r, kind: HitKind::ToggleMuteVoice });
+
+        // Quiet Ghost Tuck button on the far right
+        let min_r = Rect::new(right - pad - tuck_w, actions_y, tuck_w, qa_h);
+        theme_tokens::draw_button(
+            gfx,
+            min_r,
+            "Tuck",
+            Some(Icon::Minimize),
+            theme_tokens::ButtonVariant::Ghost,
+            min_r.contains(mx, my),
+            false,
+            accent,
+            a,
         );
         self.hits.push(HitZone { rect: min_r, kind: HitKind::Minimize });
 
@@ -4470,25 +4800,26 @@ impl NotchUi {
     }
 
     // ==================== INTERACTIVE OVERLAY: AI DROPZONE (564 x 246) ====================
-    fn draw_dropzone(&mut self, gfx: &mut GpuRenderer, a: f32, mx: f32, my: f32) {
+    fn draw_dropzone(&mut self, gfx: &mut GpuRenderer, a: f32, t_sec: f32, mx: f32, my: f32) {
         let cx = self.center_x();
         let w = self.cur_w;
         let h = self.cur_h;
         let left = cx - w * 0.5;
         let right = cx + w * 0.5;
-        let pad = 12.0;
-        let inner_r = (self.prefs.customization.corner_radius - pad).clamp(10.0, 20.0);
+        let pad = theme_tokens::SPACE_LG; // 16px matching Expanded HUD & Settings
+        let inner_r = theme_tokens::concentric_radius(self.prefs.customization.corner_radius, 12.0);
         let card_bg = self.prefs.customization.card_col();
         let top_hl = self.prefs.customization.top_highlight_col();
         let accent = self.prefs.customization.accent_col();
         let al = move |c: u32| with_alpha(c, a);
 
-        // Header: < Home | AI Dropzone [N files] [Selected target] | File Shelf | ×
-        self.draw_home_pill(gfx, left + pad, pad, a, mx, my);
+        // Header: < Home | AI Dropzone [N files] | File Shelf | ×
+        let hdr_y = 14.0;
+        self.draw_home_pill(gfx, left + pad, hdr_y, a, mx, my);
         gfx.draw_text(
-            Rect::new(left + pad + 74.0, pad, 92.0, 26.0),
+            Rect::new(left + pad + 74.0, hdr_y, 96.0, theme_tokens::HEADER_H),
             "AI Dropzone",
-            13.5,
+            theme_tokens::TYPE_TITLE - 1.0,
             700,
             al(COL_PRIMARY),
             AlignH::Left,
@@ -4501,18 +4832,17 @@ impl NotchUi {
             self.drop_files.len(),
             if self.drop_files.len() == 1 { "file" } else { "files" }
         );
-        let cnt_r = Rect::new(left + pad + 164.0, pad + 4.0, 48.0, 18.0);
-        gfx.draw_rounded_rect(cnt_r, 9.0, al(rgba(255, 255, 255, 14)), 0, 0.0);
-        gfx.draw_text(cnt_r, &cnt_txt, 10.0, 500, al(COL_MUTED), AlignH::Center, AlignV::Center, FL_TABULAR, 0.0);
+        let cnt_r = Rect::new(left + pad + 170.0, hdr_y + 5.0, 52.0, 18.0);
+        theme_tokens::draw_badge(gfx, cnt_r, &cnt_txt, None, false, a);
 
         if self.drop_files.len() > 1 {
             if let Some(sel_f) = self.drop_files.get(self.drop_selected) {
                 let targ_x = cnt_r.x + cnt_r.w + 8.0;
-                let targ_w = (right - pad - 108.0 - targ_x).max(40.0);
+                let targ_w = (right - pad - 114.0 - targ_x).max(40.0);
                 gfx.draw_text(
-                    Rect::new(targ_x, pad, targ_w, 26.0),
+                    Rect::new(targ_x, hdr_y, targ_w, theme_tokens::HEADER_H),
                     &format!("Target: {}", sel_f.name),
-                    10.5,
+                    theme_tokens::TYPE_MICRO,
                     500,
                     al(COL_SECONDARY),
                     AlignH::Left,
@@ -4523,112 +4853,162 @@ impl NotchUi {
             }
         }
 
-        let shelf_r = Rect::new(right - pad - 102.0, pad, 70.0, 26.0);
-        gfx.draw_rounded_rect(
+        let shelf_r = Rect::new(right - pad - 108.0, hdr_y, 74.0, theme_tokens::BTN_SM);
+        theme_tokens::draw_button(
+            gfx,
             shelf_r,
-            13.0,
-            al(rgba(255, 255, 255, if shelf_r.contains(mx, my) { 28 } else { 14 })),
-            0,
-            0.0,
+            "File Shelf",
+            None,
+            theme_tokens::ButtonVariant::Tonal,
+            shelf_r.contains(mx, my),
+            false,
+            accent,
+            a,
         );
-        gfx.draw_text(shelf_r, "File Shelf", 11.0, 600, al(COL_SECONDARY), AlignH::Center, AlignV::Center, 0, 0.0);
         self.hits.push(HitZone { rect: shelf_r, kind: HitKind::SwitchMode(PanelMode::Tools) });
-        self.draw_close_circle(gfx, right - pad - 26.0, pad, a, mx, my);
+        self.draw_close_circle(gfx, right - pad - 26.0, hdr_y + 1.0, a, mx, my);
 
-        // Drop Area (tonal elevated card; subtle dashed affordance when empty)
-        let drop_r = Rect::new(left + pad, 48.0, w - pad * 2.0, h - 104.0);
+        // Main Drop Area — shares exact cards & Empty / Loading / Error states from theme_tokens!
+        let drop_r = Rect::new(left + pad, 52.0, w - pad * 2.0, h - 116.0);
+        let drop_err = self.drop_status.starts_with("Error") || self.drop_status.starts_with("Failed");
+        let drop_loading = self.ai_busy && !self.drop_files.is_empty();
+
         if self.qr_card.active && self.qr_card.dim > 0 {
             gfx.draw_elevated_card(drop_r, inner_r, al(card_bg), al(top_hl));
-            let qsz = (drop_r.h - 18.0).clamp(86.0, 124.0);
+            let qsz = (drop_r.h - 20.0).clamp(88.0, 128.0);
             let qx = drop_r.x + 18.0;
             let qy = drop_r.y + (drop_r.h - qsz) * 0.5;
             gfx.draw_qr_matrix(qx, qy, qsz, &self.qr_card.modules, self.qr_card.dim, a);
 
             let tx = qx + qsz + 18.0;
             let tw = drop_r.x + drop_r.w - 16.0 - tx;
-            gfx.draw_text(Rect::new(tx, qy + 6.0, tw, 20.0), &self.qr_card.label, 14.0, 600, al(COL_PRIMARY), AlignH::Left, AlignV::Center, FL_DISPLAY, -0.02);
-            gfx.draw_text(Rect::new(tx, qy + 28.0, tw, 16.0), &self.qr_card.sub, 11.0, 400, al(COL_SECONDARY), AlignH::Left, AlignV::Center, 0, 0.0);
-            gfx.draw_text(Rect::new(tx, qy + 48.0, tw, 16.0), &self.qr_card.url, 10.5, 500, al(accent), AlignH::Left, AlignV::Center, FL_DISPLAY, 0.0);
+            gfx.draw_text(Rect::new(tx, qy + 6.0, tw, 20.0), &self.qr_card.label, theme_tokens::TYPE_SUBHEAD, 600, al(COL_PRIMARY), AlignH::Left, AlignV::Center, FL_DISPLAY, -0.02);
+            gfx.draw_text(Rect::new(tx, qy + 28.0, tw, 16.0), &self.qr_card.sub, theme_tokens::TYPE_CAPTION, 400, al(COL_SECONDARY), AlignH::Left, AlignV::Center, 0, 0.0);
+            gfx.draw_text(Rect::new(tx, qy + 48.0, tw, 16.0), &self.qr_card.url, theme_tokens::TYPE_MICRO, 500, al(accent), AlignH::Left, AlignV::Center, FL_DISPLAY, 0.0);
 
-            let cp = Rect::new(tx, qy + qsz - 28.0, 82.0, 26.0);
-            let dn = Rect::new(tx + 90.0, qy + qsz - 28.0, 64.0, 26.0);
-            gfx.draw_rounded_rect(cp, 9.0, al(if cp.contains(mx, my) { accent } else { with_alpha(accent, 0.88) }), 0, 0.0);
-            gfx.draw_text(cp, "Copy URL", 10.5, 600, al(COL_PRIMARY), AlignH::Center, AlignV::Center, 0, 0.0);
+            let cp = Rect::new(tx, qy + qsz - theme_tokens::BTN_SM, 86.0, theme_tokens::BTN_SM);
+            let dn = Rect::new(tx + 94.0, qy + qsz - theme_tokens::BTN_SM, 66.0, theme_tokens::BTN_SM);
+            theme_tokens::draw_button(gfx, cp, "Copy URL", None, theme_tokens::ButtonVariant::Primary, cp.contains(mx, my), false, accent, a);
             self.hits.push(HitZone { rect: cp, kind: HitKind::CopyQrUrl });
-
-            gfx.draw_rounded_rect(dn, 9.0, al(rgba(255, 255, 255, if dn.contains(mx, my) { 28 } else { 15 })), 0, 0.0);
-            gfx.draw_text(dn, "Done", 10.5, 600, al(COL_SECONDARY), AlignH::Center, AlignV::Center, 0, 0.0);
+            theme_tokens::draw_button(gfx, dn, "Done", None, theme_tokens::ButtonVariant::Tonal, dn.contains(mx, my), false, accent, a);
             self.hits.push(HitZone { rect: dn, kind: HitKind::CloseQrCard });
-        } else if self.drop_files.is_empty() || self.file_drag_hover {
-            let drag_hl = self.file_drag_hover;
-            gfx.draw_dashed_rounded_rect(
+        } else if drop_loading {
+            let sub = if self.drop_status.is_empty() { "Analyzing dropped files with J.A.R.V.I.S..." } else { self.drop_status.as_str() };
+            theme_tokens::draw_state_panel(
+                gfx,
                 drop_r,
                 inner_r,
-                al(if drag_hl { with_alpha(accent, 0.12) } else { card_bg }),
-                al(if drag_hl { accent } else { rgba(255, 255, 255, 26) }),
-                if drag_hl { 1.8 } else { 1.4 },
+                theme_tokens::StatePanelKind::Loading,
+                Icon::Spark4,
+                "Processing files...",
+                sub,
+                None,
+                card_bg,
+                accent,
+                t_sec,
+                mx,
+                my,
+                a,
             );
-            let ico_r = Rect::new(cx - 17.0, drop_r.y + 24.0, 34.0, 34.0);
-            gfx.draw_rounded_rect(ico_r, 11.0, al(with_alpha(accent, if drag_hl { 0.28 } else { 0.16 })), 0, 0.0);
-            gfx.draw_icon(Icon::DropFile, cx, ico_r.y + 17.0, 15.0, al(if drag_hl { COL_PRIMARY } else { accent }));
-            gfx.draw_text(
-                Rect::new(drop_r.x + 12.0, ico_r.y + 40.0, drop_r.w - 24.0, 20.0),
-                if drag_hl {
-                    "Release to drop into J.A.R.V.I.S"
-                } else {
-                    "Drop files, PDFs, or screenshots here"
-                },
-                13.5,
-                600,
-                al(if drag_hl { COL_PRIMARY } else { COL_PRIMARY }),
-                AlignH::Center,
-                AlignV::Center,
-                FL_DISPLAY,
-                -0.02,
-            );
-            gfx.draw_text(
-                Rect::new(drop_r.x + 12.0, ico_r.y + 60.0, drop_r.w - 24.0, 16.0),
-                if drag_hl {
-                    "Drop one or more files to summarize, extract tasks, or AirDrop"
-                } else {
-                    "Or click QR Drop below to AirDrop from your iPad / iPhone"
-                },
-                11.0,
-                400,
-                al(if drag_hl { COL_CYAN } else { COL_SECONDARY }),
-                AlignH::Center,
-                AlignV::Center,
-                0,
-                0.0,
-            );
+        } else if drop_err {
+            if let Some(retry_r) = theme_tokens::draw_state_panel(
+                gfx,
+                drop_r,
+                inner_r,
+                theme_tokens::StatePanelKind::Error,
+                Icon::Shield,
+                "Could not process file",
+                &self.drop_status,
+                Some("Retry"),
+                card_bg,
+                accent,
+                t_sec,
+                mx,
+                my,
+                a,
+            ) {
+                self.hits.push(HitZone { rect: retry_r, kind: HitKind::DropSummarize });
+            }
+        } else if self.drop_files.is_empty() || self.file_drag_hover {
+            let drag_hl = self.file_drag_hover;
+            if drag_hl {
+                gfx.draw_dashed_rounded_rect(
+                    drop_r,
+                    inner_r,
+                    al(with_alpha(accent, 0.12)),
+                    al(accent),
+                    1.8,
+                );
+                let ico_r = Rect::new(cx - 17.0, drop_r.y + 28.0, 34.0, 34.0);
+                gfx.draw_rounded_rect(ico_r, 11.0, al(with_alpha(accent, 0.28)), 0, 0.0);
+                gfx.draw_icon(Icon::DropFile, cx, ico_r.y + 17.0, 15.0, al(COL_PRIMARY));
+                gfx.draw_text(
+                    Rect::new(drop_r.x + 12.0, ico_r.y + 42.0, drop_r.w - 24.0, 20.0),
+                    "Release to drop into J.A.R.V.I.S.",
+                    theme_tokens::TYPE_SUBHEAD,
+                    600,
+                    al(COL_PRIMARY),
+                    AlignH::Center,
+                    AlignV::Center,
+                    FL_DISPLAY,
+                    -0.02,
+                );
+                gfx.draw_text(
+                    Rect::new(drop_r.x + 12.0, ico_r.y + 62.0, drop_r.w - 24.0, 16.0),
+                    "Drop one or more files to summarize, extract tasks, or AirDrop",
+                    theme_tokens::TYPE_CAPTION,
+                    400,
+                    al(COL_CYAN),
+                    AlignH::Center,
+                    AlignV::Center,
+                    0,
+                    0.0,
+                );
+            } else {
+                theme_tokens::draw_state_panel(
+                    gfx,
+                    drop_r,
+                    inner_r,
+                    theme_tokens::StatePanelKind::Empty,
+                    Icon::DropFile,
+                    "Drop files, PDFs, or screenshots here",
+                    "Or tap QR Drop below to AirDrop from your iPhone / Android",
+                    None,
+                    card_bg,
+                    accent,
+                    t_sec,
+                    mx,
+                    my,
+                    a,
+                );
+            }
         } else {
             gfx.draw_elevated_card(drop_r, inner_r, al(card_bg), al(top_hl));
             let files = self.drop_files.clone();
             let multi = files.len() > 1;
             let row_h = 38.0;
-            let total_h = (files.len().min(3) as f32) * row_h + (files.len().min(3).saturating_sub(1) as f32) * 7.0;
-            let start_y = drop_r.y + ((drop_r.h - total_h) * 0.5).max(10.0);
+            let total_h = (files.len().min(3) as f32) * row_h + (files.len().min(3).saturating_sub(1) as f32) * 8.0;
+            let start_y = drop_r.y + ((drop_r.h - total_h) * 0.5).max(12.0);
             for (i, f) in files.iter().take(3).enumerate() {
-                let rr = Rect::new(drop_r.x + 12.0, start_y + i as f32 * (row_h + 7.0), drop_r.w - 24.0, row_h);
-                // Only show explicit selection ring/badge when multiple files are present
+                let rr = Rect::new(drop_r.x + 12.0, start_y + i as f32 * (row_h + 8.0), drop_r.w - 24.0, row_h);
                 let sel = multi && i == self.drop_selected;
                 let hv = rr.contains(mx, my);
                 let (bg, bd, bw) = if sel {
                     (with_alpha(accent, 0.14), with_alpha(accent, 0.56), 1.1)
                 } else {
-                    (rgba(255, 255, 255, if hv { 20 } else { 10 }), 0, 0.0)
+                    (if hv { theme_tokens::FILL_HOVER } else { theme_tokens::FILL_SUBTLE }, 0, 0.0)
                 };
-                gfx.draw_rounded_rect(rr, 12.0, al(bg), al(bd), bw);
+                gfx.draw_rounded_rect(rr, theme_tokens::RADIUS_MD, al(bg), al(bd), bw);
 
-                let ext_r = Rect::new(rr.x + 10.0, rr.y + 9.0, 34.0, 20.0);
+                let ext_r = Rect::new(rr.x + 10.0, rr.y + 9.0, 36.0, 20.0);
                 gfx.draw_rounded_rect(ext_r, 6.0, al(rgba(255, 255, 255, 18)), 0, 0.0);
-                gfx.draw_text(ext_r, &f.ext, 9.5, 600, al(COL_SECONDARY), AlignH::Center, AlignV::Center, 0, 0.02);
+                gfx.draw_text(ext_r, &f.ext, theme_tokens::TYPE_MICRO, 600, al(COL_SECONDARY), AlignH::Center, AlignV::Center, 0, 0.02);
 
                 let name_right_pad = if sel { 104.0 } else { 42.0 };
                 gfx.draw_text(
-                    Rect::new(ext_r.x + ext_r.w + 10.0, rr.y, rr.w - 54.0 - name_right_pad, row_h),
+                    Rect::new(ext_r.x + ext_r.w + 10.0, rr.y, rr.w - 56.0 - name_right_pad, row_h),
                     &f.name,
-                    12.0,
+                    theme_tokens::TYPE_BODY,
                     500,
                     al(COL_PRIMARY),
                     AlignH::Left,
@@ -4638,9 +5018,8 @@ impl NotchUi {
                 );
 
                 if sel {
-                    let sb = Rect::new(rr.x + rr.w - 94.0, rr.y + 10.0, 56.0, 18.0);
-                    gfx.draw_rounded_rect(sb, 9.0, al(with_alpha(accent, 0.22)), 0, 0.0);
-                    gfx.draw_text(sb, "Selected", 9.5, 600, al(COL_CYAN), AlignH::Center, AlignV::Center, 0, 0.0);
+                    let sb = Rect::new(rr.x + rr.w - 94.0, rr.y + 10.0, 58.0, 18.0);
+                    theme_tokens::draw_badge(gfx, sb, "Selected", Some(accent), false, a);
                 }
 
                 let rem_r = Rect::new(rr.x + rr.w - 30.0, rr.y + 9.0, 20.0, 20.0);
@@ -4655,54 +5034,25 @@ impl NotchUi {
             }
         }
 
-        if !self.drop_status.is_empty() {
+        if !self.drop_status.is_empty() && !drop_err && !drop_loading {
             let sr = Rect::new(drop_r.x + 14.0, drop_r.y + drop_r.h - 24.0, drop_r.w - 28.0, 18.0);
-            gfx.draw_text(sr, &self.drop_status, 10.5, 500, al(COL_GREEN), AlignH::Center, AlignV::Center, 0, 0.0);
+            gfx.draw_text(sr, &self.drop_status, theme_tokens::TYPE_MICRO, 500, al(COL_GREEN), AlignH::Center, AlignV::Center, 0, 0.0);
         }
 
-        // Bottom 4 Action Chips: Strong solid Summarize primary; subtle Extract Tasks; toned-down Telegram & QR Drop
-        let chip_y = h - pad - 34.0;
-        let chip_gap = 8.0;
+        // Bottom 4 Unified Action Buttons (exact theme_tokens::draw_button hierarchy matching Expanded HUD!)
+        let chip_y = h - pad - theme_tokens::BTN_CTA;
+        let chip_gap = theme_tokens::SPACE_SM;
         let chip_w = (w - pad * 2.0 - chip_gap * 3.0) / 4.0;
         let has_files = !self.drop_files.is_empty();
-        let chips: [(Icon, &str, HitKind, u8); 4] = [
-            (Icon::Spark4, "Summarize", HitKind::DropSummarize, 1),
-            (Icon::Tasks, "Extract Tasks", HitKind::DropExtractTasks, 2),
-            (Icon::Send, "Send to Telegram", HitKind::DropTelegram, 0),
-            (Icon::Qr, "QR Drop", HitKind::DropQr, 0),
+        let chips: [(Icon, &str, HitKind, theme_tokens::ButtonVariant, bool); 4] = [
+            (Icon::Spark4, "Summarize", HitKind::DropSummarize, theme_tokens::ButtonVariant::Primary, !has_files),
+            (Icon::Tasks, "Extract Tasks", HitKind::DropExtractTasks, theme_tokens::ButtonVariant::Secondary, !has_files),
+            (Icon::Send, "Telegram", HitKind::DropTelegram, theme_tokens::ButtonVariant::Tonal, !has_files),
+            (Icon::Qr, "QR Drop", HitKind::DropQr, theme_tokens::ButtonVariant::Tonal, false),
         ];
-        for (i, (ico, lbl, hk, style)) in chips.into_iter().enumerate() {
-            let r = Rect::new(left + pad + i as f32 * (chip_w + chip_gap), chip_y, chip_w, 34.0);
-            let hv = r.contains(mx, my);
-            let (bg, ico_col, txt_col, wt) = match style {
-                1 => {
-                    // Unmistakable solid primary AI action
-                    let fill = if has_files {
-                        if hv { accent } else { with_alpha(accent, 0.90) }
-                    } else if hv {
-                        with_alpha(accent, 0.56)
-                    } else {
-                        with_alpha(accent, 0.42)
-                    };
-                    (fill, COL_PRIMARY, COL_PRIMARY, 600)
-                }
-                2 => {
-                    // Secondary AI action (borderless tonal + semantic green icon)
-                    let fill = if hv { with_alpha(COL_GREEN, 0.20) } else { card_bg };
-                    (fill, COL_GREEN, COL_PRIMARY, 500)
-                }
-                _ => {
-                    // Toned-down utility actions (low-emphasis borderless tonal)
-                    let fill = rgba(255, 255, 255, if hv { 22 } else { 11 });
-                    let fg = if hv { COL_PRIMARY } else { COL_SECONDARY };
-                    (fill, fg, fg, 500)
-                }
-            };
-            gfx.draw_rounded_rect(r, 14.0, al(bg), 0, 0.0);
-            let est = lbl.len() as f32 * 5.8;
-            let gx = r.x + (r.w - (16.0 + est)) * 0.5;
-            gfx.draw_icon(ico, gx + 5.0, r.y + 17.0, 11.5, al(ico_col));
-            gfx.draw_text(Rect::new(gx + 15.0, r.y, est + 14.0, 34.0), lbl, 11.0, wt, al(txt_col), AlignH::Left, AlignV::Center, 0, 0.0);
+        for (i, (ico, lbl, hk, var, dis)) in chips.into_iter().enumerate() {
+            let r = Rect::new(left + pad + i as f32 * (chip_w + chip_gap), chip_y, chip_w, theme_tokens::BTN_CTA);
+            theme_tokens::draw_button(gfx, r, lbl, Some(ico), var, r.contains(mx, my), dis, accent, a);
             self.hits.push(HitZone { rect: r, kind: hk });
         }
     }

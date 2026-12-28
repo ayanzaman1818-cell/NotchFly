@@ -8,6 +8,7 @@ use std::time::Instant;
 
 use crate::ffi::{rgba, with_alpha, AlignH, AlignV, GpuRenderer, Icon, Rect};
 use crate::prefs::{rgb_hex, AnimSpeed, ThemePreset, ACCENT_SWATCHES};
+use crate::theme_tokens;
 use crate::ui::{
     ActiveInput, HitKind, HitZone, NotchUi, SliderKind, COL_AMBER, COL_GREEN, COL_MUTED,
     COL_PRIMARY, COL_SECONDARY, FL_DISPLAY, FL_TABULAR,
@@ -20,31 +21,32 @@ impl NotchUi {
         let h = self.cur_h;
         let left = cx - w * 0.5;
         let right = cx + w * 0.5;
-        let pad = 12.0;
+        let pad = theme_tokens::SPACE_LG; // 16px matching Expanded HUD & Dropzone
         let al = move |c: u32| with_alpha(c, a);
         let top_hl = self.prefs.customization.top_highlight_col();
 
         // --- HEADER: < Home | [General | Customize | Keybinds | Updates] | v3.0.0  [×] ---
-        self.draw_home_pill(gfx, left + pad, pad, a, mx, my);
+        let hdr_y = 14.0;
+        self.draw_home_pill(gfx, left + pad, hdr_y, a, mx, my);
 
         let tabs = ["General", "Customize", "Keybinds", "Updates"];
         let seg_w = 276.0;
-        let seg_r = Rect::new(cx - seg_w * 0.5, pad, seg_w, 27.0);
-        gfx.draw_rounded_rect(seg_r, 12.0, al(rgba(255, 255, 255, 11)), 0, 0.0);
+        let seg_r = Rect::new(cx - seg_w * 0.5, hdr_y, seg_w, theme_tokens::HEADER_H);
+        gfx.draw_rounded_rect(seg_r, theme_tokens::RADIUS_MD, al(theme_tokens::FILL_SUBTLE), 0, 0.0);
         let tw = (seg_w - 8.0) / 4.0;
         for (i, lbl) in tabs.iter().enumerate() {
-            let tr = Rect::new(seg_r.x + 2.0 + i as f32 * (tw + 1.3), seg_r.y + 2.0, tw, 23.0);
+            let tr = Rect::new(seg_r.x + 2.0 + i as f32 * (tw + 1.3), seg_r.y + 2.0, tw, 24.0);
             let act = self.settings_tab == i;
             let hv = tr.contains(mx, my);
             if act {
-                gfx.draw_elevated_card(tr, 9.0, al(rgba(255, 255, 255, 34)), al(top_hl));
+                gfx.draw_elevated_card(tr, 9.0, al(theme_tokens::FILL_ACTIVE), al(top_hl));
             } else if hv {
-                gfx.draw_rounded_rect(tr, 9.0, al(rgba(255, 255, 255, 14)), 0, 0.0);
+                gfx.draw_rounded_rect(tr, 9.0, al(theme_tokens::FILL_HOVER), 0, 0.0);
             }
             gfx.draw_text(
                 tr,
                 lbl,
-                11.0,
+                theme_tokens::TYPE_CAPTION,
                 600,
                 al(if act { COL_PRIMARY } else if hv { rgba(255, 255, 255, 224) } else { COL_SECONDARY }),
                 AlignH::Center,
@@ -56,11 +58,11 @@ impl NotchUi {
         }
 
         // Right: muted plain-text version readout (non-interactive look) + close X
-        let ver_r = Rect::new(right - pad - 84.0, pad, 50.0, 26.0);
+        let ver_r = Rect::new(right - pad - 84.0, hdr_y, 50.0, theme_tokens::HEADER_H);
         gfx.draw_text(
             ver_r,
             "v3.0.0",
-            10.5,
+            theme_tokens::TYPE_MICRO,
             500,
             al(COL_MUTED),
             AlignH::Right,
@@ -68,9 +70,9 @@ impl NotchUi {
             FL_DISPLAY | FL_TABULAR,
             0.0,
         );
-        self.draw_close_circle(gfx, right - pad - 26.0, pad, a, mx, my);
+        self.draw_close_circle(gfx, right - pad - 26.0, hdr_y + 1.0, a, mx, my);
 
-        let body = Rect::new(left + pad, 48.0, w - pad * 2.0, h - 60.0);
+        let body = Rect::new(left + pad, 52.0, w - pad * 2.0, h - 68.0);
         if self.prefs.customization.micro_morphs && self.settings_tab_state.animating {
             let ts = self.settings_tab_state;
             gfx.push_rounded_clip(body, 0.0);
@@ -113,39 +115,34 @@ impl NotchUi {
         let row_bg = self.prefs.customization.row_col();
         let row_hv = self.prefs.customization.row_hover_col();
         let accent = self.prefs.customization.accent_col();
-        let inner_r = 16.0;
-        let gap = 10.0;
-        let lw = (body.w - gap) * 0.56;
+        let inner_r = theme_tokens::RADIUS_CARD;
+        let gap = theme_tokens::SPACE_MD;
+        let lw = (body.w - gap) * 0.52;
         let rw = body.w - gap - lw;
         let lcard = Rect::new(body.x, body.y, lw, body.h);
         let rcard = Rect::new(body.x + lw + gap, body.y, rw, body.h);
 
-        // Left Card: Profile & AI Keys (tonal elevation, no 1px outer border)
+        // Left Card: Profile & AI Keys (unified tokens & button primitive)
         gfx.draw_elevated_card(lcard, inner_r, al(card_bg), al(top_hl));
-        gfx.draw_text(
-            Rect::new(lcard.x + 12.0, lcard.y + 11.0, lcard.w - 24.0, 14.0),
+        theme_tokens::draw_section_header(
+            gfx,
+            Rect::new(lcard.x + 14.0, lcard.y + 12.0, lcard.w - 28.0, 14.0),
             "PROFILE & AI KEYS",
-            10.0,
-            600,
-            al(COL_MUTED),
-            AlignH::Left,
-            AlignV::Center,
-            0,
-            0.06,
+            a,
         );
 
-        let fw2 = (lcard.w - 32.0) * 0.5;
+        let fw2 = (lcard.w - 36.0) * 0.5;
         let name_val = self.prefs.general.user_name.clone();
         let city_val = self.prefs.general.city.clone();
         let gem_val = self.prefs.general.gemini_key.clone();
         let groq_val = self.prefs.general.groq_key.clone();
 
-        self.draw_settings_input(gfx, Rect::new(lcard.x + 12.0, lcard.y + 32.0, fw2, 48.0), "Your Name", &name_val, "Sir", ActiveInput::SetName, false, None, a);
-        self.draw_settings_input(gfx, Rect::new(lcard.x + 20.0 + fw2, lcard.y + 32.0, fw2, 48.0), "City (Weather)", &city_val, "Dhaka", ActiveInput::SetCity, false, None, a);
+        self.draw_settings_input(gfx, Rect::new(lcard.x + 14.0, lcard.y + 34.0, fw2, 48.0), "Your Name", &name_val, "Sir", ActiveInput::SetName, false, None, a);
+        self.draw_settings_input(gfx, Rect::new(lcard.x + 22.0 + fw2, lcard.y + 34.0, fw2, 48.0), "City (Weather)", &city_val, "Dhaka", ActiveInput::SetCity, false, None, a);
 
         self.draw_settings_input(
             gfx,
-            Rect::new(lcard.x + 12.0, lcard.y + 88.0, lcard.w - 24.0, 50.0),
+            Rect::new(lcard.x + 14.0, lcard.y + 92.0, lcard.w - 28.0, 50.0),
             "Google Gemini API Key",
             &gem_val,
             "Paste Gemini key (aistudio.google.com)",
@@ -156,7 +153,7 @@ impl NotchUi {
         );
         self.draw_settings_input(
             gfx,
-            Rect::new(lcard.x + 12.0, lcard.y + 146.0, lcard.w - 24.0, 50.0),
+            Rect::new(lcard.x + 14.0, lcard.y + 152.0, lcard.w - 28.0, 50.0),
             "Groq API Key (Whisper Voice)",
             &groq_val,
             "Paste Groq key (console.groq.com)",
@@ -166,24 +163,27 @@ impl NotchUi {
             a,
         );
 
-        let save_r = Rect::new(lcard.x + 12.0, lcard.y + lcard.h - 38.0, 132.0, 26.0);
-        gfx.draw_rounded_rect(
+        let save_r = Rect::new(lcard.x + 14.0, lcard.y + lcard.h - 42.0, 144.0, theme_tokens::BTN_SM);
+        theme_tokens::draw_button(
+            gfx,
             save_r,
-            10.0,
-            al(if save_r.contains(mx, my) { accent } else { with_alpha(accent, 0.90) }),
-            0,
-            0.0,
+            "Save Profile & Keys",
+            None,
+            theme_tokens::ButtonVariant::Primary,
+            save_r.contains(mx, my),
+            false,
+            accent,
+            a,
         );
-        gfx.draw_text(save_r, "Save Profile & Keys", 10.5, 600, al(COL_PRIMARY), AlignH::Center, AlignV::Center, 0, 0.0);
         self.hits.push(HitZone { rect: save_r, kind: HitKind::SaveGeneralSettings });
 
         if let Some(u) = self.settings_saved_until {
             if Instant::now() < u {
                 gfx.draw_text(
-                    Rect::new(save_r.x + save_r.w + 10.0, save_r.y, 120.0, 26.0),
-                    "Saved!",
-                    10.5,
-                    500,
+                    Rect::new(save_r.x + save_r.w + 10.0, save_r.y, 100.0, theme_tokens::BTN_SM),
+                    "Saved",
+                    theme_tokens::TYPE_CAPTION,
+                    600,
                     al(COL_GREEN),
                     AlignH::Left,
                     AlignV::Center,
@@ -193,34 +193,27 @@ impl NotchUi {
             }
         }
 
-        // Right Card: Features & System (5 iOS switches on borderless tonal rows)
+        // Right Card: Features & System — scrollable viewport with spacious 30px rows (zero overflow!)
         gfx.draw_elevated_card(rcard, inner_r, al(card_bg), al(top_hl));
-        gfx.draw_text(
-            Rect::new(rcard.x + 12.0, rcard.y + 11.0, 124.0, 14.0),
+        theme_tokens::draw_section_header(
+            gfx,
+            Rect::new(rcard.x + 14.0, rcard.y + 12.0, 128.0, 14.0),
             "FEATURES & SYSTEM",
-            10.0,
-            600,
-            al(COL_MUTED),
-            AlignH::Left,
-            AlignV::Center,
-            0,
-            0.06,
+            a,
         );
         // Pluggable TTS Engine cycle pill (SAPI / Kokoro-82M / Edge Opt-in)
         let tts_lbl = format!("TTS: {}", self.prefs.general.tts_backend.label());
-        let tts_r = Rect::new(rcard.x + rcard.w - 122.0, rcard.y + 7.0, 110.0, 20.0);
-        let tts_hv = tts_r.contains(mx, my);
-        gfx.draw_rounded_rect(tts_r, 8.0, al(if tts_hv { row_hv } else { row_bg }), 0, 0.0);
-        gfx.draw_text(
+        let tts_r = Rect::new(rcard.x + rcard.w - 122.0, rcard.y + 8.0, 108.0, 22.0);
+        theme_tokens::draw_button(
+            gfx,
             tts_r,
             &tts_lbl,
-            9.8,
-            600,
-            al(if tts_hv { COL_PRIMARY } else { COL_SECONDARY }),
-            AlignH::Center,
-            AlignV::Center,
-            0,
-            0.0,
+            None,
+            theme_tokens::ButtonVariant::Tonal,
+            tts_r.contains(mx, my),
+            false,
+            accent,
+            a,
         );
         self.hits.push(HitZone { rect: tts_r, kind: HitKind::CycleTtsBackend });
 
@@ -237,14 +230,32 @@ impl NotchUi {
             ("Live Activities Plugin API", self.prefs.general.live_activities_api),
             ("Mobile Companion v2 (HTTPS)", self.prefs.general.mobile_companion_v2),
         ];
+
+        let list_vp = Rect::new(rcard.x + 10.0, rcard.y + 36.0, rcard.w - 20.0, rcard.h - 68.0);
+        let row_h = theme_tokens::ROW_H;
+        let row_gap = 6.0;
+        let total_list_h = toggles.len() as f32 * (row_h + row_gap) + 4.0;
+        let max_gen_scroll = (total_list_h - list_vp.h).max(0.0);
+        self.gen_scroll = self.gen_scroll.clamp(0.0, max_gen_scroll);
+
+        gfx.push_rounded_clip(list_vp, 8.0);
+        let hits_start = self.hits.len();
         for (i, (lbl, on)) in toggles.into_iter().enumerate() {
-            let rr = Rect::new(rcard.x + 12.0, rcard.y + 28.0 + i as f32 * 25.0, rcard.w - 24.0, 21.5);
-            let hv = rr.contains(mx, my);
-            gfx.draw_rounded_rect(rr, 10.0, al(if hv { row_hv } else { row_bg }), 0, 0.0);
+            let rr = Rect::new(
+                list_vp.x + 2.0,
+                list_vp.y - self.gen_scroll + i as f32 * (row_h + row_gap),
+                list_vp.w - 10.0,
+                row_h,
+            );
+            if rr.y + rr.h < list_vp.y || rr.y > list_vp.y + list_vp.h {
+                continue;
+            }
+            let hv = rr.contains(mx, my) && list_vp.contains(mx, my);
+            gfx.draw_rounded_rect(rr, theme_tokens::RADIUS_SM + 2.0, al(if hv { row_hv } else { row_bg }), 0, 0.0);
             gfx.draw_text(
-                Rect::new(rr.x + 10.0, rr.y, rr.w - 48.0, rr.h),
+                Rect::new(rr.x + 10.0, rr.y, rr.w - 50.0, rr.h),
                 lbl,
-                11.5,
+                theme_tokens::TYPE_BODY,
                 500,
                 al(COL_PRIMARY),
                 AlignH::Left,
@@ -252,14 +263,56 @@ impl NotchUi {
                 0,
                 0.0,
             );
-            self.draw_ios_switch(gfx, rr.x + rr.w - 38.0, rr.y + 7.5, on, a);
-            self.hits.push(HitZone { rect: rr, kind: HitKind::ToggleGeneralBool(i) });
+            // Perfectly vertically centered 16px iOS switch inside 30px row!
+            self.draw_ios_switch(gfx, rr.x + rr.w - 38.0, rr.y + (row_h - 16.0) * 0.5, on, a);
+            let vis_top = rr.y.max(list_vp.y);
+            let vis_bot = (rr.y + rr.h).min(list_vp.y + list_vp.h);
+            if vis_bot > vis_top + 4.0 {
+                self.hits.push(HitZone {
+                    rect: Rect::new(rr.x, vis_top, rr.w, vis_bot - vis_top),
+                    kind: HitKind::ToggleGeneralBool(i),
+                });
+            }
         }
+        let _ = hits_start;
+
+        // Scroll-edge dissolves + subtle scrollbar thumb
+        let card_base = self.prefs.customization.card_col() & 0xFFFF_FF00;
+        let fade_opaque = with_alpha(card_base | 0xFF, 0.94 * a);
+        let fade_clear = card_base;
+        if self.gen_scroll < max_gen_scroll - 1.0 {
+            gfx.draw_v_fade(
+                Rect::new(list_vp.x, list_vp.y + list_vp.h - 22.0, list_vp.w, 22.0),
+                fade_clear,
+                fade_opaque,
+            );
+        }
+        if self.gen_scroll > 1.0 {
+            gfx.draw_v_fade(
+                Rect::new(list_vp.x, list_vp.y, list_vp.w, 16.0),
+                fade_opaque,
+                fade_clear,
+            );
+        }
+        if max_gen_scroll > 1.0 {
+            let track_h = list_vp.h - 8.0;
+            let thumb_h = (track_h * (list_vp.h / total_list_h)).clamp(24.0, track_h);
+            let frac = (self.gen_scroll / max_gen_scroll).clamp(0.0, 1.0);
+            let ty = list_vp.y + 4.0 + frac * (track_h - thumb_h);
+            gfx.draw_rounded_rect(
+                Rect::new(list_vp.x + list_vp.w - 4.0, ty, 3.0, thumb_h),
+                1.5,
+                al(rgba(255, 255, 255, 64)),
+                0,
+                0.0,
+            );
+        }
+        gfx.pop_clip();
 
         gfx.draw_text(
-            Rect::new(rcard.x + 12.0, rcard.y + rcard.h - 26.0, rcard.w - 24.0, 16.0),
-            "Changes save automatically to prefs.json",
-            10.0,
+            Rect::new(rcard.x + 14.0, rcard.y + rcard.h - 24.0, rcard.w - 28.0, 16.0),
+            "Scroll for all toggles · Auto-saves to prefs.json",
+            theme_tokens::TYPE_MICRO,
             400,
             al(COL_MUTED),
             AlignH::Left,
@@ -361,7 +414,7 @@ impl NotchUi {
 
         let gap = 10.0;
         let top_h = 252.0;
-        let bot_h = 244.0;
+        let bot_h = 278.0;
         let bottom_pad = 18.0;
         let total_content_h = top_h + gap + bot_h + bottom_pad;
         let max_scroll = (total_content_h - body.h).max(0.0);
@@ -556,7 +609,7 @@ impl NotchUi {
         }
 
         let c = &self.prefs.customization;
-        let ctogs: [(&str, bool); 12] = [
+        let ctogs: [(&str, bool); 13] = [
             ("24-Hour Clock", c.clock_24h),
             ("Show Weather in HUD", c.show_weather),
             ("Ambient Pill Clock", c.show_ambient_clock),
@@ -569,6 +622,7 @@ impl NotchUi {
             ("Micro-Morphs & Press Physics", c.micro_morphs),
             ("Adaptive OKLCH Tint (WCAG)", c.oklch_tint),
             ("Improved Obsidian Glass", c.improved_glass),
+            ("Reduced Motion", c.reduced_motion),
         ];
         let tw = (bot_card.w - 32.0) * 0.5;
         for (i, (lbl, on)) in ctogs.into_iter().enumerate() {
@@ -687,11 +741,11 @@ impl NotchUi {
 
         let items: [(&str, &str, usize); 10] = [
             ("HUD Dashboard", "Expand or collapse main notch", 0),
-            ("Voice Cloud Orb", "Open hands-free Voice Agent", 1),
+            ("Ask J.A.R.V.I.S.", "Tap to ask via compact notch", 1),
             ("Spotlight Search", "Apps, math, currency & AI", 2),
-            ("Dictation Toggle", "Start / stop VoiceOS typing", 3),
-            ("Hold-to-Dictate Key", "Hold key to dictate or rewrite", 4),
-            ("Re-Paste Transcript", "Paste last VoiceOS dictation", 5),
+            ("VoiceOS Dictation", "Toggle in-place voice typing", 3),
+            ("Hold to Ask J.A.R.V.I.S.", "Hold key to talk to JARVIS", 4),
+            ("Re-Paste Transcript", "Paste last voice transcript", 5),
             ("Open Settings", "Jump directly to Settings", 6),
             ("AI Dropzone", "Open file drop & AI actions", 7),
             ("Quick Memo", "Open HUD inline memo bar", 8),
