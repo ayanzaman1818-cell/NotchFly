@@ -1,176 +1,101 @@
-# The J.A.R.V.I.S Notch
+<div align="center">
 
-> [!IMPORTANT]
-> **MAJOR UPDATE (`v2.4.1`) — Apple HIG Dark-Glass Redesign, Settings Studio, AI Dropzone & Permission Gate!**
->
-> The entire Dynamic Island notch overlay has been redesigned with **Apple Human Interface Guidelines dark-glass styling** (`#0B0B0D` translucent obsidian glass, concentric `9999px → 28px` morphing, bundled **SF Pro Display / SF Pro Text** typography, and semantic active-state accents):
-> - **New 4-Tab Settings Studio (`Ctrl+,`)**: Full live **Customization** (themes, custom glass/accent colors, opacity, pill width/height, corner radius, horizontal offset, spring speed, 24h clock, display toggles), interactive **Global Keybinds** recorder with conflict detection, and a built-in **Updates** release manager.
-> - **Refined Collapsed States**: Minimal Ambient pill (status dot, mic, clock, Wi-Fi), Focus Timer with live circular SVG progress ring, and HiDPI `#0A84FF` Voice Listening waveform.
-> - **Redesigned Expanded HUD Card**: `"Jarvis"` + semantic `Online` pill header, 2-column concentric **Focus & Study** + **Now Playing** (with integrated volume & output switcher) bento layout, inline **Quick Memo**, and 1-click **Ask Screen**, **Mute Voice**, and **Minimize** pills.
-> - **Interactive Overlays**: Drag-and-drop **AI Dropzone** (`Summarize`, `Extract Tasks`, `Send to Telegram`, `QR Drop`) and live **Permission Gate** (`Approve` / `Cancel` for agent actions).
->
-> **Upgrading?** Re-run the 1-line installer below (or grab the new `jarvis-notch.exe` from [Releases](https://github.com/ayanzaman1818-cell/The-J.A.R.V.I.S-Notch/releases/latest)) to get the updated native binary immediately.
+# The J.A.R.V.I.S. Notch
 
-## Visual Showcase (`v2.4.1` Apple HIG Dark-Glass)
+**A native Dynamic Island & local-first AI overlay for Windows 11.**
+Pure **Rust + C++20 Direct2D/DirectComposition** — zero Electron, zero WebView2, `<1%` idle CPU.
 
-### Collapsed Pill States
-| Idle / Ambient | Live Activity / Focus Timer | Voice / Listening |
-| :---: | :---: | :---: |
-| ![Idle Ambient Pill](assets/screenshots/notch-idle-ambient.png) | ![Focus Timer Pill](assets/screenshots/notch-focus-timer.png) | ![Voice Listening Pill](assets/screenshots/notch-voice-listening.png) |
-| *Status dot, mic indicator, clock & connectivity* | *Circular SVG progress ring, countdown & clock* | *HiDPI `#0A84FF` waveform + Listening state* |
+[![License: MIT](https://img.shields.io/badge/License-MIT-white.svg?style=flat-square)](LICENSE)
+[![Windows 11](https://img.shields.io/badge/Windows-11-0A84FF?style=flat-square&logo=windows11&logoColor=white)](https://github.com/ayanzaman1818-cell/The-J.A.R.V.I.S-Notch/releases)
+[![Rust + C++20](https://img.shields.io/badge/Overlay-Rust%20%2B%20C%2B%2B20%20Direct2D-18181B?style=flat-square)](native/jarvis_gpu)
+[![Local LLM](https://img.shields.io/badge/AI-Local%20Qwen3--4B%20%2B%20Gemini-30D158?style=flat-square)](https://huggingface.co/AyanZaman19/jarvis-qwen3-4b-gguf)
 
-### Expanded HUD Card
+<!-- Replace this image with a 15-20s GitHub-hosted MP4 drag-and-dropped into an issue comment for auto-play! -->
 <p align="center">
-  <img src="assets/screenshots/notch-expanded-hud.png" alt="Expanded HUD Card — Focus & Study + Now Playing" width="760" />
+  <img src="assets/screenshots/notch-expanded-hud.png" alt="The J.A.R.V.I.S. Notch — Expanded HUD" width="780" />
 </p>
-<p align="center"><em>Header bar (Jarvis + Online pill), Focus &amp; Study ring + Smart Stack, Now Playing with integrated volume/output switcher, and Quick Action pills</em></p>
 
-<details>
-<summary><strong>Expanded HUD — Inline Quick Memo &amp; Active Semantic States (Listening / Mute Voice)</strong></summary>
-<p align="center">
-  <img src="assets/screenshots/notch-expanded-memo.png" alt="Expanded HUD with Quick Memo and Mute Voice active" width="760" />
-</p>
-</details>
+[Quick Install](#-quick-install-30-seconds) · [Why Native Rust + C++20](#-why-not-electron-or-webview2) · [Features](#-features) · [Live Activities API](#-live-activities-plugin-api) · [Build from Source](#-build-from-source)
 
-### Interactive Overlays
-| AI Dropzone | Permission Gate |
-| :---: | :---: |
-| ![AI Dropzone](assets/screenshots/notch-ai-dropzone.png) | ![Permission Gate](assets/screenshots/notch-permission-gate.png) |
-| *Drag-and-drop file actions: Summarize, Extract Tasks, Send to Telegram & QR Drop* | *Pending agent approval with TTL countdown, Approve & Cancel* |
+</div>
 
-### In-Notch Settings Studio (`Ctrl+,`)
-| Full Customization | Global Keybinds | Updates Manager |
+---
+
+## Why Not Electron or WebView2?
+
+macOS has polished notch utilities like NotchNook and Boring Notch. On Windows, most desktop overlays and AI assistants wrap Chromium/Electron (~300–500 MB RAM) and steal focus or break fullscreen games.
+
+**The J.A.R.V.I.S. Notch** is built directly on **Rust + C++20 Direct2D, DirectWrite, and DirectComposition** (`jarvis-gpu.exe`):
+
+| Metric | Typical Electron Overlay | Old PySide6 Prototype | **J.A.R.V.I.S. Notch (`v3.0`)** |
+| :--- | :---: | :---: | :---: |
+| **Rendering Engine** | Chromium / HTML | CPU `QPainter` | **Native C++20 Direct2D + DirectComposition** |
+| **Idle CPU Usage** | 2–5% | 3–8% | **`< 1%` (0 FPS when settled)** |
+| **Fullscreen Games / Video** | Polling / glitches | Polling | **Event-driven Win32 `SetWinEventHook` auto-hide** |
+| **Motion & Click-Through** | CSS / box-hit | Manual regions | **144 Hz critically damped springs + per-pixel click-through** |
+| **Works Offline / Standalone** | Rarely | Partial | **Yes — Music, Lyrics, Timers, File Shelf & Companion work with zero API keys** |
+
+---
+
+## Visual Showcase
+
+### Collapsed Single-Focus Pill States
+| Idle / Ambient | Focus Timer | Voice / Listening |
 | :---: | :---: | :---: |
-| ![Settings Customize](assets/screenshots/notch-settings-customize.png) | ![Settings Keybinds](assets/screenshots/notch-settings-keybinds.png) | ![Settings Updates](assets/screenshots/notch-settings-updates.png) |
-| *Live themes, colors, opacity, pill geometry, offset & motion* | *Click-to-record global shortcuts with conflict detection* | *Release notes, history & 1-click auto-updater* |
+| ![Idle Ambient](assets/screenshots/notch-idle-ambient.png) | ![Focus Timer](assets/screenshots/notch-focus-timer.png) | ![Voice Listening](assets/screenshots/notch-voice-listening.png) |
+| *Glanceable clock & status* | *Progress ring & tabular countdown* | *Blue rim glow + live waveform* |
 
-<details>
-<summary><strong>v2.0 Architecture Highlights — 100% Native Rust GPU Notch (5 MB RAM, 655 KB Binary)</strong></summary>
-
-We completely removed the old Python + PySide6 notch (**13,800+ lines deleted**) and **rebuilt the entire Dynamic Island desktop notch from the ground up in Rust** — powered by **Tauri Core (`tao` + `wry` GPU WebView2)** + our native **`jarvis_core` Rust Win32 / CoreAudio / WASAPI Loopback DSP engine**.
-
-| Metric | Old Python + PySide6 Notch | New `v2.0+` Rust GPU Notch |
-| :--- | :--- | :--- |
-| **Rust Host Private RAM** | ~280–360 MB (PySide6 + Qt) | **5.05 MB** *(15.47 MB Working Set)* |
-| **Standalone Binary** | ~180 MB Qt / PySide6 runtime | **654.5 KB** (`jarvis-notch.exe`) + **235.5 KB** (`jarvis_native.dll`) |
-| **Rendering & Typography** | CPU `QPainter` | **60/120fps GPU DirectComposition** + DirectWrite ClearType **SF Pro Display** |
-| **Audio Analysis** | Scalar peak polling | **Live Rust WASAPI Loopback 3-Band DSP** (`Bass` / `Vocals` / `Treble`) |
-| **Hot-Reload** | Python `.py` only | **Python + Lock-Free Shadow-Copy Rust Binary Hot-Reload** |
-
-</details>
-
-A Dynamic Island–inspired **Windows 11 Desktop Notch & AI Command Hub**, powered by our own custom fine-tuned **[JARVIS-Qwen-7B (`AyanZaman19/jarvis-qwen-7b-gguf`)](https://huggingface.co/AyanZaman19/jarvis-qwen-7b-gguf)** local model via LM Studio + **Google Gemini / Gemma** cloud fallback, with full Telegram, PC control, and Composio integrations.
-
-Designed around translucent obsidian dark-glass (`#0B0B0D`) concentric Dynamic Island geometry, bundled Apple **SF Pro Display / SF Pro Text** typography, 100% custom vector SVG icons (zero Windows emojis), silky spring-like morphing, and automatic per-pixel click-through around the notch.
+### Interactive Overlays & Settings Studio (`Ctrl + ,`)
+| AI Dropzone | Permission Gate | Settings Studio |
+| :---: | :---: | :---: |
+| ![AI Dropzone](assets/screenshots/notch-ai-dropzone.png) | ![Permission Gate](assets/screenshots/notch-permission-gate.png) | ![Settings Customize](assets/screenshots/notch-settings-customize.png) |
+| *Drop files to Summarize, Extract Tasks, or QR Share* | *Fail-closed Approve / Cancel for sensitive actions* | *Themes, glass, geometry, keybinds & Reduced Motion* |
 
 ---
 
-## Custom Fine-Tuned Model: JARVIS-Qwen-7B
+## Features
 
-We trained and fine-tuned our own dedicated local LLM specifically for **The J.A.R.V.I.S Notch** using QLoRA + Unsloth and published both the model and dataset openly under **Apache 2.0**:
+### Native Dynamic Island (`jarvis-gpu.exe` — Standalone)
+- **Apple HIG Obsidian Dark-Glass UI**: Concentric `9999px → 28px` corner morphing, WCAG AA contrast across 4 themes (`Obsidian`, `Pitch OLED`, `Midnight`, `Graphite`), bundled `SF Pro Display` / `SF Pro Text`, adaptive OKLCH album tinting, and a **Reduced Motion** toggle.
+- **Real-Time Rust WASAPI Loopback Audio DSP**: 3-band (`Bass` / `Vocals` / `Treble`) 6-bar album-colored visualizer, smooth 144 Hz seek scrubbing, lossless Windows GSMTC cover art, and 1-click audio output device switching.
+- **Synced Lyrics Stage**: Smooth scrolling LRC lyrics (`lrclib.net`) with click-to-seek and `-0.5s / +0.5s` sync offset controls.
+- **Dual-Voice Active Call HUD**: Detects Discord, Zoom, Meet, Teams, and WhatsApp calls with live mic/remote audio bars and 1-click hardware mic mute.
+- **Two-Way Mobile Companion v2**: Local mDNS (`_jarvis._tcp.local.`) + self-signed ECDSA TLS pinned in a QR code, one-time pairing cookie (`HttpOnly; Secure; SameSite=Strict`), Apple dark-glass PWA, streaming 100 MB+ resumable uploads/downloads (`HTTP Range`), and manual clipboard sync.
 
-- **Model (4-bit `Q4_K_M` GGUF for LM Studio):** [`AyanZaman19/jarvis-qwen-7b-gguf`](https://huggingface.co/AyanZaman19/jarvis-qwen-7b-gguf)
-- **Custom Dataset:** [`AyanZaman19/jarvis-notch-dataset`](https://huggingface.co/datasets/AyanZaman19/jarvis-notch-dataset)
-- **Built-In & Speed-Optimized:** Default 1-click preset (**`JARVIS Qwen 7B (Custom)`**) in both the **Notch Chat Model Dropdown** and the **Telegram `/model` menu**, featuring:
-  - **100% Static KV-Prefix Cache System Prompt** (instant prompt cache reuse in LM Studio)
-  - **Zero-Tool Chat Fastpath** (skips ~400–800 tool-schema tokens on normal conversation)
-  - **Persistent HTTP Connection Pooling** & configurable `LOCAL_LLM_MAX_TOKENS`
-  - **Automatic Gemini Vision Bridge** when asking about your screen or dropped images
-
----
-
-## What's New & Full Feature Set (28 Dynamic Island States)
-
-### Real-Time Rust WASAPI Loopback 3-Band Audio Engine
-- Captures live system PCM audio natively in Rust (`AUDCLNT_STREAMFLAGS_LOOPBACK`) and runs a pink-noise-calibrated perceptual dB crossover filterbank (`Bass 20–190 Hz`, `Vocals/Mids 190–2400 Hz`, `Treble/Air 2.4 kHz+`) at **60fps** with near-zero CPU.
-- **Living Moving Album-Cover Mesh Gradient**: Extracts a vibrant 3-color palette from the playing song's lossless cover art and animates 3 slow, liquid radial orbs strictly clipped inside the `#07080b` notch silhouette — swelling and flowing smoothly with kicks, vocals, and treble shimmer (especially lush on the **Lyrics** screen).
-- **True 3-Band 6-Bar Spectrum Visualizer**: Bars 1–2 react to Bass/Kicks, Bars 3–4 to Vocals/Mids, and Bars 5–6 to Treble/Hi-Hats, tinted with the album cover palette.
-
-### All 19 Idle & Hover Micro-Pill States
-- **Idle / Hover Music Pill**: Lossless Windows GSMTC superellipse squircle album art, **song-title-only marquee** with soft edge fade masks, album-tinted progress hairline, live 6-bar spectrum visualizer, hover Prev / Play-Pause / Next controls, scroll-to-adjust volume, middle-click Play/Pause, and right-click Next Track.
-- **Combined Music + Timer Pill**: Seamlessly expands to show both active music and a live orange countdown timer side-by-side (with 1-click `×` cancel on hover).
-- **Dual-Voice Active Call HUD**: Detects Discord, Google Meet, Zoom, Teams, and WhatsApp calls natively via Win32 + CoreAudio, displaying live Green (your mic) + Orange (remote caller) bars, call duration, and a 1-click hardware **Mute Mic** button on hover.
-- **Live System Pop-Outs**: OS Volume & Display Brightness HUDs, Caps/Num Lock pills, native Win32 **Color Picker (`#HEX`)** copied swatch pill, Charging / Low Battery pulse, Wi-Fi reconnect / offline status, zero-PowerShell native Win32 Bluetooth connect/disconnect pills, live **Downloads** progress ring (with emerald completion flash), and glowing orange Mic / green Camera privacy dots.
-- **Smart Fullscreen Auto-Hide & 3px Title-Bar Dodge**: Automatically hides during fullscreen games/videos and tucks into a 3px micro-strip when your cursor approaches browser tabs underneath.
-
-### All 8 Expanded GPU Pages
-1. **Wide DockBar PC Dashboard (`Ctrl + /` or Click Notch)**:
-   - **Now Playing Card** (with 20s pause-grace retraction): `86×86` lossless squircle album cover + player badge (Spotify, Apple Music, YouTube Music, YouTube, SoundCloud), click cover for **Live Lyrics**, right-click to focus the music app (even from system tray), monochrome transport controls, and interactive GSMTC scrub/seek bar.
-   - **Calendar, 12h Clock, Live Weather & Quick Bar**: Month header, crisp vector Weather badge (Open-Meteo), 12-hour clock, 7-day strip (3-letter bold today + blue date + red Saturday), 4 tinted quick pills (**Timer**, **Mirror**, **Snip**, **Focus**), and upcoming task/reminder row.
-   - **Native System Monitor**: Real-time Rust Win32 `CPU`, `RAM`, and `DISK` bars with custom vector icons.
-   - **Borderless iOS Control Center Volume Capsule & Audio Switcher**: Smooth vertical frosted glass volume lever with live hover `%` readout + clickable speaker button opening an inline **1-Click Windows Audio Output Device Switcher** (Headphones / Speakers / Bluetooth).
-   - **Action Rail**: Quick Chat, Utility Hub, Connections Hub, and **Pin Notch** lock toggle.
-2. **Apple Music–Style Vertical Scrolling Lyrics Reel**:
-   - Full-song vertical scrolling lyric reel (`lrclib.net`) that glides smoothly upward (`620ms` quintic ease) to center the active sung line in pure white with an album-tinted vocal glow, soft top/bottom fade masks, click-any-line to seek, `-0.5s / +0.5s` sync offset controls, and inline seek/transport controls over the moving 3-orb album mesh gradient.
-3. **Apple-Grade Borderless Quick Chat**:
-   - Interactive frosted **Model Selector Dropdown** (`JARVIS Qwen 7B`, `LM Studio Auto`, `Gemma 4 26B`, `Gemini 3.5 Lite`, `Gemini 3.8`).
-   - Centered hero empty state with **4 vector-icon 1-click starter chips** (`Inspect screen`, `Daily briefing`, `PC health`, `Tech news`).
-   - Rich formatted Markdown bubbles (**bold**, *italic*, inline `` `code` ``, code blocks), hover **Copy** button, animated 3-dot thinking indicator, and a unified glass composer bar with inline **Screen-See** toggle, **Voice Orb** shortcut, and glowing Send arrow.
-4. **4-Tab Utility Hub**:
-   - **File Shelf**: Real Windows OS drag-and-drop onto the notch (auto-expands), open/remove file chips, and 1-click **Ask AI** (Gemini Vision / file analysis).
-   - **Clipboard History**: Tracks your last 8 copied snippets with 1-click Copy and Ask AI.
-   - **Quick Webcam Mirror**: Live horizontally-mirrored squircle `<video>` preview with Ring Light toggle — automatically stops camera tracks the instant you close or switch tabs.
-   - **iPhone 3-Dial Timer & Quick Tools**: Interactive `H:M:S` wheel with `.wav` tick audio, `5m/10m/15m/25m/45m` presets, native Win32 **Color Picker (`#HEX` Eyedropper)**, Voice Orb shortcut, and auto-saved **Scratchpad Notes**.
-5. **Voice Cloud Orb (`Ctrl + Alt + Space`)**: Animated 60fps GPU audio orb with live mic recording, Whisper transcription, and spoken replies.
-6. **Suggestions & Composio Connections Hub**: Live contextual AI suggestion cards + 1-click OAuth for Gmail, Google Calendar, Google Drive, GitHub, Notion, Slack, and more.
-7. **Live Notification Toasts**: Source badge, title/body, and 1-click Reply / Dismiss.
-8. **Timer Finished Takeover**: Animated ringing bell icon, looping chime, `+1 min` snooze, and Dismiss.
+### Local-First Autonomous AI Assistant (Optional Python Sidecar)
+- **Hold `Right Alt` to Ask J.A.R.V.I.S.**: Morphs smoothly through `Listening` (Blue) → `Thinking` (Indigo) → `Acting` (Emerald live tool steps) → an **inline morphed AI reply text box** right inside the notch (no notification toast spam).
+- **Local `Qwen3-4B` + Auto Vision Bridge**: Runs locally via LM Studio or Modal ([`AyanZaman19/jarvis-qwen3-4b-gguf`](https://huggingface.co/AyanZaman19/jarvis-qwen3-4b-gguf)) with static KV-prefix caching, automatically handing screenshot/image turns to Google Gemini Vision.
+- **Native Computer-Use (Click & Type on Screen)**: Uses 100% local Windows UI Automation (`desktop_ui_tree`) for exact button/input coordinates plus native Win32 `SendInput` (full Unicode, Per-Monitor v2 DPI aware) — works across Chrome, VS Code, Electron, Discord, Spotify, and Win11 apps.
+- **Fail-Closed Permission Gate**: Every one of the 100+ tools is risk-classified (`safe`, `confirm`, `block`). Sensitive windows (banking, checkout, Gmail, Settings, password managers) escalate automatically, credential typing is hard-blocked, and timeouts default to **Deny** with SQLite audit logging.
+- **Silent Continual Learning**: Runs a quiet nightly reflection cycle using SQLite FTS5 (BM25) + vector similarity to consolidate facts, behavioral rules from your corrections, and reusable PC playbooks.
+- **VoiceOS & Kokoro Local TTS**: Hands-free `"Hey JARVIS"` wake word, `Ctrl+Shift+D` in-place dictation, and local Kokoro TTS with echo-aware barge-in.
 
 ---
 
-## Requirements
+## Live Activities Plugin API
 
-- **Windows 10 / 11** (Edge WebView2 Runtime is pre-installed on Windows 11 — **that's it!** The 1-line installer automatically handles Python and downloads the prebuilt `jarvis-notch.exe`, so you do **not** need Rust, Git, or Visual Studio Build Tools.)
-- **Optional (AI Chat & Cloud Voice):** Free **Google Gemini** / **Groq** API key and/or [LM Studio](https://lmstudio.ai/) running locally (`http://127.0.0.1:1234/v1`) with `JARVIS-Qwen-7B`
-- **Optional (Mobile Control):** Telegram Bot token
+Push custom progress bars, build trackers, download status, or interactive buttons straight to the notch from any script over `127.0.0.1:18766` (authenticated with your per-install Bearer token at `%APPDATA%\JARVIS-Notch\activity_token`):
+
+```bash
+curl -X PUT http://127.0.0.1:18766/activities/cargo-build \
+  -H "Authorization: Bearer $(cat "$APPDATA/JARVIS-Notch/activity_token")" \
+  -H "Content-Type: application/json" \
+  -d '{"source":"cargo","kind":"build","title":"Building jarvis-gpu","progress":0.65}'
+```
 
 ---
 
-## Quick Install (30 Seconds — Recommended)
+## Quick Install (30 Seconds)
 
-**No Rust, no Visual Studio Build Tools, no Git, and no Telegram bot required.**
+**Standalone Desktop Mode** (Music, Lyrics, Focus Timer, Call HUD, File Shelf, Mobile Companion) works out of the box with **zero API keys** and **no Telegram bot**.
 
-Open **PowerShell** on Windows 10/11 and paste this single line:
+Open **PowerShell** on Windows 11:
 
 ```powershell
 irm https://raw.githubusercontent.com/ayanzaman1818-cell/The-J.A.R.V.I.S-Notch/main/install.ps1 | iex
 ```
 
-*(Or download the repository ZIP and double-click **`install.bat`**.)*
-
-The installer automatically:
-1. Installs **Python 3.12** via `winget` if you don't have Python 3.11+ yet.
-2. Downloads the prebuilt **655 KB `jarvis-notch.exe`** from GitHub Releases (zero Rust/C++ compilation).
-3. Installs the lightweight ~20 MB core dependencies (`requirements-notch.txt`) into an isolated `.venv`.
-4. Walks you through a 15-second optional setup (your name, optional free Gemini/Groq API key or local LM Studio, and optional auto-start on Windows login).
-5. Creates a **The J.A.R.V.I.S Notch** Desktop shortcut and launches the Notch immediately!
-
-> **Standalone Desktop Mode:** Everything on the Notch (Music, Synced Lyrics, Smart Stack, Timer, Mirror, File Shelf, Clipboard, and offline `"JARVIS"` local app/PC commands) works immediately with **zero API keys** and **no Telegram bot**. Add a free Gemini/Groq key (or open LM Studio) for AI chat & Whisper voice commands, or add `TELEGRAM_BOT_TOKEN` in `.env` anytime for mobile control.
-
----
-
-### Build from Source (Developers)
-
-Only needed if you want to modify the Rust host or compile `jarvis-notch.exe` yourself (requires `stable-x86_64-pc-windows-msvc` + Visual Studio C++ Build Tools):
-
-```powershell
-git clone https://github.com/ayanzaman1818-cell/The-J.A.R.V.I.S-Notch.git
-cd The-J.A.R.V.I.S-Notch
-
-# 1. Build the Native Rust GPU Notch & Core Engine (~655 KB)
-cargo +stable-x86_64-pc-windows-msvc build --release --manifest-path native\Cargo.toml -p jarvis_notch
-
-# 2. Install slim Notch deps (or requirements.txt for optional Telegram/Twilio/Playwright)
-py -3.12 -m venv .venv
-.\.venv\Scripts\Activate.ps1
-pip install -r requirements-notch.txt
-
-# 3. Configure .env (optional — desktop mode works even without keys)
-Copy-Item .env.example .env
-
-# 4. Run JARVIS (hot-reloads both Python & Rust rebuilds automatically)
-py main.py
-```
+Or download the latest prebuilt binary directly from **[GitHub Releases](https://github.com/ayanzaman1818-cell/The-J.A.R.V.I.S-Notch/releases/latest)**.
 
 ---
 
@@ -178,24 +103,41 @@ py main.py
 
 | Shortcut | Action |
 | :--- | :--- |
-| `Ctrl + /` | Toggle the Rust PC Dashboard Notch |
-| `Ctrl + Alt + Space` | Open / Close Voice Cloud Orb |
-| `Esc` | Collapse the Notch back to Idle |
+| **Hold `Right Alt`** | Push-to-talk **Ask J.A.R.V.I.S.** (compact morphed notch) |
+| `Ctrl + /` | Toggle Expanded HUD Dashboard |
+| `Ctrl + Alt + Space` | Tap-to-ask J.A.R.V.I.S. (auto-stop VAD) |
+| `Alt + Space` | Spotlight Command Bar (apps, math, AI) |
+| `Ctrl + Shift + D` | Toggle VoiceOS in-place dictation |
+| `Ctrl + Shift + U` | Open AI Dropzone & Mobile QR Companion |
+| `Ctrl + ,` | Open Settings Studio |
+| `Esc` | Collapse / cancel active listening or run |
 
 ---
 
-## Project Structure
+## Build from Source
 
-- `native/jarvis_notch/` — Standalone Rust Tauri Core (`tao` + `wry`) GPU Dynamic Island host (`src/main.rs`) + embedded Apple-grade UI (`ui/index.html`, `ui/style.css`, `ui/app.js`) → `jarvis-notch.exe`
-- `native/jarvis_core/` & `native/jarvis_ffi/` — Native Rust WASAPI Loopback 3-band DSP (`audio.rs`), CoreAudio volume/mic, Win32 system monitor (`sysinfo.rs`), Bluetooth, battery, and memory trimmer → `jarvis_native.dll`
-- `services/notch_api.py` — Lightweight HTTP state bridge (`127.0.0.1:18765`), GSMTC cover art & palette pipeline, and lock-free shadow-copy Rust binary hot-reload watchdog
-- `services/notch_extras.py` & `services/clock_tracker.py` — Synced LRC lyrics reel, Weather, Privacy (Mic/Cam), Downloads watcher, Brightness HUD, Audio Output Switcher, and Windows Clock tracker
-- `services/media_timeline.py` — Zero-dependency Windows GSMTC live media timeline & seek bridge
-- `brain/gemini.py` — Hybrid Local LM Studio (`JARVIS-Qwen-7B`) + Google Gemini / Gemma router with static KV-prefix caching, zero-tool chat fastpath & Vision Bridge
-- `main.py` — Entrypoint, Telegram bot runner, scheduler, and Live Hot-Reload file watcher
-- `tools/` — PC control, media transport, web search, memory, reminders, tasks, and Composio tools
-- `assets/fonts/` — Bundled `SF Pro Display` and `SF Pro Text` fonts
+Requires Rust (`stable-x86_64-pc-windows-msvc`), Visual Studio C++20 Build Tools, and Python 3.11+ (optional for the AI agent sidecar):
+
+```powershell
+git clone https://github.com/ayanzaman1818-cell/The-J.A.R.V.I.S-Notch.git
+cd The-J.A.R.V.I.S-Notch
+
+# 1. Build the pure Rust + C++20 Direct2D GPU Notch
+cargo +stable-x86_64-pc-windows-msvc build --release --manifest-path native\Cargo.toml -p jarvis_gpu
+
+# 2. Run standalone immediately
+.\native\target\release\jarvis-gpu.exe
+
+# 3. (Optional) Start the Python 100-tool AI agent sidecar
+py -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -r requirements-notch.txt
+Copy-Item .env.example .env
+py main.py
+```
 
 ---
 
-*Coded using Google Gemini as a partner.*
+## License
+
+Licensed under the **[MIT License](LICENSE)** — free to use, fork, and build plugins on top of.
