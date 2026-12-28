@@ -53,11 +53,18 @@ def get_bridge_token() -> str:
     if _BRIDGE_TOKEN:
         return _BRIDGE_TOKEN
     appdata = os.environ.get("APPDATA")
-    tok_path = (
-        Path(appdata) / "JARVIS-Notch" / "bridge_token"
-        if appdata
-        else Path.home() / ".jarvis_bridge_token"
-    )
+    if appdata:
+        new_path = Path(appdata) / "NotchFly" / "bridge_token"
+        legacy_path = Path(appdata) / "JARVIS-Notch" / "bridge_token"
+        if not new_path.is_file() and legacy_path.is_file():
+            try:
+                new_path.parent.mkdir(parents=True, exist_ok=True)
+                new_path.write_text(legacy_path.read_text(encoding="utf-8").strip(), encoding="utf-8")
+            except Exception:
+                pass
+        tok_path = new_path
+    else:
+        tok_path = Path.home() / ".notchfly_bridge_token"
     try:
         if tok_path.is_file():
             existing = tok_path.read_text(encoding="utf-8").strip()

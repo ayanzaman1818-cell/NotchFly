@@ -79,7 +79,9 @@ pub enum ActiveInput {
     Scratchpad,
     SetName,
     SetCity,
-    SetGemini,
+    SetAiKey,
+    SetAiModel,
+    SetAiBaseUrl,
     SetGroq,
 }
 
@@ -213,6 +215,7 @@ pub(crate) enum HitKind {
     // Settings Studio
     SettingsTab(usize),
     SaveGeneralSettings,
+    CycleAiProvider,
     ToggleGeneralBool(usize),
     CycleTtsBackend,
     SelectTheme(ThemePreset),
@@ -1161,7 +1164,15 @@ impl NotchUi {
                     UiAction::None
                 }
             }
-            ActiveInput::SetName | ActiveInput::SetCity | ActiveInput::SetGemini | ActiveInput::SetGroq => {
+            ActiveInput::SetName
+            | ActiveInput::SetCity
+            | ActiveInput::SetAiKey
+            | ActiveInput::SetAiModel
+            | ActiveInput::SetAiBaseUrl
+            | ActiveInput::SetGroq => {
+                if self.prefs.general.ai_provider == crate::prefs::AiProvider::Gemini {
+                    self.prefs.general.gemini_key = self.prefs.general.ai_api_key.clone();
+                }
                 self.prefs.save();
                 self.settings_saved_until = Some(Instant::now() + Duration::from_secs(2));
                 let city = self.prefs.general.city.clone();
@@ -1180,7 +1191,9 @@ impl NotchUi {
             ActiveInput::Scratchpad => Some(&mut self.prefs.scratchpad),
             ActiveInput::SetName => Some(&mut self.prefs.general.user_name),
             ActiveInput::SetCity => Some(&mut self.prefs.general.city),
-            ActiveInput::SetGemini => Some(&mut self.prefs.general.gemini_key),
+            ActiveInput::SetAiKey => Some(&mut self.prefs.general.ai_api_key),
+            ActiveInput::SetAiModel => Some(&mut self.prefs.general.ai_model),
+            ActiveInput::SetAiBaseUrl => Some(&mut self.prefs.general.ai_base_url),
             ActiveInput::SetGroq => Some(&mut self.prefs.general.groq_key),
             ActiveInput::None => None,
         }
@@ -3099,9 +3112,23 @@ impl NotchUi {
                 UiAction::None
             }
             HitKind::SaveGeneralSettings => {
+                if self.prefs.general.ai_provider == crate::prefs::AiProvider::Gemini {
+                    self.prefs.general.gemini_key = self.prefs.general.ai_api_key.clone();
+                }
                 self.prefs.save();
                 self.settings_saved_until = Some(Instant::now() + Duration::from_secs(2));
                 UiAction::UpdateCity(self.prefs.general.city.clone())
+            }
+            HitKind::CycleAiProvider => {
+                let next = self.prefs.general.ai_provider.next();
+                self.prefs.general.ai_provider = next;
+                self.prefs.general.ai_model = next.default_model().to_string();
+                self.prefs.general.ai_base_url = next.default_base_url().to_string();
+                if next == crate::prefs::AiProvider::Gemini && self.prefs.general.ai_api_key.is_empty() && !self.prefs.general.gemini_key.is_empty() {
+                    self.prefs.general.ai_api_key = self.prefs.general.gemini_key.clone();
+                }
+                self.prefs.save();
+                UiAction::None
             }
             HitKind::ToggleGeneralBool(idx) => {
                 let mut act = UiAction::None;
@@ -3232,7 +3259,7 @@ impl NotchUi {
                 UiAction::CheckUpdates
             }
             HitKind::InstallUpdateNow => {
-                UiAction::OpenUrl("https://github.com/ayanzaman1818-cell/The-J.A.R.V.I.S-Notch/releases/latest")
+                UiAction::OpenUrl("https://github.com/ayanzaman1818-cell/NotchFly/releases/latest")
             }
             HitKind::ToggleAutoUpdate => {
                 self.prefs.updates.auto_update = !self.prefs.updates.auto_update;
@@ -3245,7 +3272,7 @@ impl NotchUi {
                 UiAction::None
             }
             HitKind::OpenGitHub => {
-                UiAction::OpenUrl("https://github.com/ayanzaman1818-cell/The-J.A.R.V.I.S-Notch/releases")
+                UiAction::OpenUrl("https://github.com/ayanzaman1818-cell/NotchFly/releases")
             }
             HitKind::VoiceTab(t) => {
                 let next = t.min(2);
@@ -3866,7 +3893,7 @@ impl NotchUi {
                 gfx.draw_icon(Icon::Spark4, left + 20.0, hdr_y + 10.0, 11.5, al(accent));
                 gfx.draw_text(
                     Rect::new(left + 32.0, hdr_y, 92.0, 20.0),
-                    "J.A.R.V.I.S.",
+                    "NotchFly",
                     12.0,
                     600,
                     al(COL_PRIMARY),
@@ -4187,7 +4214,7 @@ impl NotchUi {
                         0,
                         0.0,
                     );
-                    if t.title == "J.A.R.V.I.S." {
+                    if t.title == "NotchFly" || t.title == "J.A.R.V.I.S." {
                         self.hits.push(HitZone {
                             rect: Rect::new(left, 0.0, w - 74.0, h),
                             kind: HitKind::SwitchMode(PanelMode::Chat),
@@ -4474,11 +4501,11 @@ impl NotchUi {
         let accent = self.prefs.customization.accent_col();
         let al = move |c: u32| with_alpha(c, a);
 
-        // --- 1. CALMER HEADER BAR: "J.A.R.V.I.S." + Semantic Status | Weather · Clock | [More] [Settings] [Pin] ---
+        // --- 1. CALMER HEADER BAR: "NotchFly" + Semantic Status | Weather · Clock | [More] [Settings] [Pin] ---
         let hdr_y = 14.0;
         gfx.draw_text(
             Rect::new(left + pad, hdr_y, 82.0, theme_tokens::HEADER_H),
-            "J.A.R.V.I.S.",
+            "NotchFly",
             theme_tokens::TYPE_TITLE,
             600,
             al(COL_PRIMARY),
@@ -5048,7 +5075,7 @@ impl NotchUi {
         theme_tokens::draw_button(
             gfx,
             ask_r,
-            if listening { "Stop Voice" } else { "Ask J.A.R.V.I.S." },
+            if listening { "Stop Voice" } else { "Ask NotchFly" },
             Some(Icon::Mic),
             if listening { theme_tokens::ButtonVariant::Danger } else { theme_tokens::ButtonVariant::Primary },
             ask_r.contains(mx, my),
@@ -5618,7 +5645,7 @@ impl NotchUi {
             self.hits.push(HitZone { rect: dn, kind: HitKind::CloseQrCard });
             gfx.pop_transform();
         } else if drop_loading {
-            let sub = if self.drop_status.is_empty() { "Analyzing dropped files with J.A.R.V.I.S..." } else { self.drop_status.as_str() };
+            let sub = if self.drop_status.is_empty() { "Analyzing dropped files with NotchFly..." } else { self.drop_status.as_str() };
             theme_tokens::draw_state_panel(
                 gfx,
                 drop_r,
@@ -5669,7 +5696,7 @@ impl NotchUi {
                 gfx.draw_icon(Icon::DropFile, cx, ico_r.y + 17.0, 15.0, al(COL_PRIMARY));
                 gfx.draw_text(
                     Rect::new(drop_r.x + 12.0, ico_r.y + 42.0, drop_r.w - 24.0, 20.0),
-                    "Release to drop into J.A.R.V.I.S.",
+                    "Release to drop into NotchFly",
                     theme_tokens::TYPE_SUBHEAD,
                     600,
                     al(COL_PRIMARY),

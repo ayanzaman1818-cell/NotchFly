@@ -274,7 +274,7 @@ impl BackendBridge {
         let pending_cover = Arc::new(Mutex::new(None));
         let chat_history = Arc::new(Mutex::new(vec![ChatMessage {
             is_user: false,
-            text: "J.A.R.V.I.S GPU Core online, Sir. How may I assist?".to_string(),
+            text: "NotchFly GPU Core online. How can I help?".to_string(),
         }]));
         let chat_busy = Arc::new(Mutex::new(false));
 
@@ -462,8 +462,8 @@ impl BackendBridge {
 }
 
 fn read_bridge_token() -> Option<String> {
-    let appdata = std::env::var("APPDATA").ok()?;
-    let p = std::path::PathBuf::from(appdata).join("JARVIS-Notch").join("bridge_token");
+    let _ = std::env::var("APPDATA").ok()?;
+    let p = crate::prefs::data_dir().join("bridge_token");
     let tok = std::fs::read_to_string(p).ok()?.trim().to_string();
     if tok.len() >= 16 { Some(tok) } else { None }
 }

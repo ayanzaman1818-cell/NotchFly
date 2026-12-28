@@ -376,10 +376,7 @@ impl ActivityStore {
 }
 
 pub fn token_file_path() -> PathBuf {
-    let base = std::env::var_os("APPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    base.join("JARVIS-Notch").join("activity_token")
+    crate::prefs::data_dir().join("activity_token")
 }
 
 fn load_or_create_token() -> String {

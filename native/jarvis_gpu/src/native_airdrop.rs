@@ -419,7 +419,7 @@ impl AirDropServer {
             let url = format!("https://{ip}:{port}/?t={tok}&fp={fp16}");
             return build_qr_card(
                 url,
-                "J.A.R.V.I.S Companion PWA".into(),
+                "NotchFly Companion PWA".into(),
                 format!("HTTPS · PIN {fp16} · Send, Pull & Clipboard"),
             );
         }
@@ -531,7 +531,7 @@ fn start_mdns_advertisement(lan_ip: &str, port: u16, fp_hex: &str) -> Option<(Se
     let host_fqdn = "jarvis.local.";
     let svc = ServiceInfo::new(
         "_jarvis._tcp.local.",
-        "JARVIS-Notch",
+        "NotchFly",
         host_fqdn,
         lan_ip,
         port,
@@ -725,7 +725,7 @@ fn handle_v2_http_io<S: Read + Write>(
 
     if method == "GET" && path == "/manifest.webmanifest" {
         let manifest = r##"{
-  "name": "J.A.R.V.I.S. Companion",
+  "name": "NotchFly Companion",
   "short_name": "JARVIS",
   "start_url": "/",
   "display": "standalone",
@@ -1205,7 +1205,7 @@ fn build_companion_pwa_html(fp16: &str) -> String {
         r##"<!doctype html><html lang="en"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="theme-color" content="#0B0B0D"><link rel="manifest" href="/manifest.webmanifest">
-<title>J.A.R.V.I.S. Companion</title>
+<title>NotchFly Companion</title>
 <style>
 :root{{--bg:#0B0B0D;--card:#141418;--blue:#0A84FF;--green:#30D158;--muted:rgba(255,255,255,.55)}}
 *{{box-sizing:border-box}}body{{margin:0;background:var(--bg);color:#fff;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;padding:18px 16px 40px}}
@@ -1225,7 +1225,7 @@ input[type=file]{{display:none}}.st{{margin-top:10px;font-size:13px;color:var(--
 .item a{{color:var(--blue);font-size:13px;font-weight:600;text-decoration:none;flex-shrink:0}}
 .note{{font-size:11px;color:var(--muted);margin-top:8px;line-height:1.4}}
 </style></head><body><div class="wrap">
-<div class="hdr"><div class="title">J.A.R.V.I.S. Companion</div><div class="badge">HTTPS · {fp16}</div></div>
+<div class="hdr"><div class="title">NotchFly Companion</div><div class="badge">HTTPS · {fp16}</div></div>
 <div class="card"><h3>Send Files or Photos to PC</h3>
 <label class="btn">Choose Files / Photos (iOS & Android)<input id="f" type="file" multiple></label>
 <div class="bar" id="pbar"><i id="pfill"></i></div><div class="st" id="ust"></div>
@@ -1341,7 +1341,7 @@ fn handle_legacy_client(mut stream: TcpStream, shared: Arc<Mutex<CompanionShared
             border-radius:24px;padding:28px;max-width:340px;width:100%;text-align:center}}h2{{margin:0 0 8px;font-size:20px}}\
             p{{color:rgba(255,255,255,.65);font-size:14px;word-break:break-all;margin:0 0 22px}}a.btn{{display:block;background:#0A84FF;color:#fff;\
             text-decoration:none;font-weight:600;padding:14px;border-radius:14px;font-size:16px}}</style></head>\
-            <body><div class='card'><h2>J.A.R.V.I.S AirDrop</h2><p>{fname}</p>\
+            <body><div class='card'><h2>NotchFly AirDrop</h2><p>{fname}</p>\
             <a class='btn' href='/raw' download>Save to Device</a></div></body></html>"
         );
         send_http_plain(&mut stream, "200 OK", "text/html; charset=utf-8", html.as_bytes(), None, None);
@@ -1369,7 +1369,7 @@ fn handle_legacy_client(mut stream: TcpStream, shared: Arc<Mutex<CompanionShared
             border-radius:24px;padding:28px;max-width:340px;width:100%;text-align:center}h2{margin:0 0 8px;font-size:20px}\
             p{color:rgba(255,255,255,.65);font-size:14px;margin:0 0 20px}label{display:block;background:#0A84FF;color:#fff;font-weight:600;\
             padding:14px;border-radius:14px;font-size:16px;cursor:pointer}input{display:none}#st{margin-top:16px;font-size:14px;color:#30D158}</style></head>\
-            <body><div class='card'><h2>Send to PC</h2><p>Select any photo, video, or file to AirDrop straight to J.A.R.V.I.S.</p>\
+            <body><div class='card'><h2>Send to PC</h2><p>Select any photo, video, or file to AirDrop straight to NotchFly.</p>\
             <label>Choose File<input id='f' type='file' multiple></label><div id='st'></div></div>\
             <script>document.getElementById('f').onchange=async(e)=>{const st=document.getElementById('st');\
             for(const file of e.target.files){st.textContent='Sending '+file.name+'...';\

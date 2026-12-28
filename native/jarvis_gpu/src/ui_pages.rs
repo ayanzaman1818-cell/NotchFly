@@ -181,7 +181,7 @@ impl NotchUi {
                     -0.02,
                 );
                 let hold_sub = format!(
-                    "In-place voice typing · Hold {} to Ask J.A.R.V.I.S.",
+                    "In-place voice typing · Hold {} to Ask NotchFly",
                     self.prefs.keybinds.dictate_hold.label()
                 );
                 gfx.draw_text(
@@ -233,7 +233,7 @@ impl NotchUi {
                 gfx.draw_elevated_card(lcard, 16.0, al(card_bg), al(top_hl));
                 gfx.draw_text(Rect::new(lcard.x + 12.0, lcard.y + 10.0, 140.0, 16.0), "LAST TRANSCRIPT", 10.0, 600, al(COL_MUTED), AlignH::Left, AlignV::Center, 0, 0.06);
                 let fallback_hint = format!(
-                    "Press {} in any app to dictate. Hold {} to Ask J.A.R.V.I.S.",
+                    "Press {} in any app to dictate. Hold {} to Ask NotchFly.",
                     self.prefs.keybinds.dictate_toggle,
                     self.prefs.keybinds.dictate_hold.label()
                 );
@@ -558,7 +558,7 @@ impl NotchUi {
             gfx.draw_elevated_card(comp, 14.0, al(card_bg), al(top_hl));
         }
         let show = if self.chat_input.is_empty() {
-            "Ask J.A.R.V.I.S. anything..."
+            "Ask NotchFly anything..."
         } else {
             self.chat_input.as_str()
         };

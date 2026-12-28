@@ -445,10 +445,11 @@ class _LocalFunctionCall:
 class _LocalChatResponse:
     """Adapter that makes an OpenAI/LM Studio ChatCompletion look identical to a google-genai response."""
 
-    def __init__(self, text: str, function_calls: list[_LocalFunctionCall]) -> None:
+    def __init__(self, text: str, function_calls: list[_LocalFunctionCall], source_model: str = "") -> None:
         self.text = text
         self.function_calls = function_calls
         self.candidates: list[Any] = []
+        self.source_model = source_model
 
 
 _LOCAL_MODEL_CACHE: dict[str, tuple[float, str]] = {}
@@ -476,12 +477,17 @@ def _local_dynamic_context(query: str = "", user_id: int | None = None) -> str:
     parts: list[str] = [f"[Now: {now}]"]
     try:
         q = (query or "").strip()
+        uid = user_id or config.OWNER_ID
+        from services.learning_memory import format_learned_context
+
+        learned_ctx = format_learned_context(q, limit=4, max_chars=520, user_id=uid)
+        if learned_ctx:
+            parts.append(f"[Learned Memory & Playbooks:\n{learned_ctx}]")
         if len(q) >= 12:
             from tools.knowledge import quick_knowledge_context
-            uid = user_id or config.OWNER_ID
             matched_notes = quick_knowledge_context(q, user_id=uid, limit=2)
             if matched_notes:
-                parts.append(f"[Second Brain notes:\n{matched_notes[:500]}]")
+                parts.append(f"[Second Brain notes:\n{matched_notes[:420]}]")
     except Exception:
         pass
     return "\n".join(parts)
@@ -514,10 +520,41 @@ def _extract_auto_grounding_topic(user_query: str) -> str | None:
     if len(q) < 10:
         return None
     q_low = q.lower()
-    # Skip purely personal / local PC / meta greetings
+    # Skip purely personal / local PC / screen / GUI action prompts so DuckDuckGo never hijacks "what am I reading/seeing?"
     if any(
         q_low.startswith(p)
         for p in ("hi ", "hello", "hey ", "confirm", "yes", "no", "cancel", "lock my", "mute", "unmute", "set volume")
+    ):
+        return None
+    if any(
+        p in q_low
+        for p in (
+            "my screen",
+            "on screen",
+            "on my ",
+            "am i reading",
+            "am i looking",
+            "am i watching",
+            "what is this",
+            "what's this",
+            "whats this",
+            "explain this",
+            "reply to this",
+            "screenshot",
+            "click",
+            "type ",
+            "scroll",
+            "window",
+            "browser tab",
+            "my pc",
+            "clipboard",
+            "gmail",
+            "inbox",
+            "calendar",
+            "spotify",
+            "open ",
+            "launch ",
+        )
     ):
         return None
     # Pattern 1: "write/send/draft an email ... about <topic>"
@@ -567,13 +604,13 @@ def _select_relevant_tools_for_local(user_query: str, all_schemas: list[dict[str
         (("calendar", "schedule", "meeting", "event", "holiday"), ("calendar_today", "calendar_search", "calendar_prepare_event", "confirm_action")),
         (("email", "gmail", "inbox", "mail", "send"), ("gmail_search", "gmail_read", "gmail_prepare_email", "confirm_action")),
         (("drive", "doc", "file"), ("drive_search", "drive_create_text_prepare", "confirm_action")),
-        (("search", "look up", "google", "news", "web", "price", "cost", "latest", "release"), ("web_search", "tech_news", "price_lookup", "read_page")),
-        (("click", "hotkey", "shortcut", "type ", "scroll"), ("desktop_click", "desktop_type", "desktop_hotkey", "desktop_scroll")),
+        (("click", "hotkey", "shortcut", "type ", "scroll", "press ", "button", "search bar"), ("desktop_ui_tree", "see_screen", "desktop_click", "desktop_type", "desktop_hotkey", "desktop_scroll")),
+        (("screen", "monitor", "look", "seeing", "see ", "reading", "watching", "screenshot", "window", "explain this", "reply to this", "what is this", "what's this", "what am i"), ("see_screen", "desktop_ui_tree", "pc_inspect_window")),
         (("open ", "launch ", "start "), ("pc_launch_app", "desktop_focus_window")),
-        (("screen", "monitor", "look", "seeing", "screenshot", "window", "explain this", "reply to this", "what is this"), ("see_screen", "pc_screenshot", "pc_inspect_window")),
+        (("search", "look up", "google", "news", "web", "price", "cost", "latest", "release"), ("web_search", "tech_news", "price_lookup", "read_page")),
         (("pc", "cpu", "ram", "battery", "status", "health", "diagnostic"), ("pc_status", "pc_top_processes", "pc_run_diagnostic")),
         (("spotify", "music", "song", "play", "pause", "skip", "next", "previous", "track", "resume"), ("spotify_play", "spotify_status", "pc_media_control")),
-        (("remember", "memory", "forget"), ("remember", "list_memories", "forget_memory")),
+        (("remember", "memory", "forget", "learned", "playbook"), ("remember", "list_memories", "forget_memory", "list_learned_knowledge", "forget_learned_item")),
         (("note", "knowledge", "archive", "save", "delete note"), ("save_note", "search_knowledge", "list_notes", "delete_note")),
         (("call", "phone", "speak", "voice"), ("speak", "call_me", "jarvis_voice_clip")),
         (("yes", "confirm", "approve", "send it", "do it"), ("confirm_action",)),
@@ -588,7 +625,8 @@ def _select_relevant_tools_for_local(user_query: str, all_schemas: list[dict[str
     if not wanted_names:
         return []
     by_name = {s.get("function", {}).get("name"): s for s in all_schemas}
-    return [by_name[n] for n in wanted_names[:max_tools] if n in by_name]
+    cap = 6 if any(n in wanted_names for n in ("desktop_click", "desktop_type", "desktop_ui_tree")) else max_tools
+    return [by_name[n] for n in wanted_names[:cap] if n in by_name]
 
 
 async def _generate_local_openai(
@@ -613,6 +651,24 @@ async def _generate_local_openai(
         base_url = getattr(config, "LOCAL_LLM_BASE_URL", "http://127.0.0.1:1234/v1")
     api_key = getattr(config, "LOCAL_LLM_API_KEY", "lm-studio") or "lm-studio"
 
+    # NotchFly Universal BYOK override: honor any provider/model/key/URL set in Settings
+    _is_cloud_byok = False
+    try:
+        from brain.providers import load_active_provider
+        _byok = load_active_provider()
+        if _byok.is_cloud and _byok.base_url and _byok.model:
+            base_url = _byok.base_url
+            api_key = _byok.api_key
+            raw_model = _byok.model
+            _is_cloud_byok = True
+        elif _byok.provider == "Local":
+            if _byok.base_url:
+                base_url = _byok.base_url
+            if _byok.model and _byok.model != "local-model":
+                raw_model = _byok.model
+    except Exception:
+        pass
+
     local_timeout = max(float(timeout), 90.0)
     client_key = (base_url, api_key)
     client = _LOCAL_CLIENTS.get(client_key)
@@ -620,34 +676,35 @@ async def _generate_local_openai(
         client = AsyncOpenAI(base_url=base_url, api_key=api_key, timeout=local_timeout, max_retries=0)
         _LOCAL_CLIENTS[client_key] = client
 
-    # Auto-resolve the exact loaded model ID in LM Studio (cached for 60s to skip per-turn HTTP overhead)
-    cache_key = f"{base_url}|{raw_model}"
-    now_mono = time.monotonic()
-    cached = _LOCAL_MODEL_CACHE.get(cache_key)
-    if cached and (now_mono - cached[0]) < 60.0:
-        raw_model = cached[1]
-    else:
-        try:
-            models_page = await asyncio.wait_for(client.models.list(), timeout=3.0)
-            loaded_ids = [
-                getattr(m, "id", "")
-                for m in (getattr(models_page, "data", None) or [])
-                if getattr(m, "id", "") and "embed" not in getattr(m, "id", "").lower()
-            ]
-            if loaded_ids:
-                hint = raw_model.lower()
-                if hint in ("auto", "default", "local-model", ""):
-                    raw_model = loaded_ids[0]
-                elif raw_model not in loaded_ids:
-                    tokens = [t for t in hint.replace("_", "-").split("-") if len(t) >= 3]
-                    matched = next(
-                        (mid for mid in loaded_ids if hint in mid.lower() or any(t in mid.lower() for t in tokens)),
-                        None,
-                    )
-                    raw_model = matched or loaded_ids[0]
-                _LOCAL_MODEL_CACHE[cache_key] = (now_mono, raw_model)
-        except Exception:
-            pass
+    # Auto-resolve the exact loaded model ID in local servers (skip for cloud BYOK endpoints)
+    if not _is_cloud_byok:
+        cache_key = f"{base_url}|{raw_model}"
+        now_mono = time.monotonic()
+        cached = _LOCAL_MODEL_CACHE.get(cache_key)
+        if cached and (now_mono - cached[0]) < 60.0:
+            raw_model = cached[1]
+        else:
+            try:
+                models_page = await asyncio.wait_for(client.models.list(), timeout=3.0)
+                loaded_ids = [
+                    getattr(m, "id", "")
+                    for m in (getattr(models_page, "data", None) or [])
+                    if getattr(m, "id", "") and "embed" not in getattr(m, "id", "").lower()
+                ]
+                if loaded_ids:
+                    hint = raw_model.lower()
+                    if hint in ("auto", "default", "local-model", ""):
+                        raw_model = loaded_ids[0]
+                    elif raw_model not in loaded_ids:
+                        tokens = [t for t in hint.replace("_", "-").split("-") if len(t) >= 3]
+                        matched = next(
+                            (mid for mid in loaded_ids if hint in mid.lower() or any(t in mid.lower() for t in tokens)),
+                            None,
+                        )
+                        raw_model = matched or loaded_ids[0]
+                    _LOCAL_MODEL_CACHE[cache_key] = (now_mono, raw_model)
+            except Exception:
+                pass
 
     # Keep only recent conversation messages (6 turns) and a 100% STATIC system prompt so LM Studio hits KV prefix cache!
     recent_non_sys = [m for m in messages if m.get("role") != "system"][-6:]
@@ -747,6 +804,8 @@ async def _generate_local_openai(
         "messages": oai_messages,
         "temperature": config.LLM_TEMPERATURE,
         "max_tokens": int(getattr(config, "LOCAL_LLM_MAX_TOKENS", 384)),
+        "presence_penalty": 0.45,
+        "frequency_penalty": 0.35,
     }
     all_tool_schemas = schemas() if use_tools else []
     selected_tools = _select_relevant_tools_for_local(user_query, all_tool_schemas) if use_tools else []
@@ -843,7 +902,7 @@ async def _generate_local_openai(
                 call_id=getattr(tc, "id", None) or "call_local_1",
             )
         )
-    return _LocalChatResponse(text=text, function_calls=fn_calls)
+    return _LocalChatResponse(text=text, function_calls=fn_calls, source_model=f"local:{raw_model}")
 
 
 def _public_reason(exc: Exception) -> str:
@@ -997,14 +1056,30 @@ async def chat(
         config.LLM_DEEP_MODEL if len(user_text) > 600 else config.LLM_FAST_MODEL
     )
 
+    tool_visual_mime = ""
+    for m in messages:
+        med = m.get("_media")
+        if isinstance(med, list):
+            for item in med:
+                if isinstance(item, (tuple, list)) and len(item) >= 2:
+                    mt = str(item[1] or "")
+                    if mt.startswith("image/") or mt.startswith("video/"):
+                        tool_visual_mime = mt
+                        break
+        if tool_visual_mime:
+            break
+
     has_visual_media = bool(
-        media_bytes
-        and mime_type
-        and (mime_type.startswith("image/") or mime_type.startswith("video/"))
+        (
+            media_bytes
+            and mime_type
+            and (mime_type.startswith("image/") or mime_type.startswith("video/"))
+        )
+        or tool_visual_mime
     )
 
     if is_local_model(model):
-        # Automatic Vision Bridge: text-only local models (e.g. JARVIS-Qwen-7B) cannot read screenshots/images.
+        # Automatic Vision Bridge: text-only local models (e.g. JARVIS-Qwen3-4B) cannot read screenshots/images.
         # Seamlessly route visual turns (see_screen, Auto-See Screen, dropped images) to Gemini Vision,
         # then stay on your local model for all regular turns!
         if has_visual_media and get_client() is not None:
@@ -1015,7 +1090,7 @@ async def chat(
             )
             log.info(
                 "Auto Vision Bridge: routing visual turn (%s) from local %s -> %s",
-                mime_type,
+                mime_type or tool_visual_mime,
                 model,
                 vision_model,
             )

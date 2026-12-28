@@ -122,41 +122,85 @@ impl NotchUi {
         let lcard = Rect::new(body.x, body.y, lw, body.h);
         let rcard = Rect::new(body.x + lw + gap, body.y, rw, body.h);
 
-        // Left Card: Profile & AI Keys (unified tokens & button primitive)
+        // Left Card: Profile & Universal BYOK AI Provider (Local, OpenAI, Anthropic, Gemini, Groq, OpenRouter, Custom)
         gfx.draw_elevated_card(lcard, inner_r, al(card_bg), al(top_hl));
         theme_tokens::draw_section_header(
             gfx,
-            Rect::new(lcard.x + 14.0, lcard.y + 12.0, lcard.w - 28.0, 14.0),
-            "PROFILE & AI KEYS",
+            Rect::new(lcard.x + 14.0, lcard.y + 12.0, 146.0, 14.0),
+            "PROFILE & AI PROVIDER",
             a,
         );
+        let prov = self.prefs.general.ai_provider;
+        let prov_lbl = format!("AI: {}", prov.short_label());
+        let prov_r = Rect::new(lcard.x + lcard.w - 130.0, lcard.y + 8.0, 116.0, 22.0);
+        theme_tokens::draw_button(
+            gfx,
+            prov_r,
+            &prov_lbl,
+            Some(Icon::Spark4),
+            theme_tokens::ButtonVariant::Tonal,
+            prov_r.contains(mx, my),
+            false,
+            accent,
+            a,
+        );
+        self.hits.push(HitZone { rect: prov_r, kind: HitKind::CycleAiProvider });
 
         let fw2 = (lcard.w - 36.0) * 0.5;
         let name_val = self.prefs.general.user_name.clone();
         let city_val = self.prefs.general.city.clone();
-        let gem_val = self.prefs.general.gemini_key.clone();
+        let model_val = self.prefs.general.ai_model.clone();
+        let url_val = self.prefs.general.ai_base_url.clone();
+        let key_val = self.prefs.general.ai_api_key.clone();
         let groq_val = self.prefs.general.groq_key.clone();
 
-        self.draw_settings_input(gfx, Rect::new(lcard.x + 14.0, lcard.y + 34.0, fw2, 48.0), "Your Name", &name_val, "Sir", ActiveInput::SetName, false, None, a);
-        self.draw_settings_input(gfx, Rect::new(lcard.x + 22.0 + fw2, lcard.y + 34.0, fw2, 48.0), "City (Weather)", &city_val, "Dhaka", ActiveInput::SetCity, false, None, a);
+        self.draw_settings_input(gfx, Rect::new(lcard.x + 14.0, lcard.y + 34.0, fw2, 46.0), "Your Name", &name_val, "User", ActiveInput::SetName, false, None, a);
+        self.draw_settings_input(gfx, Rect::new(lcard.x + 22.0 + fw2, lcard.y + 34.0, fw2, 46.0), "City (Weather)", &city_val, "Dhaka", ActiveInput::SetCity, false, None, a);
 
         self.draw_settings_input(
             gfx,
-            Rect::new(lcard.x + 14.0, lcard.y + 92.0, lcard.w - 28.0, 50.0),
-            "Google Gemini API Key",
-            &gem_val,
-            "Paste Gemini key (aistudio.google.com)",
-            ActiveInput::SetGemini,
-            true,
-            Some(!gem_val.trim().is_empty()),
+            Rect::new(lcard.x + 14.0, lcard.y + 88.0, fw2, 46.0),
+            "Model ID",
+            &model_val,
+            prov.default_model(),
+            ActiveInput::SetAiModel,
+            false,
+            None,
             a,
         );
         self.draw_settings_input(
             gfx,
-            Rect::new(lcard.x + 14.0, lcard.y + 152.0, lcard.w - 28.0, 50.0),
-            "Groq API Key (Whisper Voice)",
+            Rect::new(lcard.x + 22.0 + fw2, lcard.y + 88.0, fw2, 46.0),
+            "API Base URL",
+            &url_val,
+            prov.default_base_url(),
+            ActiveInput::SetAiBaseUrl,
+            false,
+            None,
+            a,
+        );
+        let key_ph = if prov == crate::prefs::AiProvider::Local {
+            "Optional for local models"
+        } else {
+            "Paste provider API key (BYOK)"
+        };
+        self.draw_settings_input(
+            gfx,
+            Rect::new(lcard.x + 14.0, lcard.y + 142.0, lcard.w - 28.0, 48.0),
+            &format!("{} API Key", prov.short_label()),
+            &key_val,
+            key_ph,
+            ActiveInput::SetAiKey,
+            true,
+            Some(prov == crate::prefs::AiProvider::Local || !key_val.trim().is_empty()),
+            a,
+        );
+        self.draw_settings_input(
+            gfx,
+            Rect::new(lcard.x + 14.0, lcard.y + 198.0, lcard.w - 28.0, 48.0),
+            "Groq Key (Optional Voice STT)",
             &groq_val,
-            "Paste Groq key (console.groq.com)",
+            "Paste Groq key for Whisper voice",
             ActiveInput::SetGroq,
             true,
             Some(!groq_val.trim().is_empty()),
@@ -167,7 +211,7 @@ impl NotchUi {
         theme_tokens::draw_button(
             gfx,
             save_r,
-            "Save Profile & Keys",
+            "Save Profile & AI",
             None,
             theme_tokens::ButtonVariant::Primary,
             save_r.contains(mx, my),
@@ -743,10 +787,10 @@ impl NotchUi {
 
         let items: [(&str, &str, usize); 10] = [
             ("HUD Dashboard", "Expand or collapse main notch", 0),
-            ("Ask J.A.R.V.I.S.", "Tap to ask via compact notch", 1),
+            ("Ask NotchFly", "Tap to ask via compact notch", 1),
             ("Spotlight Search", "Apps, math, currency & AI", 2),
             ("VoiceOS Dictation", "Toggle in-place voice typing", 3),
-            ("Hold to Ask J.A.R.V.I.S.", "Hold key to talk to JARVIS", 4),
+            ("Hold to Ask NotchFly", "Hold key to talk to NotchFly", 4),
             ("Re-Paste Transcript", "Paste last voice transcript", 5),
             ("Open Settings", "Jump directly to Settings", 6),
             ("AI Dropzone", "Open file drop & AI actions", 7),

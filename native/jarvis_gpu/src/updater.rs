@@ -17,7 +17,7 @@ pub fn check_latest_release_async(out: Arc<Mutex<Option<String>>>) {
             .args([
                 "-NoProfile",
                 "-Command",
-                "(Invoke-RestMethod 'https://api.github.com/repos/ayanzaman1818-cell/The-J.A.R.V.I.S-Notch/releases/latest' -TimeoutSec 6).tag_name",
+                "(Invoke-RestMethod 'https://api.github.com/repos/ayanzaman1818-cell/NotchFly/releases/latest' -TimeoutSec 6).tag_name",
             ])
             .output();
         if let Ok(o) = output {

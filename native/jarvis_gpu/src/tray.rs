@@ -39,7 +39,7 @@ impl TrayIcon {
         nid.uCallbackMessage = WM_TRAY_ICON;
         nid.hIcon = unsafe { LoadIconW(null_mut(), IDI_APPLICATION) };
 
-        let tip = "The J.A.R.V.I.S Notch (GPU Native)";
+        let tip = "NotchFly (GPU Native)";
         for (i, ch) in tip.encode_utf16().take(nid.szTip.len() - 1).enumerate() {
             nid.szTip[i] = ch;
         }
@@ -58,14 +58,14 @@ impl TrayIcon {
                 let w: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
                 AppendMenuW(menu, MF_STRING, id, w.as_ptr());
             };
-            add(CMD_EXPAND as usize, "Toggle J.A.R.V.I.S HUD (Ctrl+/)");
+            add(CMD_EXPAND as usize, "Toggle NotchFly HUD (Ctrl+/)");
             add(CMD_CHAT as usize, "Open Quick Chat");
             AppendMenuW(menu, MF_SEPARATOR, 0, null_mut());
             add(CMD_MONITOR as usize, "Switch Monitor");
             add(CMD_TUCK as usize, "Cycle Auto-Tuck Mode");
             add(CMD_UPDATE as usize, "Check for Updates");
             AppendMenuW(menu, MF_SEPARATOR, 0, null_mut());
-            add(CMD_QUIT as usize, "Quit J.A.R.V.I.S GPU Notch");
+            add(CMD_QUIT as usize, "Quit NotchFly");
 
             let mut pt: POINT = zeroed();
             GetCursorPos(&mut pt);
