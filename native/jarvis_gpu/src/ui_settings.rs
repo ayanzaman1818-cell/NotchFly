@@ -34,13 +34,13 @@ impl NotchUi {
         let seg_r = Rect::new(cx - seg_w * 0.5, hdr_y, seg_w, theme_tokens::HEADER_H);
         gfx.draw_rounded_rect(seg_r, theme_tokens::RADIUS_MD, al(theme_tokens::FILL_SUBTLE), 0, 0.0);
         let tw = (seg_w - 8.0) / 4.0;
+        let pill_x = seg_r.x + 2.0 + self.settings_tab_pill_spr.value.clamp(0.0, 3.0) * (tw + 1.3);
+        gfx.draw_elevated_card(Rect::new(pill_x, seg_r.y + 2.0, tw, 24.0), 9.0, al(theme_tokens::FILL_ACTIVE), al(top_hl));
         for (i, lbl) in tabs.iter().enumerate() {
             let tr = Rect::new(seg_r.x + 2.0 + i as f32 * (tw + 1.3), seg_r.y + 2.0, tw, 24.0);
             let act = self.settings_tab == i;
             let hv = tr.contains(mx, my);
-            if act {
-                gfx.draw_elevated_card(tr, 9.0, al(theme_tokens::FILL_ACTIVE), al(top_hl));
-            } else if hv {
+            if !act && hv {
                 gfx.draw_rounded_rect(tr, 9.0, al(theme_tokens::FILL_HOVER), 0, 0.0);
             }
             gfx.draw_text(
@@ -236,6 +236,7 @@ impl NotchUi {
         let row_gap = 6.0;
         let total_list_h = toggles.len() as f32 * (row_h + row_gap) + 4.0;
         let max_gen_scroll = (total_list_h - list_vp.h).max(0.0);
+        self.gen_scroll_spr.target = self.gen_scroll_spr.target.clamp(0.0, max_gen_scroll);
         self.gen_scroll = self.gen_scroll.clamp(0.0, max_gen_scroll);
 
         gfx.push_rounded_clip(list_vp, 8.0);
@@ -264,7 +265,7 @@ impl NotchUi {
                 0.0,
             );
             // Perfectly vertically centered 16px iOS switch inside 30px row!
-            self.draw_ios_switch(gfx, rr.x + rr.w - 38.0, rr.y + (row_h - 16.0) * 0.5, on, a);
+            self.draw_ios_switch(gfx, 100 + i as u32, rr.x + rr.w - 38.0, rr.y + (row_h - 16.0) * 0.5, on, a);
             let vis_top = rr.y.max(list_vp.y);
             let vis_bot = (rr.y + rr.h).min(list_vp.y + list_vp.h);
             if vis_bot > vis_top + 4.0 {
@@ -418,6 +419,7 @@ impl NotchUi {
         let bottom_pad = 18.0;
         let total_content_h = top_h + gap + bot_h + bottom_pad;
         let max_scroll = (total_content_h - body.h).max(0.0);
+        self.cust_scroll_spr.target = self.cust_scroll_spr.target.clamp(0.0, max_scroll);
         self.cust_scroll = self.cust_scroll.clamp(0.0, max_scroll);
 
         let hits_start = self.hits.len();
@@ -647,7 +649,7 @@ impl NotchUi {
                 0,
                 0.0,
             );
-            self.draw_ios_switch(gfx, rr.x + rr.w - 37.0, rr.y + 6.0, on, a);
+            self.draw_ios_switch(gfx, 200 + i as u32, rr.x + rr.w - 37.0, rr.y + 6.0, on, a);
             let vis_top = rr.y.max(body.y);
             let vis_bot = (rr.y + rr.h).min(body.y + body.h);
             if vis_bot > vis_top + 4.0 {
@@ -989,7 +991,7 @@ impl NotchUi {
         let tog_r = Rect::new(hero.x + 12.0, hero.y + 60.0, 316.0, 30.0);
         gfx.draw_rounded_rect(tog_r, 10.0, al(if tog_r.contains(mx, my) { row_hv } else { row_bg }), 0, 0.0);
         gfx.draw_text(Rect::new(tog_r.x + 10.0, tog_r.y, 240.0, 30.0), "Auto-Update in Background", 11.5, 500, al(COL_PRIMARY), AlignH::Left, AlignV::Center, 0, 0.0);
-        self.draw_ios_switch(gfx, tog_r.x + tog_r.w - 37.0, tog_r.y + 7.0, self.prefs.updates.auto_update, a);
+        self.draw_ios_switch(gfx, 300, tog_r.x + tog_r.w - 37.0, tog_r.y + 7.0, self.prefs.updates.auto_update, a);
         self.hits.push(HitZone { rect: tog_r, kind: HitKind::ToggleAutoUpdate });
 
         gfx.draw_text(Rect::new(tog_r.x + tog_r.w + 10.0, hero.y + 60.0, 62.0, 30.0), "Check every", 10.5, 500, al(COL_MUTED), AlignH::Left, AlignV::Center, 0, 0.0);

@@ -17,7 +17,7 @@ use crate::activities::{ActivitiesSnapshot, ActivityKind};
 use crate::backend::{BackendBridge, BackendSnapshot};
 use crate::ffi::{rgba, with_alpha, AlignH, AlignV, GpuRenderer, Icon, Rect};
 use crate::local_ai::{self, AgentStreamEvent, LocalAiStatus};
-use crate::morph::{MorphCoordinator, PressTracker, TabRenderState, TabTransition};
+use crate::morph::{MorphCoordinator, PressTracker, SwitchAnimator, TabRenderState, TabTransition};
 use crate::native_airdrop::QrCard;
 use crate::native_cmds::{try_execute_fast, FastCmdResult, LocalFocusTimer};
 use crate::native_lyrics::SyncedLyrics;
@@ -50,7 +50,7 @@ pub(crate) const FL_DISPLAY: u8 = 1;
 pub(crate) const FL_TABULAR: u8 = 2;
 pub(crate) const FL_WRAP: u8 = 4;
 
-pub(crate) const LYRIC_ROW_H: f32 = 31.0;
+pub(crate) const LYRIC_ROW_H: f32 = 36.0;
 pub(crate) const TIMER_DRUM_ROW_H: f32 = 28.0;
 pub(crate) const TIMER_DRUM_MOD: [i32; 3] = [24, 60, 60];
 
@@ -81,6 +81,13 @@ pub enum ActiveInput {
     SetCity,
     SetGemini,
     SetGroq,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum LiveActivitySlot {
+    Call,
+    Timer,
+    Music,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -165,6 +172,7 @@ pub(crate) struct AgentStepChip {
 pub(crate) enum HitKind {
     ExpandHud,
     Minimize,
+    FocusLiveSlot(LiveActivitySlot),
     SwitchMode(PanelMode),
     TogglePin,
     ToggleHudMore,
@@ -245,6 +253,8 @@ pub(crate) enum HitKind {
     TimerReset,
     // Lyrics
     LyricsOffset(f32),
+    LyricsResetOffset,
+    LyricsResumeFollow,
     LyricsSeek(f32),
     // Compact interactive pills
     CopyOtp(String),
@@ -442,6 +452,29 @@ pub struct NotchUi {
     pub orb_anim: OrbAnimator,
     pub orb_params: OrbFrameParams,
     pub morph: MorphCoordinator<PanelMode>,
+    pub(crate) compact_morph: MorphCoordinator<CompactVisual>,
+    pub(crate) active_live_slots: [Option<LiveActivitySlot>; 3],
+    pub(crate) active_live_count: usize,
+    pub(crate) pinned_live_slot: Option<LiveActivitySlot>,
+    pub(crate) secondary_bubble_rects: [Option<Rect>; 2],
+    pub(crate) secondary_bubble_spr: Spring,
+    pub(crate) music_hover_anim: Spring,
+    pub(crate) call_hover_anim: Spring,
+    pub(crate) audio_popover_anim: Spring,
+    pub(crate) qr_card_anim: Spring,
+    pub(crate) perm_details_anim: Spring,
+    pub(crate) settings_tab_pill_spr: Spring,
+    pub(crate) voice_tab_pill_spr: Spring,
+    pub(crate) tools_tab_pill_spr: Spring,
+    pub(crate) gen_scroll_spr: Spring,
+    pub(crate) cust_scroll_spr: Spring,
+    pub(crate) chat_scroll_spr: Spring,
+    pub(crate) switch_anims: SwitchAnimator,
+    pub(crate) last_anim_on: bool,
+    pub(crate) stack_tr: TabTransition,
+    pub(crate) stack_state: TabRenderState,
+    pub(crate) hud_more_anim: Spring,
+    pub(crate) memo_anim: Spring,
     pub voice_tab_tr: TabTransition,
     pub tools_tab_tr: TabTransition,
     pub settings_tab_tr: TabTransition,
@@ -588,11 +621,34 @@ impl NotchUi {
             orb_anim: OrbAnimator::new(),
             orb_params: OrbAnimator::new().current_params(false),
             morph: MorphCoordinator::new(PanelMode::Compact),
+            compact_morph: MorphCoordinator::new(CompactVisual::Ambient),
+            active_live_slots: [None; 3],
+            active_live_count: 0,
+            pinned_live_slot: None,
+            secondary_bubble_rects: [None; 2],
+            secondary_bubble_spr: Spring::new(0.0, 18.0),
+            music_hover_anim: Spring::new(0.0, 16.0),
+            call_hover_anim: Spring::new(0.0, 18.0),
+            audio_popover_anim: Spring::new(0.0, 20.0),
+            qr_card_anim: Spring::new(0.0, 18.0),
+            perm_details_anim: Spring::new(0.0, 18.0),
+            settings_tab_pill_spr: Spring::new(0.0, 18.0),
+            voice_tab_pill_spr: Spring::new(1.0, 18.0),
+            tools_tab_pill_spr: Spring::new(2.0, 18.0),
+            gen_scroll_spr: Spring::new(0.0, 16.0),
+            cust_scroll_spr: Spring::new(0.0, 16.0),
+            chat_scroll_spr: Spring::new(0.0, 16.0),
+            switch_anims: SwitchAnimator::new(),
+            last_anim_on: true,
+            stack_tr: TabTransition::new(0),
+            stack_state: TabTransition::new(0).step(0.016, true),
+            hud_more_anim: Spring::new(0.0, 16.0),
+            memo_anim: Spring::new(0.0, 16.0),
             voice_tab_tr: TabTransition::new(1),
-            tools_tab_tr: TabTransition::new(0),
+            tools_tab_tr: TabTransition::new(2),
             settings_tab_tr: TabTransition::new(0),
             voice_tab_state: TabTransition::new(1).step(0.016, true),
-            tools_tab_state: TabTransition::new(0).step(0.016, true),
+            tools_tab_state: TabTransition::new(2).step(0.016, true),
             settings_tab_state: TabTransition::new(0).step(0.016, true),
             press_tracker: PressTracker::new(),
             alb_c1: COL_BLUE,
@@ -651,6 +707,7 @@ impl NotchUi {
     pub fn open_orb(&mut self) {
         self.mode = PanelMode::Voice;
         self.voice_tab = 1;
+        self.voice_tab_tr.jump_to(1);
         self.voice_listening = true;
         self.voice_status_text = "Listening... speak or click orb to stop".into();
         self.user_minimized = false;
@@ -679,7 +736,9 @@ impl NotchUi {
 
     pub fn open_settings(&mut self, tab: usize) {
         self.mode = PanelMode::Settings;
-        self.settings_tab = tab.min(3);
+        let next = tab.min(3);
+        self.settings_tab = next;
+        self.settings_tab_tr.jump_to(next);
         self.user_minimized = false;
         self.recording_kb = None;
         self.active_input = ActiveInput::None;
@@ -927,14 +986,59 @@ impl NotchUi {
         }
     }
 
+    pub fn hit_test_overlay(&self, mx: f32, my: f32) -> bool {
+        if self.cur_h <= 2.0 && !self.is_expanded() {
+            return false;
+        }
+        let cx = self.center_x();
+        let in_main = (mx - cx).abs() <= (self.cur_w * 0.5 + self.cur_ear)
+            && my >= -2.0
+            && my <= (self.cur_h + 2.0);
+        if in_main {
+            return true;
+        }
+        if self.mode == PanelMode::Compact && self.secondary_bubble_spr.value > 0.15 {
+            for r in self.secondary_bubble_rects.iter().flatten() {
+                if mx >= r.x - 2.0 && mx <= r.x + r.w + 2.0 && my >= r.y - 2.0 && my <= r.y + r.h + 2.0 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     pub fn on_scroll(&mut self, delta: i32, mx: f32, my: f32) {
         let step = if delta > 0 { -1 } else { 1 };
+        if self.mode == PanelMode::Compact
+            && self.active_live_count >= 2
+            && self.hit_test_overlay(mx, my)
+        {
+            let slots: Vec<LiveActivitySlot> = self.active_live_slots[..self.active_live_count]
+                .iter()
+                .flatten()
+                .copied()
+                .collect();
+            if slots.len() >= 2 {
+                let cur_idx = self
+                    .pinned_live_slot
+                    .and_then(|p| slots.iter().position(|&s| s == p))
+                    .unwrap_or(0);
+                let next_idx = ((cur_idx as i32 + step).rem_euclid(slots.len() as i32)) as usize;
+                self.pinned_live_slot = Some(slots[next_idx]);
+                if self.prefs.customization.sound_effects {
+                    self.pending_wav = Some("ios_wheel_tick_v2.wav");
+                }
+                return;
+            }
+        }
         if self.mode == PanelMode::Hud {
             let cx = self.center_x();
             let left = cx - self.cur_w * 0.5;
             let focus_card = Rect::new(left + 12.0, 48.0, (self.cur_w - 34.0) * 0.5, 166.0);
             if focus_card.contains(mx, my) {
-                self.stack_idx = ((self.stack_idx as i32 + step).rem_euclid(3)) as usize;
+                let next = ((self.stack_idx as i32 + step).rem_euclid(3)) as usize;
+                self.stack_tr.switch_to(next, 48.0);
+                self.stack_idx = next;
                 return;
             }
         }
@@ -957,13 +1061,16 @@ impl NotchUi {
             return;
         }
         if self.mode == PanelMode::Settings && self.settings_tab == 0 {
-            self.gen_scroll = (self.gen_scroll + (step as f32) * 30.0).clamp(0.0, 128.0);
+            let next = (self.gen_scroll_spr.target + (step as f32) * 30.0).clamp(0.0, 128.0);
+            self.gen_scroll_spr.set_target(next, 16.0);
         }
         if self.mode == PanelMode::Settings && self.settings_tab == 1 {
-            self.cust_scroll = (self.cust_scroll + (step as f32) * 30.0).clamp(0.0, 210.0);
+            let next = (self.cust_scroll_spr.target + (step as f32) * 30.0).clamp(0.0, 210.0);
+            self.cust_scroll_spr.set_target(next, 16.0);
         }
         if self.mode == PanelMode::Chat {
-            self.chat_scroll = (self.chat_scroll + (step as f32) * 28.0).clamp(0.0, 600.0);
+            let next = (self.chat_scroll_spr.target + (step as f32) * 28.0).clamp(0.0, 600.0);
+            self.chat_scroll_spr.set_target(next, 16.0);
         }
     }
 
@@ -1241,16 +1348,34 @@ impl NotchUi {
         };
         let micro_anim = self.prefs.customization.micro_morphs
             && (self.morph.is_animating()
+                || self.compact_morph.is_animating()
+                || self.stack_tr.is_animating()
                 || self.voice_tab_tr.is_animating()
                 || self.tools_tab_tr.is_animating()
                 || self.settings_tab_tr.is_animating()
                 || self.press_tracker.is_animating());
+        let ui_spring_anim = self.music_hover_anim.is_animating_eps(0.005)
+            || self.call_hover_anim.is_animating_eps(0.005)
+            || self.audio_popover_anim.is_animating_eps(0.005)
+            || self.qr_card_anim.is_animating_eps(0.005)
+            || self.perm_details_anim.is_animating_eps(0.005)
+            || self.secondary_bubble_spr.is_animating_eps(0.005)
+            || self.settings_tab_pill_spr.is_animating_eps(0.004)
+            || self.voice_tab_pill_spr.is_animating_eps(0.004)
+            || self.tools_tab_pill_spr.is_animating_eps(0.004)
+            || self.gen_scroll_spr.is_animating_eps(0.25)
+            || self.cust_scroll_spr.is_animating_eps(0.25)
+            || self.chat_scroll_spr.is_animating_eps(0.25)
+            || self.switch_anims.is_animating()
+            || self.hud_more_anim.is_animating_eps(0.005)
+            || self.memo_anim.is_animating_eps(0.005);
         let tint_animating = self.prefs.customization.oklch_tint && self.tint_anim.is_animating();
         settling
             || media_playing
             || voice_live
             || orb_animating
             || micro_anim
+            || ui_spring_anim
             || tint_animating
             || self.done_anim_started.is_some()
             || self.ai_busy
@@ -1708,7 +1833,12 @@ impl NotchUi {
         } else {
             self.cur_h.max(10.0) + 8.0
         };
-        let top_hover = (mx - cx).abs() <= (self.cur_w * 0.5 + 24.0).max(118.0)
+        let in_secondary_bubble = self.mode == PanelMode::Compact
+            && self.secondary_bubble_spr.value > 0.15
+            && self.secondary_bubble_rects.iter().flatten().any(|r| {
+                mx >= r.x - 8.0 && mx <= r.x + r.w + 8.0 && my >= -2.0 && my <= r.y + r.h + 10.0
+            });
+        let top_hover = (((mx - cx).abs() <= (self.cur_w * 0.5 + 24.0).max(118.0)) || in_secondary_bubble)
             && my >= -2.0
             && my <= hover_y_limit;
 
@@ -1781,9 +1911,46 @@ impl NotchUi {
             }
         }
 
+        // Track all 3 core Live Activities (Call, Timer, Music) simultaneously
+        let music_live_now = hw.media.playing || be.media.playing;
+        let mut live_slots = [None; 3];
+        let mut live_count = 0usize;
+        if hw.call_active {
+            live_slots[live_count] = Some(LiveActivitySlot::Call);
+            live_count += 1;
+        }
+        if timer_active {
+            live_slots[live_count] = Some(LiveActivitySlot::Timer);
+            live_count += 1;
+        }
+        if music_live_now {
+            live_slots[live_count] = Some(LiveActivitySlot::Music);
+            live_count += 1;
+        }
+        self.active_live_slots = live_slots;
+        self.active_live_count = live_count;
+        if let Some(pinned) = self.pinned_live_slot {
+            if !live_slots[..live_count].iter().any(|s| *s == Some(pinned)) {
+                self.pinned_live_slot = None;
+            }
+        }
+
         let compact_visual = self.resolve_compact_visual(hw, be, timer_active);
         if compact_visual != CompactVisual::Tucked {
             self.last_compact_visual = compact_visual;
+        }
+        let show_secondary_bubbles = self.mode == PanelMode::Compact
+            && self.active_live_count >= 2
+            && matches!(
+                compact_visual,
+                CompactVisual::ActiveCall { .. } | CompactVisual::Timer { .. } | CompactVisual::Music
+            );
+        let bubble_target = if show_secondary_bubbles { 1.0 } else { 0.0 };
+        if anim_on {
+            self.secondary_bubble_spr.set_target(bubble_target, 18.0);
+            self.secondary_bubble_spr.step(dt);
+        } else {
+            self.secondary_bubble_spr = Spring::new(bubble_target, 18.0);
         }
 
         // 8. Target Dimensions (exact v2.4.1 Apple HIG proportions + live Customize scale/height!)
@@ -1806,7 +1973,7 @@ impl NotchUi {
                 (476.0, if expanded { 246.0 } else { 202.0 })
             }
             PanelMode::Tools => (640.0, 274.0),
-            PanelMode::Lyrics => (604.0, 268.0),
+            PanelMode::Lyrics => (604.0, 290.0),
             PanelMode::Chat => (584.0, if self.chat_messages.is_empty() { 360.0 } else { 468.0 }),
             PanelMode::Voice => (544.0, 308.0),
             PanelMode::Spotlight => (548.0, 316.0),
@@ -1982,42 +2149,141 @@ impl NotchUi {
             spr.step(dt);
         }
 
-        // Smoothly step Apple Music-style synced lyrics scroll spring (sub-pixel 144Hz glide!)
+        // Smoothly step Apple Music-style synced & plain lyrics scroll spring (sub-pixel 144Hz glide!)
         if let Some(until) = self.lyrics_browse_until {
             if now >= until {
                 self.lyrics_browse_until = None;
             }
         }
+        let live_pos = if let Some(f) = self.seek_scrub_frac {
+            f * media_dur_now
+        } else if let Some((f, _)) = self.seek_hold {
+            f * media_dur_now
+        } else if hw.media.active
+            && (hw.media.dur_sec > 0.5 || hw.media.pos_sec > 0.01 || hw.media.playing)
+        {
+            hw.media.live_pos_sec()
+        } else {
+            be.media.pos_sec
+        };
+        let live_t = (live_pos + self.lyrics_offset).max(0.0);
         if !hw.lyrics.lines.is_empty() {
             self.lyrics_max_px = ((hw.lyrics.lines.len().saturating_sub(1)) as f32) * LYRIC_ROW_H;
-            let live_t = hw.media.live_pos_sec() + self.lyrics_offset;
             let active_idx = hw.lyrics.active_index(live_t).unwrap_or(0);
             let target_px = (active_idx as f32) * LYRIC_ROW_H;
             if hw.lyrics.key != self.lyrics_last_key {
                 self.lyrics_last_key = hw.lyrics.key.clone();
                 self.lyrics_browse_until = None;
-                self.lyrics_scroll_px = Spring::new(target_px, 9.2);
+                self.lyrics_scroll_px = Spring::new(target_px, 8.4);
             } else if self.lyrics_browse_until.is_none() {
-                // Critically damped glide: ~0.45s smooth Apple Music transition with zero overshoot
-                self.lyrics_scroll_px.set_target(target_px, 8.8);
+                // Critically damped glide: ~0.48s smooth Apple Music transition with zero overshoot
+                self.lyrics_scroll_px
+                    .set_target(target_px, if anim_on { 8.4 } else { 48.0 });
             }
-            self.lyrics_scroll_px.step(dt);
+            self.lyrics_scroll_px.step_eps(dt, 0.02);
+        } else if !hw.lyrics.plain.is_empty() {
+            self.lyrics_max_px = ((hw.lyrics.plain.len().saturating_sub(1)) as f32) * LYRIC_ROW_H;
+            if hw.lyrics.key != self.lyrics_last_key {
+                self.lyrics_last_key = hw.lyrics.key.clone();
+                self.lyrics_browse_until = None;
+                self.lyrics_scroll_px = Spring::new(0.0, 6.0);
+            } else if self.lyrics_browse_until.is_none() && media_dur_now > 5.0 {
+                let target_px = (live_pos / media_dur_now).clamp(0.0, 1.0) * self.lyrics_max_px;
+                self.lyrics_scroll_px
+                    .set_target(target_px, if anim_on { 5.5 } else { 48.0 });
+            }
+            self.lyrics_scroll_px.step_eps(dt, 0.02);
         } else {
             self.lyrics_max_px = 0.0;
             if hw.lyrics.key != self.lyrics_last_key {
                 self.lyrics_last_key = hw.lyrics.key.clone();
-                self.lyrics_scroll_px = Spring::new(0.0, 9.2);
+                self.lyrics_scroll_px = Spring::new(0.0, 8.4);
             }
         }
 
+        // Smooth secondary micro-animation springs (pill hover crossfades, drawers, popovers, gliding tab pills, inertial scroll, switches)
+        self.last_anim_on = anim_on;
+        let mh_target = if self.hovering_pill && compact_visual == CompactVisual::Music {
+            1.0
+        } else {
+            0.0
+        };
+        let ch_target = if self.hovering_pill && matches!(compact_visual, CompactVisual::ActiveCall { .. }) {
+            1.0
+        } else {
+            0.0
+        };
+        let pop_target = if self.mode == PanelMode::Hud && self.audio_popover_open { 1.0 } else { 0.0 };
+        let qr_target = if self.mode == PanelMode::Dropzone && self.qr_card.active && self.qr_card.dim > 0 { 1.0 } else { 0.0 };
+        let perm_det_target = if self.perm_prompt.as_ref().map(|p| p.details_expanded).unwrap_or(false) { 1.0 } else { 0.0 };
+        let st_pill_t = self.settings_tab as f32;
+        let vt_pill_t = self.voice_tab as f32;
+        let tt_pill_t = self.tools_tab as f32;
+        if anim_on {
+            self.music_hover_anim.set_target(mh_target, 16.0);
+            self.music_hover_anim.step_eps(dt, 0.005);
+            self.call_hover_anim.set_target(ch_target, 18.0);
+            self.call_hover_anim.step_eps(dt, 0.005);
+            self.audio_popover_anim.set_target(pop_target, 20.0);
+            self.audio_popover_anim.step_eps(dt, 0.005);
+            self.qr_card_anim.set_target(qr_target, 18.0);
+            self.qr_card_anim.step_eps(dt, 0.005);
+            self.perm_details_anim.set_target(perm_det_target, 18.0);
+            self.perm_details_anim.step_eps(dt, 0.005);
+            self.settings_tab_pill_spr.set_target(st_pill_t, 18.0);
+            self.settings_tab_pill_spr.step_eps(dt, 0.004);
+            self.voice_tab_pill_spr.set_target(vt_pill_t, 18.0);
+            self.voice_tab_pill_spr.step_eps(dt, 0.004);
+            self.tools_tab_pill_spr.set_target(tt_pill_t, 18.0);
+            self.tools_tab_pill_spr.step_eps(dt, 0.004);
+            self.gen_scroll_spr.step_eps(dt, 0.25);
+            self.cust_scroll_spr.step_eps(dt, 0.25);
+            self.chat_scroll_spr.step_eps(dt, 0.25);
+            self.switch_anims.step(dt, true);
+            self.hud_more_anim
+                .set_target(if self.hud_more_open { 1.0 } else { 0.0 }, 16.0);
+            self.hud_more_anim.step_eps(dt, 0.005);
+            self.memo_anim
+                .set_target(if self.memo_open { 1.0 } else { 0.0 }, 16.0);
+            self.memo_anim.step_eps(dt, 0.005);
+        } else {
+            self.music_hover_anim = Spring::new(mh_target, 16.0);
+            self.call_hover_anim = Spring::new(ch_target, 18.0);
+            self.audio_popover_anim = Spring::new(pop_target, 20.0);
+            self.qr_card_anim = Spring::new(qr_target, 18.0);
+            self.perm_details_anim = Spring::new(perm_det_target, 18.0);
+            self.settings_tab_pill_spr = Spring::new(st_pill_t, 18.0);
+            self.voice_tab_pill_spr = Spring::new(vt_pill_t, 18.0);
+            self.tools_tab_pill_spr = Spring::new(tt_pill_t, 18.0);
+            self.gen_scroll_spr = Spring::new(self.gen_scroll_spr.target, 16.0);
+            self.cust_scroll_spr = Spring::new(self.cust_scroll_spr.target, 16.0);
+            self.chat_scroll_spr = Spring::new(self.chat_scroll_spr.target, 16.0);
+            self.switch_anims.step(dt, false);
+            self.hud_more_anim = Spring::new(if self.hud_more_open { 1.0 } else { 0.0 }, 16.0);
+            self.memo_anim = Spring::new(if self.memo_open { 1.0 } else { 0.0 }, 16.0);
+        }
+        self.gen_scroll = self.gen_scroll_spr.value;
+        self.cust_scroll = self.cust_scroll_spr.value;
+        self.chat_scroll = self.chat_scroll_spr.value;
+
         // 11. Handle clicks & right-clicks against previous frame's hit zones
-        let hovered_hit_rect = self
-            .hits
-            .iter()
-            .rev()
-            .find(|z| z.rect.contains(mx, my))
-            .map(|z| z.rect);
-        let morph_weights = if self.prefs.customization.micro_morphs {
+        let suppress_hover = self.morph.is_animating()
+            || self.settings_tab_tr.is_animating()
+            || self.voice_tab_tr.is_animating()
+            || self.tools_tab_tr.is_animating()
+            || self.gen_scroll_spr.is_animating_eps(0.5)
+            || self.cust_scroll_spr.is_animating_eps(0.5)
+            || self.chat_scroll_spr.is_animating_eps(0.5);
+        let hovered_hit_rect = if suppress_hover {
+            None
+        } else {
+            self.hits
+                .iter()
+                .rev()
+                .find(|z| z.rect.contains(mx, my))
+                .map(|z| z.rect)
+        };
+        let (morph_weights, compact_morph_weights) = if self.prefs.customization.micro_morphs {
             self.press_tracker.step(
                 dt,
                 hovered_hit_rect,
@@ -2027,12 +2293,31 @@ impl NotchUi {
             );
             self.morph
                 .sync_mode(self.mode, self.cur_w, self.cur_h, self.target_w, self.target_h);
+            self.stack_state = self.stack_tr.step(dt, anim_on);
             self.voice_tab_state = self.voice_tab_tr.step(dt, anim_on);
             self.tools_tab_state = self.tools_tab_tr.step(dt, anim_on);
             self.settings_tab_state = self.settings_tab_tr.step(dt, anim_on);
-            Some(self.morph.step_and_evaluate(dt, self.cur_w, self.cur_h, anim_on))
+            let cmw = if self.mode == PanelMode::Compact {
+                self.compact_morph.sync_mode(
+                    compact_visual,
+                    self.cur_w,
+                    self.cur_h,
+                    self.target_w,
+                    self.target_h,
+                );
+                Some(
+                    self.compact_morph
+                        .step_and_evaluate(dt, self.cur_w, self.cur_h, anim_on),
+                )
+            } else {
+                None
+            };
+            (
+                Some(self.morph.step_and_evaluate(dt, self.cur_w, self.cur_h, anim_on)),
+                cmw,
+            )
         } else {
-            None
+            (None, None)
         };
 
         if just_clicked && self.dragging.is_none() && self.timer_drum_drag.is_none() {
@@ -2194,6 +2479,7 @@ impl NotchUi {
                                 prev_m,
                                 gfx,
                                 compact_visual,
+                                None,
                                 out_a,
                                 hw,
                                 be,
@@ -2217,6 +2503,7 @@ impl NotchUi {
                             self.mode,
                             gfx,
                             compact_visual,
+                            None,
                             in_a,
                             hw,
                             be,
@@ -2237,6 +2524,7 @@ impl NotchUi {
                         self.mode,
                         gfx,
                         compact_visual,
+                        compact_morph_weights,
                         content_alpha,
                         hw,
                         be,
@@ -2269,6 +2557,7 @@ impl NotchUi {
                     self.mode,
                     gfx,
                     compact_visual,
+                    None,
                     content_alpha,
                     hw,
                     be,
@@ -2283,6 +2572,21 @@ impl NotchUi {
             }
 
             gfx.pop_clip();
+
+            // Detached Dynamic Island trailing side bubble(s) when 2+ of (Call, Timer, Music) are live
+            self.draw_secondary_activity_bubbles(
+                gfx,
+                compact_visual,
+                hw,
+                &timer_fmt,
+                timer_frac,
+                t_sec,
+                mx,
+                my,
+                content_alpha,
+            );
+        } else {
+            self.secondary_bubble_rects = [None; 2];
         }
 
         gfx.end_frame(true);
@@ -2300,6 +2604,7 @@ impl NotchUi {
         mode: PanelMode,
         gfx: &mut GpuRenderer,
         compact_visual: CompactVisual,
+        compact_mw: Option<crate::morph::MorphWeights>,
         content_alpha: f32,
         hw: &HardwareSnapshot,
         be: &BackendSnapshot,
@@ -2318,6 +2623,54 @@ impl NotchUi {
                 } else {
                     compact_visual
                 };
+                if let Some(cmw) = compact_mw {
+                    if cmw.active {
+                        if let Some(prev_v) = self.compact_morph.prev_mode {
+                            if prev_v != CompactVisual::Tucked && compact_visual != CompactVisual::Tucked {
+                                let cx = self.center_x();
+                                let out_a = (cmw.outgoing_alpha * content_alpha).clamp(0.0, 1.0);
+                                if out_a > 0.02 {
+                                    let hits_before = self.hits.len();
+                                    gfx.push_transform(0.0, 0.0, cmw.outgoing_scale, cmw.outgoing_scale, cx, self.cur_h * 0.5);
+                                    self.draw_compact_pill(
+                                        gfx,
+                                        prev_v,
+                                        out_a,
+                                        hw,
+                                        be,
+                                        timer_active,
+                                        timer_fmt,
+                                        timer_frac,
+                                        t_sec,
+                                        -9999.0,
+                                        -9999.0,
+                                    );
+                                    gfx.pop_transform();
+                                    self.hits.truncate(hits_before);
+                                }
+                                let in_a = (cmw.incoming_alpha * content_alpha).clamp(0.0, 1.0);
+                                if in_a > 0.02 {
+                                    gfx.push_transform(0.0, 0.0, cmw.incoming_scale, cmw.incoming_scale, cx, self.cur_h * 0.5);
+                                    self.draw_compact_pill(
+                                        gfx,
+                                        draw_vis,
+                                        in_a,
+                                        hw,
+                                        be,
+                                        timer_active,
+                                        timer_fmt,
+                                        timer_frac,
+                                        t_sec,
+                                        mx,
+                                        my,
+                                    );
+                                    gfx.pop_transform();
+                                }
+                                return;
+                            }
+                        }
+                    }
+                }
                 self.draw_compact_pill(
                     gfx,
                     draw_vis,
@@ -2363,7 +2716,7 @@ impl NotchUi {
         &self,
         hw: &HardwareSnapshot,
         be: &BackendSnapshot,
-        timer_active: bool,
+        _timer_active: bool,
     ) -> CompactVisual {
         if self.passive_fullscreen {
             return CompactVisual::PassiveBar;
@@ -2410,20 +2763,25 @@ impl NotchUi {
         if self.hud_slider_until.is_some() {
             return CompactVisual::HudSlider;
         }
-        // Single-focus priority stack: Active Call > Focus Timer > Music > Live Activity > Idle
-        let music_live = hw.media.playing || be.media.playing;
-        if hw.call_active {
-            return CompactVisual::ActiveCall {
-                has_timer: timer_active,
+        // Multi-activity Dynamic Island stack: Call, Timer, Music (user can click/scroll to swap primary)
+        let primary_slot = self
+            .pinned_live_slot
+            .filter(|p| {
+                self.active_live_slots[..self.active_live_count]
+                    .iter()
+                    .any(|s| *s == Some(*p))
+            })
+            .or_else(|| self.active_live_slots[0]);
+        if let Some(slot) = primary_slot {
+            return match slot {
+                LiveActivitySlot::Call => CompactVisual::ActiveCall {
+                    has_timer: false,
+                },
+                LiveActivitySlot::Timer => CompactVisual::Timer {
+                    has_music: false,
+                },
+                LiveActivitySlot::Music => CompactVisual::Music,
             };
-        }
-        if timer_active {
-            return CompactVisual::Timer {
-                has_music: music_live,
-            };
-        }
-        if music_live {
-            return CompactVisual::Music;
         }
         if !be.live_activities.is_empty() {
             return CompactVisual::LiveActivity;
@@ -2494,6 +2852,13 @@ impl NotchUi {
                 self.minimize_notch();
                 UiAction::None
             }
+            HitKind::FocusLiveSlot(slot) => {
+                self.pinned_live_slot = Some(slot);
+                if self.prefs.customization.sound_effects {
+                    self.pending_wav = Some("ios_wheel_tick_v2.wav");
+                }
+                UiAction::None
+            }
             HitKind::SwitchMode(m) => {
                 match m {
                     PanelMode::Compact => self.collapse_to_compact(),
@@ -2547,6 +2912,7 @@ impl NotchUi {
             HitKind::OpenNotes => {
                 self.mode = PanelMode::Tools;
                 self.tools_tab = 2;
+                self.tools_tab_tr.jump_to(2);
                 self.active_input = ActiveInput::Scratchpad;
                 UiAction::NeedsWindowFocus(true)
             }
@@ -2573,7 +2939,9 @@ impl NotchUi {
                 }
             }
             HitKind::StackPage(idx) => {
-                self.stack_idx = idx.min(2);
+                let next = idx.min(2);
+                self.stack_tr.switch_to(next, 48.0);
+                self.stack_idx = next;
                 self.active_input = ActiveInput::None;
                 UiAction::None
             }
@@ -2591,6 +2959,7 @@ impl NotchUi {
             HitKind::OpenTimerTools => {
                 self.mode = PanelMode::Tools;
                 self.tools_tab = 2;
+                self.tools_tab_tr.jump_to(2);
                 self.active_input = ActiveInput::None;
                 UiAction::None
             }
@@ -2738,7 +3107,7 @@ impl NotchUi {
             }
             HitKind::SettingsTab(t) => {
                 let next = t.min(3);
-                self.settings_tab_tr.switch_to(next, 56.0);
+                self.settings_tab_tr.switch_to(next, 16.0);
                 self.settings_tab = next;
                 self.active_input = ActiveInput::None;
                 self.recording_kb = None;
@@ -2895,7 +3264,7 @@ impl NotchUi {
             }
             HitKind::VoiceTab(t) => {
                 let next = t.min(2);
-                self.voice_tab_tr.switch_to(next, 52.0);
+                self.voice_tab_tr.switch_to(next, 16.0);
                 self.voice_tab = next;
                 UiAction::None
             }
@@ -2952,6 +3321,7 @@ impl NotchUi {
             HitKind::ChatClear => {
                 self.chat_messages.clear();
                 self.chat_scroll = 0.0;
+                self.chat_scroll_spr = Spring::new(0.0, 16.0);
                 UiAction::None
             }
             HitKind::ChatSubmit => {
@@ -2979,7 +3349,7 @@ impl NotchUi {
             }
             HitKind::ToolsTab(t) => {
                 let next = t.min(2);
-                self.tools_tab_tr.switch_to(next, 52.0);
+                self.tools_tab_tr.switch_to(next, 16.0);
                 self.tools_tab = next;
                 self.active_input = ActiveInput::None;
                 UiAction::None
@@ -3036,9 +3406,28 @@ impl NotchUi {
                 self.lyrics_browse_until = None;
                 UiAction::None
             }
+            HitKind::LyricsResetOffset => {
+                self.lyrics_offset = 0.0;
+                self.lyrics_browse_until = None;
+                UiAction::None
+            }
+            HitKind::LyricsResumeFollow => {
+                self.lyrics_browse_until = None;
+                UiAction::None
+            }
             HitKind::LyricsSeek(ts) => {
                 self.lyrics_browse_until = None;
                 let target = (ts - self.lyrics_offset).max(0.0);
+                if hw.media.dur_sec > 1.0 {
+                    self.seek_hold = Some((
+                        (target / hw.media.dur_sec).clamp(0.0, 1.0),
+                        Instant::now() + Duration::from_millis(750),
+                    ));
+                }
+                if let Some(idx) = hw.lyrics.active_index(ts) {
+                    self.lyrics_scroll_px
+                        .set_target(idx as f32 * LYRIC_ROW_H, 10.5);
+                }
                 UiAction::SeekMedia(target)
             }
             HitKind::CopyOtp(code) => {
@@ -3103,7 +3492,16 @@ impl NotchUi {
     ) {
         let cx = self.center_x();
         let w = self.cur_w;
-        let h = self.cur_h;
+        let single_row_pill = !matches!(
+            visual,
+            CompactVisual::AiReply | CompactVisual::Toast | CompactVisual::IncomingCall
+        );
+        let pill_h_pref = self.prefs.customization.pill_height.clamp(24.0, 38.0);
+        let h = if single_row_pill {
+            self.cur_h.min(self.target_h.max(pill_h_pref))
+        } else {
+            self.cur_h
+        };
         let left = cx - w * 0.5;
         let right = cx + w * 0.5;
         let cy = h * 0.5;
@@ -3188,20 +3586,27 @@ impl NotchUi {
                     al(COL_AMBER),
                 );
 
-                if self.hovering_pill {
+                let ch_t = self.call_hover_anim.value.clamp(0.0, 1.0);
+                if ch_t > 0.02 {
                     let mb = Rect::new(bars_r - 60.0, cy - 9.5, 19.0, 19.0);
-                    let mhv = mb.contains(mx, my);
+                    let mhv = ch_t > 0.35 && mb.contains(mx, my);
+                    let mscale = 0.84 + 0.16 * ch_t;
+                    let ma = a * ch_t;
+                    gfx.push_transform(0.0, 0.0, mscale, mscale, mb.x + 9.5, mb.y + 9.5);
                     gfx.draw_circle(
                         mb.x + 9.5,
                         mb.y + 9.5,
                         9.5,
-                        al(if hw.mic_muted {
-                            with_alpha(COL_RED, 0.24)
-                        } else if mhv {
-                            rgba(255, 255, 255, 48)
-                        } else {
-                            rgba(255, 255, 255, 24)
-                        }),
+                        with_alpha(
+                            if hw.mic_muted {
+                                with_alpha(COL_RED, 0.24)
+                            } else if mhv {
+                                rgba(255, 255, 255, 48)
+                            } else {
+                                rgba(255, 255, 255, 24)
+                            },
+                            ma,
+                        ),
                         0,
                         0.0,
                     );
@@ -3210,9 +3615,12 @@ impl NotchUi {
                         mb.x + 9.5,
                         mb.y + 9.5,
                         9.5,
-                        al(if hw.mic_muted { COL_RED } else { COL_PRIMARY }),
+                        with_alpha(if hw.mic_muted { COL_RED } else { COL_PRIMARY }, ma),
                     );
-                    self.hits.push(HitZone { rect: mb, kind: HitKind::ToggleMuteVoice });
+                    gfx.pop_transform();
+                    if ch_t > 0.35 {
+                        self.hits.push(HitZone { rect: mb, kind: HitKind::ToggleMuteVoice });
+                    }
                 } else if has_timer {
                     // Quiet secondary indicator dot for active background focus timer
                     gfx.draw_circle(bars_r - 45.0, cy, 3.0, al(COL_GREEN), 0, 0.0);
@@ -3293,24 +3701,8 @@ impl NotchUi {
 
                 let mid_x = mx_left + 24.0;
                 let mid_w = (mw - 24.0 - vis_w - 8.0).max(40.0);
-                if self.hovering_pill {
-                    let bsz = 20.0;
-                    let gap = 6.0;
-                    let gx = mid_x + (mid_w - (bsz * 3.0 + gap * 2.0)) * 0.5;
-                    let btns = [
-                        (Icon::Prev, "prev_track"),
-                        (if hw.media.playing { Icon::Pause } else { Icon::Play }, "play_pause"),
-                        (Icon::Next, "next_track"),
-                    ];
-                    for (i, (ico, cmd)) in btns.iter().enumerate() {
-                        let br = Rect::new(gx + i as f32 * (bsz + gap), cy - 10.0, bsz, 18.0);
-                        if br.contains(mx, my) {
-                            gfx.draw_rounded_rect(br, 6.0, al(rgba(255, 255, 255, 34)), 0, 0.0);
-                        }
-                        gfx.draw_icon(*ico, br.x + br.w * 0.5, br.y + br.h * 0.5, 10.5, al(COL_PRIMARY));
-                        self.hits.push(HitZone { rect: br, kind: HitKind::MediaAction(cmd) });
-                    }
-                } else {
+                let h_t = self.music_hover_anim.value.clamp(0.0, 1.0);
+                if h_t < 0.99 {
                     let title = if !hw.media.song.is_empty() {
                         hw.media.song.as_str()
                     } else if !be.media.song.is_empty() {
@@ -3323,12 +3715,36 @@ impl NotchUi {
                         title,
                         theme_tokens::TYPE_BODY,
                         500,
-                        al(COL_PRIMARY),
+                        with_alpha(COL_PRIMARY, a * (1.0 - h_t)),
                         AlignH::Center,
                         AlignV::Center,
                         0,
                         0.0,
                     );
+                }
+                if h_t > 0.01 {
+                    let bsz = 20.0;
+                    let gap = 6.0;
+                    let gx = mid_x + (mid_w - (bsz * 3.0 + gap * 2.0)) * 0.5;
+                    let btn_scale = 0.92 + 0.08 * h_t;
+                    let btn_a = a * h_t;
+                    gfx.push_transform(0.0, 0.0, btn_scale, btn_scale, mid_x + mid_w * 0.5, cy - 1.0);
+                    let btns = [
+                        (Icon::Prev, "prev_track"),
+                        (if hw.media.playing { Icon::Pause } else { Icon::Play }, "play_pause"),
+                        (Icon::Next, "next_track"),
+                    ];
+                    for (i, (ico, cmd)) in btns.iter().enumerate() {
+                        let br = Rect::new(gx + i as f32 * (bsz + gap), cy - 10.0, bsz, 18.0);
+                        if h_t > 0.35 && br.contains(mx, my) {
+                            gfx.draw_rounded_rect(br, 6.0, with_alpha(rgba(255, 255, 255, 34), btn_a), 0, 0.0);
+                        }
+                        gfx.draw_icon(*ico, br.x + br.w * 0.5, br.y + br.h * 0.5, 10.5, with_alpha(COL_PRIMARY, btn_a));
+                        if h_t > 0.35 {
+                            self.hits.push(HitZone { rect: br, kind: HitKind::MediaAction(cmd) });
+                        }
+                    }
+                    gfx.pop_transform();
                 }
 
                 gfx.draw_capsule_bar(
@@ -3827,6 +4243,133 @@ impl NotchUi {
         }
     }
 
+    /// Detached Dynamic Island trailing side bubble(s) when 2 or 3 of (Call, Timer, Music) are live.
+    /// Clicking any bubble swaps that activity into the primary pill; scrolling cycles all active slots.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_secondary_activity_bubbles(
+        &mut self,
+        gfx: &mut GpuRenderer,
+        compact_visual: CompactVisual,
+        hw: &HardwareSnapshot,
+        _timer_fmt: &str,
+        timer_frac: f32,
+        t_sec: f32,
+        mx: f32,
+        my: f32,
+        content_alpha: f32,
+    ) {
+        self.secondary_bubble_rects = [None; 2];
+        let p = self.secondary_bubble_spr.value.clamp(0.0, 1.0);
+        if p <= 0.02 || self.mode != PanelMode::Compact || self.active_live_count < 2 {
+            return;
+        }
+        let primary = match compact_visual {
+            CompactVisual::ActiveCall { .. } => LiveActivitySlot::Call,
+            CompactVisual::Timer { .. } => LiveActivitySlot::Timer,
+            CompactVisual::Music => LiveActivitySlot::Music,
+            _ => return,
+        };
+
+        let mut secondary = [None; 2];
+        let mut sec_n = 0usize;
+        for slot in self.active_live_slots[..self.active_live_count].iter().flatten() {
+            if *slot != primary && sec_n < 2 {
+                secondary[sec_n] = Some(*slot);
+                sec_n += 1;
+            }
+        }
+        if sec_n == 0 {
+            return;
+        }
+
+        let d = (self.cur_h - 2.0).clamp(26.0, 34.0);
+        let by = (self.cur_h - d).max(0.0) * 0.5;
+        let main_right = self.center_x() + self.cur_w * 0.5;
+        let alpha = (p * content_alpha).clamp(0.0, 1.0);
+        let [sr, sg, sb] = self.prefs.customization.surface_rgb;
+        let bg_a = (self.prefs.customization.glass_opacity.clamp(0.75, 1.0) * 255.0 * alpha).round() as u8;
+        let rim_a = (self.prefs.customization.border_opacity.clamp(0.06, 0.30) * 255.0 * alpha).round() as u8;
+        let [ar, ag, ab] = self.prefs.customization.accent_rgb;
+        let accent = rgba(ar, ag, ab, 255);
+
+        for (idx, slot) in secondary[..sec_n].iter().flatten().enumerate() {
+            let target_x = main_right + 7.0 + idx as f32 * (d + 6.0);
+            let start_x = main_right - d * 0.35;
+            let bx = start_x + (target_x - start_x) * p;
+            let br = Rect::new(bx, by, d, d);
+            let bcx = bx + d * 0.5;
+            let bcy = by + d * 0.5;
+            let hovered = p > 0.5 && br.contains(mx, my);
+
+            let scale = 0.72 + 0.28 * p;
+            gfx.push_transform(0.0, 0.0, scale, scale, bcx, bcy);
+
+            // Soft obsidian glass bubble matching main notch
+            let bg_col = if hovered {
+                rgba(sr.saturating_add(16), sg.saturating_add(16), sb.saturating_add(20), bg_a)
+            } else {
+                rgba(sr, sg, sb, bg_a)
+            };
+            let border_col = if hovered {
+                rgba(255, 255, 255, rim_a.saturating_add(36))
+            } else {
+                rgba(255, 255, 255, rim_a)
+            };
+            gfx.draw_rounded_rect(br, d * 0.5, bg_col, border_col, 1.0);
+
+            match slot {
+                LiveActivitySlot::Call => {
+                    let pulse = 0.5 + 0.5 * (t_sec * 3.6).sin();
+                    let ring_col = if hw.mic_muted {
+                        with_alpha(COL_RED, (0.35 + 0.25 * pulse) * alpha)
+                    } else {
+                        with_alpha(COL_GREEN, (0.30 + 0.30 * pulse) * alpha)
+                    };
+                    gfx.draw_circle(bcx, bcy, d * 0.39, 0, ring_col, 1.3);
+                    gfx.draw_icon(
+                        if hw.mic_muted { Icon::MicOff } else { Icon::Phone },
+                        bcx,
+                        bcy,
+                        11.0,
+                        with_alpha(if hw.mic_muted { COL_RED } else { COL_GREEN }, alpha),
+                    );
+                }
+                LiveActivitySlot::Timer => {
+                    gfx.draw_ring(
+                        bcx,
+                        bcy,
+                        d * 0.34,
+                        2.1,
+                        timer_frac.max(0.08),
+                        with_alpha(rgba(255, 255, 255, 48), alpha),
+                        with_alpha(COL_GREEN, alpha),
+                    );
+                    gfx.draw_icon(Icon::Timer, bcx, bcy, 9.5, with_alpha(COL_GREEN, alpha));
+                }
+                LiveActivitySlot::Music => {
+                    let art_sz = (d - 8.0).max(16.0);
+                    let art_r = Rect::new(bcx - art_sz * 0.5, bcy - art_sz * 0.5, art_sz, art_sz);
+                    let c1 = if self.has_alb_palette { self.alb_c1 } else { accent };
+                    if !gfx.draw_album_art(art_r, art_sz * 0.5, alpha) {
+                        gfx.draw_circle(bcx, bcy, art_sz * 0.5, with_alpha(rgba(30, 30, 38, 255), alpha), 0, 0.0);
+                        gfx.draw_icon(Icon::MusicNote, bcx, bcy, 10.0, with_alpha(c1, alpha));
+                    }
+                    gfx.draw_circle(bcx, bcy, d * 0.39, 0, with_alpha(c1, 0.55 * alpha), 1.2);
+                }
+            }
+
+            gfx.pop_transform();
+
+            if p > 0.45 {
+                self.secondary_bubble_rects[idx] = Some(br);
+                self.hits.push(HitZone {
+                    rect: br,
+                    kind: HitKind::FocusLiveSlot(*slot),
+                });
+            }
+        }
+    }
+
     // ==================== PAGE 0: EXACT APPLE HIG EXPANDED HUD CARD ====================
     // Matches assets/screenshots/notch-expanded-hud.png & notch-expanded-memo.png!
     #[allow(clippy::too_many_arguments)]
@@ -3957,9 +4500,12 @@ impl NotchUi {
 
         // --- 1b. TUCKED SECONDARY TOOLS DRAWER (opened by header Bento/More icon) ---
         let mut grid_y = 54.0;
-        if self.hud_more_open {
+        let more_t = self.hud_more_anim.value.clamp(0.0, 1.0);
+        if more_t > 0.02 {
+            let da = a * more_t;
+            let dal = move |c: u32| with_alpha(c, da);
             let dr = Rect::new(left + pad, grid_y, w - pad * 2.0, 32.0);
-            gfx.draw_elevated_card(dr, theme_tokens::RADIUS_MD, al(card_bg), al(top_hl));
+            gfx.draw_elevated_card(dr, theme_tokens::RADIUS_MD, dal(card_bg), dal(top_hl));
             let tools: [(Icon, &str, PanelMode); 5] = [
                 (Icon::Spark4, "Quick Chat", PanelMode::Chat),
                 (Icon::Mic, "Voice Studio", PanelMode::Voice),
@@ -3970,7 +4516,7 @@ impl NotchUi {
             let tw = (dr.w - 16.0 - 24.0) / 5.0;
             for (i, (ico, lbl, pm)) in tools.into_iter().enumerate() {
                 let tr = Rect::new(dr.x + 8.0 + i as f32 * (tw + 6.0), dr.y + 3.0, tw, 26.0);
-                let hv = tr.contains(mx, my);
+                let hv = more_t > 0.45 && tr.contains(mx, my);
                 theme_tokens::draw_button(
                     gfx,
                     tr,
@@ -3980,11 +4526,13 @@ impl NotchUi {
                     hv,
                     false,
                     accent,
-                    a,
+                    da,
                 );
-                self.hits.push(HitZone { rect: tr, kind: HitKind::SwitchMode(pm) });
+                if more_t > 0.45 {
+                    self.hits.push(HitZone { rect: tr, kind: HitKind::SwitchMode(pm) });
+                }
             }
-            grid_y += 42.0;
+            grid_y += 42.0 * more_t;
         }
 
         // --- 2. TWO-COLUMN CONCENTRIC BENTO GRID (16px outer pad, 12px card gap, breathing room) ---
@@ -4043,7 +4591,551 @@ impl NotchUi {
             dx += dw + 4.0;
         }
 
-        match self.stack_idx {
+        let stack_clip = Rect::new(left_card.x + 1.0, left_card.y + 30.0, left_card.w - 2.0, left_card.h - 31.0);
+        if self.prefs.customization.micro_morphs && self.stack_state.animating {
+            let ts = self.stack_state;
+            let scx = left_card.x + left_card.w * 0.5;
+            let scy = stack_clip.y + stack_clip.h * 0.5;
+            gfx.push_rounded_clip(stack_clip, 0.0);
+            if let Some(prev_s) = ts.outgoing_tab {
+                let oa = a * ts.outgoing_alpha;
+                if oa > 0.02 {
+                    let hits_before = self.hits.len();
+                    gfx.push_transform(ts.outgoing_dx, 0.0, 1.0, 1.0, scx, scy);
+                    self.draw_hud_stack_body(
+                        prev_s,
+                        gfx,
+                        left_card,
+                        card_h,
+                        oa,
+                        hw,
+                        timer_active,
+                        timer_fmt,
+                        timer_frac,
+                        -9999.0,
+                        -9999.0,
+                    );
+                    gfx.pop_transform();
+                    self.hits.truncate(hits_before);
+                }
+            }
+            let ia = a * ts.incoming_alpha;
+            if ia > 0.02 {
+                gfx.push_transform(ts.incoming_dx, 0.0, 1.0, 1.0, scx, scy);
+                self.draw_hud_stack_body(
+                    self.stack_idx,
+                    gfx,
+                    left_card,
+                    card_h,
+                    ia,
+                    hw,
+                    timer_active,
+                    timer_fmt,
+                    timer_frac,
+                    mx,
+                    my,
+                );
+                gfx.pop_transform();
+            }
+            gfx.pop_clip();
+        } else {
+            self.draw_hud_stack_body(
+                self.stack_idx,
+                gfx,
+                left_card,
+                card_h,
+                a,
+                hw,
+                timer_active,
+                timer_fmt,
+                timer_frac,
+                mx,
+                my,
+            );
+        }
+
+        // ========== CARD 2: NOW PLAYING / MEDIA MODULE + INTEGRATED VOLUME CONTROL ==========
+        let media_playing = hw.media.playing || be.media.playing;
+        let media_song = if !hw.media.song.is_empty() {
+            hw.media.song.as_str()
+        } else if !be.media.song.is_empty() {
+            be.media.song.as_str()
+        } else {
+            "Not Playing"
+        };
+        let media_artist = if !hw.media.artist.is_empty() {
+            hw.media.artist.as_str()
+        } else if !be.media.artist.is_empty() {
+            be.media.artist.as_str()
+        } else {
+            "Play media to control here"
+        };
+        let media_src = if !hw.media.source_app.is_empty() {
+            hw.media.source_app.as_str()
+        } else if media_playing {
+            "Media"
+        } else {
+            "Standby"
+        };
+
+        gfx.draw_elevated_card(right_card, inner_r, al(card_bg), al(top_hl));
+
+        // Subtle album-art radial glow inside Now Playing card when playing!
+        if media_playing && self.prefs.customization.show_album_glow && self.prefs.customization.album_tint > 0.02 {
+            let glow_col = if self.prefs.customization.oklch_tint {
+                self.tint_anim.colors_rgba().0
+            } else if self.has_alb_palette {
+                self.alb_c1
+            } else {
+                accent
+            };
+            gfx.draw_ambient_glow(
+                right_card,
+                inner_r,
+                right_card.x + 42.0,
+                right_card.y + 66.0,
+                148.0,
+                al(glow_col),
+                0.24 * self.prefs.customization.album_tint,
+            );
+        }
+
+        gfx.draw_text(
+            Rect::new(right_card.x + 12.0, right_card.y + 10.0, 92.0, 18.0),
+            "Now Playing",
+            11.0,
+            500,
+            al(COL_SECONDARY),
+            AlignH::Left,
+            AlignV::Center,
+            0,
+            0.01,
+        );
+        // Live album-colored WASAPI visualizer beside the source label when playing!
+        if media_playing {
+            let vc1 = if self.has_alb_palette { self.alb_c1 } else { accent };
+            let vc2 = if self.has_alb_palette { self.alb_c2 } else { COL_GREEN };
+            gfx.draw_waveform(
+                Rect::new(right_card.x + right_card.w - 115.0, right_card.y + 11.0, 35.0, 15.0),
+                &self.vis_bars[..6],
+                al(vc1),
+                al(vc2),
+            );
+        }
+        gfx.draw_text(
+            Rect::new(right_card.x + right_card.w - 78.0, right_card.y + 10.0, 66.0, 18.0),
+            media_src,
+            10.5,
+            400,
+            al(COL_MUTED),
+            AlignH::Right,
+            AlignV::Center,
+            0,
+            0.0,
+        );
+
+        // 52x52 Album Cover + Bottom-Right Spotify/Player Badge
+        let cov_r = Rect::new(right_card.x + 12.0, right_card.y + 34.0, 52.0, 52.0);
+        if !gfx.draw_album_art(cov_r, 12.0, a) {
+            gfx.draw_rounded_rect(cov_r, 12.0, al(rgba(255, 255, 255, 12)), 0, 0.0);
+            gfx.draw_icon(Icon::MusicNote, cov_r.x + 26.0, cov_r.y + 26.0, 18.0, al(COL_MUTED));
+        }
+        self.hits.push(HitZone { rect: cov_r, kind: HitKind::SwitchMode(PanelMode::Lyrics) });
+
+        if media_playing || !hw.media.song.is_empty() {
+            let badge_r = Rect::new(cov_r.x + cov_r.w - 16.0, cov_r.y + cov_r.h - 16.0, 19.0, 19.0);
+            gfx.draw_rounded_rect(badge_r, 6.0, al(rgba(11, 11, 13, 250)), 0, 0.0);
+            let b_ico = if media_src.eq_ignore_ascii_case("Spotify") {
+                Icon::Spotify
+            } else {
+                Icon::MusicNote
+            };
+            gfx.draw_icon(b_ico, badge_r.x + 9.5, badge_r.y + 9.5, 12.0, al(COL_GREEN));
+        }
+
+        // Track Title + Artist + 4 Transport Buttons (Play/Pause solid primary; Prev/Next/Queue borderless)
+        let info_x = cov_r.x + cov_r.w + 11.0;
+        let info_w = right_card.x + right_card.w - 12.0 - info_x;
+        gfx.draw_text(
+            Rect::new(info_x, right_card.y + 32.0, info_w, 18.0),
+            media_song,
+            13.5,
+            600,
+            al(COL_PRIMARY),
+            AlignH::Left,
+            AlignV::Center,
+            FL_DISPLAY,
+            -0.02,
+        );
+        gfx.draw_text(
+            Rect::new(info_x, right_card.y + 49.0, info_w, 15.0),
+            media_artist,
+            11.0,
+            400,
+            al(COL_SECONDARY),
+            AlignH::Left,
+            AlignV::Center,
+            0,
+            0.0,
+        );
+
+        let tr_y = right_card.y + 66.0;
+        let tr_btns: [(Icon, HitKind, bool); 4] = [
+            (Icon::Prev, HitKind::MediaAction("prev_track"), false),
+            (if media_playing { Icon::Pause } else { Icon::Play }, HitKind::MediaAction("play_pause"), true),
+            (Icon::Next, HitKind::MediaAction("next_track"), false),
+            (Icon::Lyrics, HitKind::SwitchMode(PanelMode::Lyrics), false),
+        ];
+        let mut bx = info_x;
+        for (ico, hk, primary) in tr_btns {
+            let bw = if primary { 34.0 } else { 28.0 };
+            let br = Rect::new(bx, tr_y, bw, 25.0);
+            let hv = br.contains(mx, my);
+            if primary {
+                gfx.draw_rounded_rect(
+                    br,
+                    10.0,
+                    al(rgba(255, 255, 255, if hv { 255 } else { 236 })),
+                    0,
+                    0.0,
+                );
+                gfx.draw_icon(ico, br.x + br.w * 0.5, br.y + br.h * 0.5, 11.5, al(rgba(11, 11, 13, 255)));
+            } else {
+                if hv {
+                    gfx.draw_rounded_rect(br, 8.0, al(rgba(255, 255, 255, 24)), 0, 0.0);
+                }
+                gfx.draw_icon(ico, br.x + br.w * 0.5, br.y + br.h * 0.5, 11.5, al(if hv { COL_PRIMARY } else { COL_SECONDARY }));
+            }
+            self.hits.push(HitZone { rect: br, kind: hk });
+            bx += bw + 5.0;
+        }
+
+        // Smooth Interactive Scrub Bar + Live Timestamps (01:52 / 04:03)
+        let seek_r = Rect::new(right_card.x + 12.0, right_card.y + 100.0, right_card.w - 24.0, 4.0);
+        let dur_s = if hw.media.dur_sec > 0.5 { hw.media.dur_sec } else { be.media.dur_sec };
+        let pos_s = if let Some(f) = self.seek_scrub_frac {
+            f * dur_s
+        } else if let Some((f, _)) = self.seek_hold {
+            f * dur_s
+        } else if hw.media.dur_sec > 0.5 {
+            hw.media.live_pos_sec()
+        } else {
+            be.media.pos_sec
+        };
+        let scrubbing = self.seek_scrub_frac.is_some();
+        self.draw_smooth_seek_bar(gfx, seek_r, a, mx, my);
+
+        gfx.draw_text(
+            Rect::new(right_card.x + 12.0, right_card.y + 107.0, 54.0, 14.0),
+            &fmt_mmss(pos_s),
+            9.5,
+            if scrubbing { 600 } else { 500 },
+            al(if scrubbing { COL_PRIMARY } else { COL_MUTED }),
+            AlignH::Left,
+            AlignV::Center,
+            FL_TABULAR,
+            0.0,
+        );
+        gfx.draw_text(
+            Rect::new(right_card.x + right_card.w - 66.0, right_card.y + 107.0, 54.0, 14.0),
+            &fmt_mmss(dur_s),
+            9.5,
+            500,
+            al(COL_MUTED),
+            AlignH::Right,
+            AlignV::Center,
+            FL_TABULAR,
+            0.0,
+        );
+
+        // Integrated Horizontal Volume Control
+        let vol_y = right_card.y + card_h - 34.0;
+        let spk_r = Rect::new(right_card.x + 12.0, vol_y, 24.0, 22.0);
+        let muted = hw.master_muted || hw.master_vol < 0.01;
+        let spk_hv = spk_r.contains(mx, my);
+        if self.audio_popover_open {
+            gfx.draw_rounded_rect(spk_r, 7.0, al(with_alpha(accent, 0.18)), al(with_alpha(accent, 0.42)), 1.0);
+        } else if spk_hv {
+            gfx.draw_rounded_rect(spk_r, 7.0, al(rgba(255, 255, 255, 24)), 0, 0.0);
+        }
+        gfx.draw_icon(
+            if muted { Icon::SpeakerMute } else { Icon::Speaker },
+            spk_r.x + 12.0,
+            spk_r.y + 11.0,
+            12.0,
+            al(if muted { COL_RED } else if self.audio_popover_open { accent } else { COL_SECONDARY }),
+        );
+        self.hits.push(HitZone { rect: spk_r, kind: HitKind::ToggleAudioPopover });
+
+        let vbar_r = Rect::new(spk_r.x + 32.0, vol_y + 8.0, right_card.w - 92.0, 6.0);
+        gfx.draw_capsule_bar(
+            vbar_r,
+            if muted { 0.0 } else { hw.master_vol },
+            al(rgba(255, 255, 255, 26)),
+            al(if muted { COL_RED } else { rgba(255, 255, 255, 218) }),
+            false,
+        );
+        self.hits.push(HitZone {
+            rect: Rect::new(vbar_r.x, vol_y, vbar_r.w, 22.0),
+            kind: HitKind::DragSlider(SliderKind::Volume, vbar_r),
+        });
+
+        let vol_pct = format!("{}%", (hw.master_vol * 100.0).round() as u32);
+        gfx.draw_text(
+            Rect::new(right_card.x + right_card.w - 44.0, vol_y, 32.0, 22.0),
+            &vol_pct,
+            10.5,
+            500,
+            al(COL_SECONDARY),
+            AlignH::Right,
+            AlignV::Center,
+            FL_DISPLAY | FL_TABULAR,
+            0.0,
+        );
+
+        // --- 3. INLINE QUICK MEMO BAR ---
+        let mut actions_y = grid_y + card_h + theme_tokens::SPACE_MD;
+        let memo_t = self.memo_anim.value.clamp(0.0, 1.0);
+        if memo_t > 0.02 {
+            let ma = a * memo_t;
+            let mal = move |c: u32| with_alpha(c, ma);
+            let memo_r = Rect::new(left + pad, actions_y, w - pad * 2.0, theme_tokens::BTN_CTA);
+            let focused = self.active_input == ActiveInput::QuickMemo;
+            if focused {
+                gfx.draw_rounded_rect(memo_r, theme_tokens::RADIUS_MD, mal(card_bg), mal(with_alpha(accent, 0.78)), 1.2);
+            } else {
+                gfx.draw_elevated_card(memo_r, theme_tokens::RADIUS_MD, mal(card_bg), mal(top_hl));
+            }
+            gfx.draw_icon(Icon::Memo, memo_r.x + 18.0, memo_r.y + 18.0, 12.5, mal(COL_SECONDARY));
+
+            let show_memo = if self.memo_input.is_empty() {
+                "Capture a quick memo + Enter..."
+            } else {
+                self.memo_input.as_str()
+            };
+            gfx.draw_text(
+                Rect::new(memo_r.x + 34.0, memo_r.y, memo_r.w - 156.0, memo_r.h),
+                show_memo,
+                theme_tokens::TYPE_BODY,
+                400,
+                mal(if self.memo_input.is_empty() { COL_MUTED } else { COL_PRIMARY }),
+                AlignH::Left,
+                AlignV::Center,
+                0,
+                0.0,
+            );
+            self.hits.push(HitZone {
+                rect: Rect::new(memo_r.x, memo_r.y, memo_r.w - 118.0, memo_r.h),
+                kind: HitKind::FocusInput(ActiveInput::QuickMemo),
+            });
+
+            if let Some(until) = self.memo_saved_until {
+                if Instant::now() < until {
+                    gfx.draw_text(
+                        Rect::new(memo_r.x + memo_r.w - 158.0, memo_r.y, 44.0, memo_r.h),
+                        "Saved",
+                        theme_tokens::TYPE_MICRO,
+                        600,
+                        mal(COL_GREEN),
+                        AlignH::Right,
+                        AlignV::Center,
+                        0,
+                        0.0,
+                    );
+                }
+            }
+
+            let save_r = Rect::new(memo_r.x + memo_r.w - 110.0, memo_r.y + 5.0, 48.0, 26.0);
+            let notes_r = Rect::new(memo_r.x + memo_r.w - 56.0, memo_r.y + 5.0, 50.0, 26.0);
+            theme_tokens::draw_button(gfx, save_r, "Save", None, theme_tokens::ButtonVariant::Primary, memo_t > 0.45 && save_r.contains(mx, my), false, accent, ma);
+            theme_tokens::draw_button(gfx, notes_r, "Notes", None, theme_tokens::ButtonVariant::Tonal, memo_t > 0.45 && notes_r.contains(mx, my), false, accent, ma);
+            if memo_t > 0.45 {
+                self.hits.push(HitZone { rect: save_r, kind: HitKind::SaveMemo });
+                self.hits.push(HitZone { rect: notes_r, kind: HitKind::OpenNotes });
+            }
+
+            actions_y += 48.0 * memo_t;
+        }
+
+        // --- 4. CLEAR ACTION HIERARCHY: Primary "Ask J.A.R.V.I.S." CTA + Secondary Tonal Pills + Ghost Tuck ---
+        let qa_h = theme_tokens::BTN_CTA;
+        let btn_gap = theme_tokens::SPACE_SM;
+        let tuck_w = 72.0;
+        let ask_w = 148.0;
+        let layout_w = w.max(636.0);
+        let sec_avail = (layout_w - pad * 2.0 - ask_w - tuck_w - btn_gap * 4.0).max(240.0);
+        let screen_w = sec_avail * 0.36;
+        let memo_w = sec_avail * 0.36;
+        let mute_w = sec_avail - screen_w - memo_w;
+
+        // #1 Solid Primary CTA: Ask J.A.R.V.I.S. (Compact Notch Listening Pill — right-click for Voice Studio)
+        let ask_r = Rect::new(left + pad, actions_y, ask_w, qa_h);
+        theme_tokens::draw_button(
+            gfx,
+            ask_r,
+            if listening { "Stop Voice" } else { "Ask J.A.R.V.I.S." },
+            Some(Icon::Mic),
+            if listening { theme_tokens::ButtonVariant::Danger } else { theme_tokens::ButtonVariant::Primary },
+            ask_r.contains(mx, my),
+            false,
+            accent,
+            a,
+        );
+        self.hits.push(HitZone {
+            rect: ask_r,
+            kind: if listening { HitKind::ToggleVoiceOrb } else { HitKind::StartCompactAsk },
+        });
+
+        // Secondary Tonal Actions: Ask Screen · Quick Memo · Mute
+        let scr_r = Rect::new(ask_r.x + ask_w + btn_gap, actions_y, screen_w, qa_h);
+        theme_tokens::draw_button(
+            gfx,
+            scr_r,
+            "Ask Screen",
+            Some(Icon::Monitor),
+            theme_tokens::ButtonVariant::Tonal,
+            scr_r.contains(mx, my),
+            false,
+            accent,
+            a,
+        );
+        self.hits.push(HitZone { rect: scr_r, kind: HitKind::AskScreen });
+
+        let qm_r = Rect::new(scr_r.x + screen_w + btn_gap, actions_y, memo_w, qa_h);
+        theme_tokens::draw_button(
+            gfx,
+            qm_r,
+            "Quick Memo",
+            Some(Icon::Memo),
+            if self.memo_open { theme_tokens::ButtonVariant::Secondary } else { theme_tokens::ButtonVariant::Tonal },
+            qm_r.contains(mx, my),
+            false,
+            accent,
+            a,
+        );
+        self.hits.push(HitZone { rect: qm_r, kind: HitKind::ToggleMemo });
+
+        let mt_r = Rect::new(qm_r.x + memo_w + btn_gap, actions_y, mute_w, qa_h);
+        theme_tokens::draw_button(
+            gfx,
+            mt_r,
+            if hw.mic_muted { "Unmute" } else { "Mute" },
+            Some(if hw.mic_muted { Icon::MicOff } else { Icon::Mic }),
+            if hw.mic_muted { theme_tokens::ButtonVariant::Danger } else { theme_tokens::ButtonVariant::Tonal },
+            mt_r.contains(mx, my),
+            false,
+            accent,
+            a,
+        );
+        self.hits.push(HitZone { rect: mt_r, kind: HitKind::ToggleMuteVoice });
+
+        // Quiet Ghost Tuck button on the far right
+        let min_r = Rect::new(right - pad - tuck_w, actions_y, tuck_w, qa_h);
+        theme_tokens::draw_button(
+            gfx,
+            min_r,
+            "Tuck",
+            Some(Icon::Minimize),
+            theme_tokens::ButtonVariant::Ghost,
+            min_r.contains(mx, my),
+            false,
+            accent,
+            a,
+        );
+        self.hits.push(HitZone { rect: min_r, kind: HitKind::Minimize });
+
+        // Apple Control Center Audio Output Switcher Popover (spring scale + slide + fade!)
+        let pop_t = self.audio_popover_anim.value.clamp(0.0, 1.0);
+        if pop_t > 0.02 {
+            let count = self.audio_outputs.len().clamp(1, 5);
+            let pop_h = 28.0 + count as f32 * 26.0;
+            let pop_w = 236.0;
+            let pop_r = Rect::new(right_card.x + 10.0, right_card.y + card_h - 38.0 - pop_h, pop_w, pop_h);
+            let pa = a * pop_t;
+            let pal = move |c: u32| with_alpha(c, pa);
+            let pscale = 0.93 + 0.07 * pop_t;
+            let pdy = (1.0 - pop_t) * 6.0;
+            gfx.push_transform(0.0, pdy, pscale, pscale, pop_r.x + pop_w * 0.5, pop_r.y + pop_h);
+            gfx.draw_rounded_rect(pop_r, 14.0, pal(rgba(16, 16, 20, 250)), pal(rim), 1.0);
+            gfx.draw_text(
+                Rect::new(pop_r.x + 10.0, pop_r.y + 6.0, pop_w - 20.0, 14.0),
+                "OUTPUT DEVICE",
+                9.5,
+                600,
+                pal(COL_MUTED),
+                AlignH::Left,
+                AlignV::Center,
+                0,
+                0.06,
+            );
+            let devs = self.audio_outputs.clone();
+            if devs.is_empty() {
+                gfx.draw_text(
+                    Rect::new(pop_r.x + 10.0, pop_r.y + 24.0, pop_w - 20.0, 22.0),
+                    "No audio devices found",
+                    11.0,
+                    400,
+                    pal(COL_MUTED),
+                    AlignH::Left,
+                    AlignV::Center,
+                    0,
+                    0.0,
+                );
+            } else {
+                for (i, d) in devs.iter().take(5).enumerate() {
+                    let dr = Rect::new(pop_r.x + 6.0, pop_r.y + 24.0 + i as f32 * 26.0, pop_w - 12.0, 23.0);
+                    let hv = pop_t > 0.4 && dr.contains(mx, my);
+                    let bg = if d.is_default {
+                        with_alpha(accent, 0.22)
+                    } else if hv {
+                        rgba(255, 255, 255, 24)
+                    } else {
+                        0
+                    };
+                    if bg != 0 {
+                        gfx.draw_rounded_rect(dr, 8.0, pal(bg), 0, 0.0);
+                    }
+                    if d.is_default {
+                        gfx.draw_icon(Icon::Check, dr.x + 12.0, dr.y + 11.5, 10.0, pal(accent));
+                    }
+                    gfx.draw_text(
+                        Rect::new(dr.x + 22.0, dr.y, dr.w - 28.0, dr.h),
+                        &d.name,
+                        11.0,
+                        500,
+                        pal(if d.is_default { accent } else if hv { COL_PRIMARY } else { COL_SECONDARY }),
+                        AlignH::Left,
+                        AlignV::Center,
+                        0,
+                        0.0,
+                    );
+                    if pop_t > 0.4 {
+                        self.hits.push(HitZone { rect: dr, kind: HitKind::SelectAudioOutput(d.id.clone()) });
+                    }
+                }
+            }
+            gfx.pop_transform();
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_hud_stack_body(
+        &mut self,
+        idx: usize,
+        gfx: &mut GpuRenderer,
+        left_card: Rect,
+        card_h: f32,
+        a: f32,
+        hw: &HardwareSnapshot,
+        timer_active: bool,
+        timer_fmt: &str,
+        timer_frac: f32,
+        mx: f32,
+        my: f32,
+    ) {
+        let accent = self.prefs.customization.accent_col();
+        let al = move |c: u32| with_alpha(c, a);
+        match idx {
             0 => {
                 // Focus Ring (56x56) + 24px Tabular Countdown + Study Label + 3 bottom controls
                 let ring_cx = left_card.x + 40.0;
@@ -4349,454 +5441,6 @@ impl NotchUi {
                 );
             }
         }
-
-        // ========== CARD 2: NOW PLAYING / MEDIA MODULE + INTEGRATED VOLUME CONTROL ==========
-        let media_playing = hw.media.playing || be.media.playing;
-        let media_song = if !hw.media.song.is_empty() {
-            hw.media.song.as_str()
-        } else if !be.media.song.is_empty() {
-            be.media.song.as_str()
-        } else {
-            "Not Playing"
-        };
-        let media_artist = if !hw.media.artist.is_empty() {
-            hw.media.artist.as_str()
-        } else if !be.media.artist.is_empty() {
-            be.media.artist.as_str()
-        } else {
-            "Play media to control here"
-        };
-        let media_src = if !hw.media.source_app.is_empty() {
-            hw.media.source_app.as_str()
-        } else if media_playing {
-            "Media"
-        } else {
-            "Standby"
-        };
-
-        gfx.draw_elevated_card(right_card, inner_r, al(card_bg), al(top_hl));
-
-        // Subtle album-art radial glow inside Now Playing card when playing!
-        if media_playing && self.prefs.customization.show_album_glow && self.prefs.customization.album_tint > 0.02 {
-            let glow_col = if self.prefs.customization.oklch_tint {
-                self.tint_anim.colors_rgba().0
-            } else if self.has_alb_palette {
-                self.alb_c1
-            } else {
-                accent
-            };
-            gfx.draw_ambient_glow(
-                right_card,
-                inner_r,
-                right_card.x + 42.0,
-                right_card.y + 66.0,
-                148.0,
-                al(glow_col),
-                0.24 * self.prefs.customization.album_tint,
-            );
-        }
-
-        gfx.draw_text(
-            Rect::new(right_card.x + 12.0, right_card.y + 10.0, 92.0, 18.0),
-            "Now Playing",
-            11.0,
-            500,
-            al(COL_SECONDARY),
-            AlignH::Left,
-            AlignV::Center,
-            0,
-            0.01,
-        );
-        // Live album-colored WASAPI visualizer beside the source label when playing!
-        if media_playing {
-            let vc1 = if self.has_alb_palette { self.alb_c1 } else { accent };
-            let vc2 = if self.has_alb_palette { self.alb_c2 } else { COL_GREEN };
-            gfx.draw_waveform(
-                Rect::new(right_card.x + right_card.w - 115.0, right_card.y + 11.0, 35.0, 15.0),
-                &self.vis_bars[..6],
-                al(vc1),
-                al(vc2),
-            );
-        }
-        gfx.draw_text(
-            Rect::new(right_card.x + right_card.w - 78.0, right_card.y + 10.0, 66.0, 18.0),
-            media_src,
-            10.5,
-            400,
-            al(COL_MUTED),
-            AlignH::Right,
-            AlignV::Center,
-            0,
-            0.0,
-        );
-
-        // 52x52 Album Cover + Bottom-Right Spotify/Player Badge
-        let cov_r = Rect::new(right_card.x + 12.0, right_card.y + 34.0, 52.0, 52.0);
-        if !gfx.draw_album_art(cov_r, 12.0, a) {
-            gfx.draw_rounded_rect(cov_r, 12.0, al(rgba(255, 255, 255, 12)), 0, 0.0);
-            gfx.draw_icon(Icon::MusicNote, cov_r.x + 26.0, cov_r.y + 26.0, 18.0, al(COL_MUTED));
-        }
-        self.hits.push(HitZone { rect: cov_r, kind: HitKind::SwitchMode(PanelMode::Lyrics) });
-
-        if media_playing || !hw.media.song.is_empty() {
-            let badge_r = Rect::new(cov_r.x + cov_r.w - 16.0, cov_r.y + cov_r.h - 16.0, 19.0, 19.0);
-            gfx.draw_rounded_rect(badge_r, 6.0, al(rgba(11, 11, 13, 250)), 0, 0.0);
-            let b_ico = if media_src.eq_ignore_ascii_case("Spotify") {
-                Icon::Spotify
-            } else {
-                Icon::MusicNote
-            };
-            gfx.draw_icon(b_ico, badge_r.x + 9.5, badge_r.y + 9.5, 12.0, al(COL_GREEN));
-        }
-
-        // Track Title + Artist + 4 Transport Buttons (Play/Pause solid primary; Prev/Next/Queue borderless)
-        let info_x = cov_r.x + cov_r.w + 11.0;
-        let info_w = right_card.x + right_card.w - 12.0 - info_x;
-        gfx.draw_text(
-            Rect::new(info_x, right_card.y + 32.0, info_w, 18.0),
-            media_song,
-            13.5,
-            600,
-            al(COL_PRIMARY),
-            AlignH::Left,
-            AlignV::Center,
-            FL_DISPLAY,
-            -0.02,
-        );
-        gfx.draw_text(
-            Rect::new(info_x, right_card.y + 49.0, info_w, 15.0),
-            media_artist,
-            11.0,
-            400,
-            al(COL_SECONDARY),
-            AlignH::Left,
-            AlignV::Center,
-            0,
-            0.0,
-        );
-
-        let tr_y = right_card.y + 66.0;
-        let tr_btns: [(Icon, HitKind, bool); 4] = [
-            (Icon::Prev, HitKind::MediaAction("prev_track"), false),
-            (if media_playing { Icon::Pause } else { Icon::Play }, HitKind::MediaAction("play_pause"), true),
-            (Icon::Next, HitKind::MediaAction("next_track"), false),
-            (Icon::Lyrics, HitKind::SwitchMode(PanelMode::Lyrics), false),
-        ];
-        let mut bx = info_x;
-        for (ico, hk, primary) in tr_btns {
-            let bw = if primary { 34.0 } else { 28.0 };
-            let br = Rect::new(bx, tr_y, bw, 25.0);
-            let hv = br.contains(mx, my);
-            if primary {
-                gfx.draw_rounded_rect(
-                    br,
-                    10.0,
-                    al(rgba(255, 255, 255, if hv { 255 } else { 236 })),
-                    0,
-                    0.0,
-                );
-                gfx.draw_icon(ico, br.x + br.w * 0.5, br.y + br.h * 0.5, 11.5, al(rgba(11, 11, 13, 255)));
-            } else {
-                if hv {
-                    gfx.draw_rounded_rect(br, 8.0, al(rgba(255, 255, 255, 24)), 0, 0.0);
-                }
-                gfx.draw_icon(ico, br.x + br.w * 0.5, br.y + br.h * 0.5, 11.5, al(if hv { COL_PRIMARY } else { COL_SECONDARY }));
-            }
-            self.hits.push(HitZone { rect: br, kind: hk });
-            bx += bw + 5.0;
-        }
-
-        // Smooth Interactive Scrub Bar + Live Timestamps (01:52 / 04:03)
-        let seek_r = Rect::new(right_card.x + 12.0, right_card.y + 100.0, right_card.w - 24.0, 4.0);
-        let dur_s = if hw.media.dur_sec > 0.5 { hw.media.dur_sec } else { be.media.dur_sec };
-        let pos_s = if let Some(f) = self.seek_scrub_frac {
-            f * dur_s
-        } else if let Some((f, _)) = self.seek_hold {
-            f * dur_s
-        } else if hw.media.dur_sec > 0.5 {
-            hw.media.live_pos_sec()
-        } else {
-            be.media.pos_sec
-        };
-        let scrubbing = self.seek_scrub_frac.is_some();
-        self.draw_smooth_seek_bar(gfx, seek_r, a, mx, my);
-
-        gfx.draw_text(
-            Rect::new(right_card.x + 12.0, right_card.y + 107.0, 54.0, 14.0),
-            &fmt_mmss(pos_s),
-            9.5,
-            if scrubbing { 600 } else { 500 },
-            al(if scrubbing { COL_PRIMARY } else { COL_MUTED }),
-            AlignH::Left,
-            AlignV::Center,
-            FL_TABULAR,
-            0.0,
-        );
-        gfx.draw_text(
-            Rect::new(right_card.x + right_card.w - 66.0, right_card.y + 107.0, 54.0, 14.0),
-            &fmt_mmss(dur_s),
-            9.5,
-            500,
-            al(COL_MUTED),
-            AlignH::Right,
-            AlignV::Center,
-            FL_TABULAR,
-            0.0,
-        );
-
-        // Integrated Horizontal Volume Control
-        let vol_y = right_card.y + card_h - 34.0;
-        let spk_r = Rect::new(right_card.x + 12.0, vol_y, 24.0, 22.0);
-        let muted = hw.master_muted || hw.master_vol < 0.01;
-        let spk_hv = spk_r.contains(mx, my);
-        if self.audio_popover_open {
-            gfx.draw_rounded_rect(spk_r, 7.0, al(with_alpha(accent, 0.18)), al(with_alpha(accent, 0.42)), 1.0);
-        } else if spk_hv {
-            gfx.draw_rounded_rect(spk_r, 7.0, al(rgba(255, 255, 255, 24)), 0, 0.0);
-        }
-        gfx.draw_icon(
-            if muted { Icon::SpeakerMute } else { Icon::Speaker },
-            spk_r.x + 12.0,
-            spk_r.y + 11.0,
-            12.0,
-            al(if muted { COL_RED } else if self.audio_popover_open { accent } else { COL_SECONDARY }),
-        );
-        self.hits.push(HitZone { rect: spk_r, kind: HitKind::ToggleAudioPopover });
-
-        let vbar_r = Rect::new(spk_r.x + 32.0, vol_y + 8.0, right_card.w - 92.0, 6.0);
-        gfx.draw_capsule_bar(
-            vbar_r,
-            if muted { 0.0 } else { hw.master_vol },
-            al(rgba(255, 255, 255, 26)),
-            al(if muted { COL_RED } else { rgba(255, 255, 255, 218) }),
-            false,
-        );
-        self.hits.push(HitZone {
-            rect: Rect::new(vbar_r.x, vol_y, vbar_r.w, 22.0),
-            kind: HitKind::DragSlider(SliderKind::Volume, vbar_r),
-        });
-
-        let vol_pct = format!("{}%", (hw.master_vol * 100.0).round() as u32);
-        gfx.draw_text(
-            Rect::new(right_card.x + right_card.w - 44.0, vol_y, 32.0, 22.0),
-            &vol_pct,
-            10.5,
-            500,
-            al(COL_SECONDARY),
-            AlignH::Right,
-            AlignV::Center,
-            FL_DISPLAY | FL_TABULAR,
-            0.0,
-        );
-
-        // --- 3. INLINE QUICK MEMO BAR ---
-        let mut actions_y = grid_y + card_h + theme_tokens::SPACE_MD;
-        if self.memo_open {
-            let memo_r = Rect::new(left + pad, actions_y, w - pad * 2.0, theme_tokens::BTN_CTA);
-            let focused = self.active_input == ActiveInput::QuickMemo;
-            if focused {
-                gfx.draw_rounded_rect(memo_r, theme_tokens::RADIUS_MD, al(card_bg), al(with_alpha(accent, 0.78)), 1.2);
-            } else {
-                gfx.draw_elevated_card(memo_r, theme_tokens::RADIUS_MD, al(card_bg), al(top_hl));
-            }
-            gfx.draw_icon(Icon::Memo, memo_r.x + 18.0, memo_r.y + 18.0, 12.5, al(COL_SECONDARY));
-
-            let show_memo = if self.memo_input.is_empty() {
-                "Capture a quick memo + Enter..."
-            } else {
-                self.memo_input.as_str()
-            };
-            gfx.draw_text(
-                Rect::new(memo_r.x + 34.0, memo_r.y, memo_r.w - 156.0, memo_r.h),
-                show_memo,
-                theme_tokens::TYPE_BODY,
-                400,
-                al(if self.memo_input.is_empty() { COL_MUTED } else { COL_PRIMARY }),
-                AlignH::Left,
-                AlignV::Center,
-                0,
-                0.0,
-            );
-            self.hits.push(HitZone {
-                rect: Rect::new(memo_r.x, memo_r.y, memo_r.w - 118.0, memo_r.h),
-                kind: HitKind::FocusInput(ActiveInput::QuickMemo),
-            });
-
-            if let Some(until) = self.memo_saved_until {
-                if Instant::now() < until {
-                    gfx.draw_text(
-                        Rect::new(memo_r.x + memo_r.w - 158.0, memo_r.y, 44.0, memo_r.h),
-                        "Saved",
-                        theme_tokens::TYPE_MICRO,
-                        600,
-                        al(COL_GREEN),
-                        AlignH::Right,
-                        AlignV::Center,
-                        0,
-                        0.0,
-                    );
-                }
-            }
-
-            let save_r = Rect::new(memo_r.x + memo_r.w - 110.0, memo_r.y + 5.0, 48.0, 26.0);
-            let notes_r = Rect::new(memo_r.x + memo_r.w - 56.0, memo_r.y + 5.0, 50.0, 26.0);
-            theme_tokens::draw_button(gfx, save_r, "Save", None, theme_tokens::ButtonVariant::Primary, save_r.contains(mx, my), false, accent, a);
-            self.hits.push(HitZone { rect: save_r, kind: HitKind::SaveMemo });
-            theme_tokens::draw_button(gfx, notes_r, "Notes", None, theme_tokens::ButtonVariant::Tonal, notes_r.contains(mx, my), false, accent, a);
-            self.hits.push(HitZone { rect: notes_r, kind: HitKind::OpenNotes });
-
-            actions_y += 48.0;
-        }
-
-        // --- 4. CLEAR ACTION HIERARCHY: Primary "Ask J.A.R.V.I.S." CTA + Secondary Tonal Pills + Ghost Tuck ---
-        let qa_h = theme_tokens::BTN_CTA;
-        let btn_gap = theme_tokens::SPACE_SM;
-        let tuck_w = 72.0;
-        let ask_w = 148.0;
-        let sec_avail = (w - pad * 2.0 - ask_w - tuck_w - btn_gap * 4.0).max(240.0);
-        let screen_w = sec_avail * 0.36;
-        let memo_w = sec_avail * 0.36;
-        let mute_w = sec_avail - screen_w - memo_w;
-
-        // #1 Solid Primary CTA: Ask J.A.R.V.I.S. (Compact Notch Listening Pill — right-click for Voice Studio)
-        let ask_r = Rect::new(left + pad, actions_y, ask_w, qa_h);
-        theme_tokens::draw_button(
-            gfx,
-            ask_r,
-            if listening { "Stop Voice" } else { "Ask J.A.R.V.I.S." },
-            Some(Icon::Mic),
-            if listening { theme_tokens::ButtonVariant::Danger } else { theme_tokens::ButtonVariant::Primary },
-            ask_r.contains(mx, my),
-            false,
-            accent,
-            a,
-        );
-        self.hits.push(HitZone {
-            rect: ask_r,
-            kind: if listening { HitKind::ToggleVoiceOrb } else { HitKind::StartCompactAsk },
-        });
-
-        // Secondary Tonal Actions: Ask Screen · Quick Memo · Mute
-        let scr_r = Rect::new(ask_r.x + ask_w + btn_gap, actions_y, screen_w, qa_h);
-        theme_tokens::draw_button(
-            gfx,
-            scr_r,
-            "Ask Screen",
-            Some(Icon::Monitor),
-            theme_tokens::ButtonVariant::Tonal,
-            scr_r.contains(mx, my),
-            false,
-            accent,
-            a,
-        );
-        self.hits.push(HitZone { rect: scr_r, kind: HitKind::AskScreen });
-
-        let qm_r = Rect::new(scr_r.x + screen_w + btn_gap, actions_y, memo_w, qa_h);
-        theme_tokens::draw_button(
-            gfx,
-            qm_r,
-            "Quick Memo",
-            Some(Icon::Memo),
-            if self.memo_open { theme_tokens::ButtonVariant::Secondary } else { theme_tokens::ButtonVariant::Tonal },
-            qm_r.contains(mx, my),
-            false,
-            accent,
-            a,
-        );
-        self.hits.push(HitZone { rect: qm_r, kind: HitKind::ToggleMemo });
-
-        let mt_r = Rect::new(qm_r.x + memo_w + btn_gap, actions_y, mute_w, qa_h);
-        theme_tokens::draw_button(
-            gfx,
-            mt_r,
-            if hw.mic_muted { "Unmute" } else { "Mute" },
-            Some(if hw.mic_muted { Icon::MicOff } else { Icon::Mic }),
-            if hw.mic_muted { theme_tokens::ButtonVariant::Danger } else { theme_tokens::ButtonVariant::Tonal },
-            mt_r.contains(mx, my),
-            false,
-            accent,
-            a,
-        );
-        self.hits.push(HitZone { rect: mt_r, kind: HitKind::ToggleMuteVoice });
-
-        // Quiet Ghost Tuck button on the far right
-        let min_r = Rect::new(right - pad - tuck_w, actions_y, tuck_w, qa_h);
-        theme_tokens::draw_button(
-            gfx,
-            min_r,
-            "Tuck",
-            Some(Icon::Minimize),
-            theme_tokens::ButtonVariant::Ghost,
-            min_r.contains(mx, my),
-            false,
-            accent,
-            a,
-        );
-        self.hits.push(HitZone { rect: min_r, kind: HitKind::Minimize });
-
-        // Apple Control Center Audio Output Switcher Popover (drawn on top of HUD cards when open!)
-        if self.audio_popover_open {
-            let count = self.audio_outputs.len().clamp(1, 5);
-            let pop_h = 28.0 + count as f32 * 26.0;
-            let pop_w = 236.0;
-            let pop_r = Rect::new(right_card.x + 10.0, right_card.y + card_h - 38.0 - pop_h, pop_w, pop_h);
-            gfx.draw_rounded_rect(pop_r, 14.0, al(rgba(16, 16, 20, 250)), al(rim), 1.0);
-            gfx.draw_text(
-                Rect::new(pop_r.x + 10.0, pop_r.y + 6.0, pop_w - 20.0, 14.0),
-                "OUTPUT DEVICE",
-                9.5,
-                600,
-                al(COL_MUTED),
-                AlignH::Left,
-                AlignV::Center,
-                0,
-                0.06,
-            );
-            let devs = self.audio_outputs.clone();
-            if devs.is_empty() {
-                gfx.draw_text(
-                    Rect::new(pop_r.x + 10.0, pop_r.y + 24.0, pop_w - 20.0, 22.0),
-                    "No audio devices found",
-                    11.0,
-                    400,
-                    al(COL_MUTED),
-                    AlignH::Left,
-                    AlignV::Center,
-                    0,
-                    0.0,
-                );
-            } else {
-                for (i, d) in devs.iter().take(5).enumerate() {
-                    let dr = Rect::new(pop_r.x + 6.0, pop_r.y + 24.0 + i as f32 * 26.0, pop_w - 12.0, 23.0);
-                    let hv = dr.contains(mx, my);
-                    let bg = if d.is_default {
-                        with_alpha(accent, 0.22)
-                    } else if hv {
-                        rgba(255, 255, 255, 24)
-                    } else {
-                        0
-                    };
-                    if bg != 0 {
-                        gfx.draw_rounded_rect(dr, 8.0, al(bg), 0, 0.0);
-                    }
-                    if d.is_default {
-                        gfx.draw_icon(Icon::Check, dr.x + 12.0, dr.y + 11.5, 10.0, al(accent));
-                    }
-                    gfx.draw_text(
-                        Rect::new(dr.x + 22.0, dr.y, dr.w - 28.0, dr.h),
-                        &d.name,
-                        11.0,
-                        500,
-                        al(if d.is_default { accent } else if hv { COL_PRIMARY } else { COL_SECONDARY }),
-                        AlignH::Left,
-                        AlignV::Center,
-                        0,
-                        0.0,
-                    );
-                    self.hits.push(HitZone { rect: dr, kind: HitKind::SelectAudioOutput(d.id.clone()) });
-                }
-            }
-        }
     }
 
     // ==================== INTERACTIVE OVERLAY: AI DROPZONE (564 x 246) ====================
@@ -4874,24 +5518,30 @@ impl NotchUi {
         let drop_loading = self.ai_busy && !self.drop_files.is_empty();
 
         if self.qr_card.active && self.qr_card.dim > 0 {
-            gfx.draw_elevated_card(drop_r, inner_r, al(card_bg), al(top_hl));
+            let qt = self.qr_card_anim.value.clamp(0.0, 1.0).max(0.05);
+            let qa = a * qt;
+            let qal = move |c: u32| with_alpha(c, qa);
+            let qscale = 0.95 + 0.05 * qt;
+            gfx.push_transform(0.0, (1.0 - qt) * 4.0, qscale, qscale, drop_r.x + drop_r.w * 0.5, drop_r.y + drop_r.h * 0.5);
+            gfx.draw_elevated_card(drop_r, inner_r, qal(card_bg), qal(top_hl));
             let qsz = (drop_r.h - 20.0).clamp(88.0, 128.0);
             let qx = drop_r.x + 18.0;
             let qy = drop_r.y + (drop_r.h - qsz) * 0.5;
-            gfx.draw_qr_matrix(qx, qy, qsz, &self.qr_card.modules, self.qr_card.dim, a);
+            gfx.draw_qr_matrix(qx, qy, qsz, &self.qr_card.modules, self.qr_card.dim, qa);
 
             let tx = qx + qsz + 18.0;
             let tw = drop_r.x + drop_r.w - 16.0 - tx;
-            gfx.draw_text(Rect::new(tx, qy + 6.0, tw, 20.0), &self.qr_card.label, theme_tokens::TYPE_SUBHEAD, 600, al(COL_PRIMARY), AlignH::Left, AlignV::Center, FL_DISPLAY, -0.02);
-            gfx.draw_text(Rect::new(tx, qy + 28.0, tw, 16.0), &self.qr_card.sub, theme_tokens::TYPE_CAPTION, 400, al(COL_SECONDARY), AlignH::Left, AlignV::Center, 0, 0.0);
-            gfx.draw_text(Rect::new(tx, qy + 48.0, tw, 16.0), &self.qr_card.url, theme_tokens::TYPE_MICRO, 500, al(accent), AlignH::Left, AlignV::Center, FL_DISPLAY, 0.0);
+            gfx.draw_text(Rect::new(tx, qy + 6.0, tw, 20.0), &self.qr_card.label, theme_tokens::TYPE_SUBHEAD, 600, qal(COL_PRIMARY), AlignH::Left, AlignV::Center, FL_DISPLAY, -0.02);
+            gfx.draw_text(Rect::new(tx, qy + 28.0, tw, 16.0), &self.qr_card.sub, theme_tokens::TYPE_CAPTION, 400, qal(COL_SECONDARY), AlignH::Left, AlignV::Center, 0, 0.0);
+            gfx.draw_text(Rect::new(tx, qy + 48.0, tw, 16.0), &self.qr_card.url, theme_tokens::TYPE_MICRO, 500, qal(accent), AlignH::Left, AlignV::Center, FL_DISPLAY, 0.0);
 
             let cp = Rect::new(tx, qy + qsz - theme_tokens::BTN_SM, 86.0, theme_tokens::BTN_SM);
             let dn = Rect::new(tx + 94.0, qy + qsz - theme_tokens::BTN_SM, 66.0, theme_tokens::BTN_SM);
-            theme_tokens::draw_button(gfx, cp, "Copy URL", None, theme_tokens::ButtonVariant::Primary, cp.contains(mx, my), false, accent, a);
+            theme_tokens::draw_button(gfx, cp, "Copy URL", None, theme_tokens::ButtonVariant::Primary, cp.contains(mx, my), false, accent, qa);
             self.hits.push(HitZone { rect: cp, kind: HitKind::CopyQrUrl });
-            theme_tokens::draw_button(gfx, dn, "Done", None, theme_tokens::ButtonVariant::Tonal, dn.contains(mx, my), false, accent, a);
+            theme_tokens::draw_button(gfx, dn, "Done", None, theme_tokens::ButtonVariant::Tonal, dn.contains(mx, my), false, accent, qa);
             self.hits.push(HitZone { rect: dn, kind: HitKind::CloseQrCard });
+            gfx.pop_transform();
         } else if drop_loading {
             let sub = if self.drop_status.is_empty() { "Analyzing dropped files with J.A.R.V.I.S..." } else { self.drop_status.as_str() };
             theme_tokens::draw_state_panel(
@@ -5341,17 +5991,17 @@ impl NotchUi {
         self.hits.push(HitZone { rect: r, kind: HitKind::SwitchMode(PanelMode::Compact) });
     }
 
-    pub(crate) fn draw_ios_switch(&self, gfx: &mut GpuRenderer, x: f32, y: f32, on: bool, a: f32) {
+    pub(crate) fn draw_ios_switch(&mut self, gfx: &mut GpuRenderer, id: u32, x: f32, y: f32, on: bool, a: f32) {
+        let t = self.switch_anims.value(id, on, self.last_anim_on);
         let al = move |c: u32| with_alpha(c, a);
         let track = Rect::new(x, y, 28.0, 16.0);
-        gfx.draw_rounded_rect(
-            track,
-            8.0,
-            al(if on { COL_GREEN } else { rgba(255, 255, 255, 46) }),
-            0,
-            0.0,
-        );
-        let knob_cx = if on { x + 20.0 } else { x + 8.0 };
+        // Smoothly cross-blend track from translucent slate to iOS green (COL_GREEN = 50, 215, 75, 255)
+        let r = (255.0 + (50.0 - 255.0) * t).round() as u8;
+        let g = (255.0 + (215.0 - 255.0) * t).round() as u8;
+        let b = (255.0 + (75.0 - 255.0) * t).round() as u8;
+        let alpha = (46.0 + (255.0 - 46.0) * t).round() as u8;
+        gfx.draw_rounded_rect(track, 8.0, al(rgba(r, g, b, alpha)), 0, 0.0);
+        let knob_cx = x + 8.0 + 12.0 * t;
         gfx.draw_circle(knob_cx, y + 8.0, 6.0, al(COL_PRIMARY), 0, 0.0);
     }
 

@@ -1651,13 +1651,9 @@ fn main() {
         let just_released = !lbtn && prev_lbtn;
         prev_lbtn = lbtn;
 
-        // Per-pixel Win32 click-through tracking horizontal offset cleanly!
+        // Per-pixel Win32 click-through tracking horizontal offset + trailing live-activity bubbles!
         let cx = ui.center_x();
-        let inside_notch = if ui.cur_h <= 2.0 && !ui.is_expanded() {
-            false
-        } else {
-            (mx - cx).abs() <= (ui.cur_w * 0.5 + ui.cur_ear) && my >= -2.0 && my <= (ui.cur_h + 2.0)
-        };
+        let inside_notch = ui.hit_test_overlay(mx, my);
         // Only activate OLE file-drop capture if a drag started OUTSIDE the top bar (never hijack normal clicks on tabs/buttons near the notch!)
         let in_drag_zone = (mx - cx).abs() <= (ui.cur_w * 0.5 + 48.0).max(200.0)
             && my >= -4.0
