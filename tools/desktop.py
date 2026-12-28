@@ -689,12 +689,12 @@ def _ui_tree_sync(
         return "No active window found to inspect."
 
     limit = max(5, min(int(max_elements or 45), 80))
-    q_filter = (query or "").strip().lower().replace("'", "''")
+    q_filter = (query or "").strip().lower()
 
     ps_script = f"""
 $ErrorActionPreference = 'SilentlyContinue'
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
-$root = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]{hwnd})
+$root = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]{int(hwnd)})
 if ($root -eq $null) {{ Write-Output 'ERR:NO_ROOT'; exit 0 }}
 $cond = New-Object System.Windows.Automation.OrCondition @(
     (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button)),
@@ -708,7 +708,7 @@ $cond = New-Object System.Windows.Automation.OrCondition @(
     (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::ListItem))
 )
 $found = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond)
-$q = '{q_filter}'
+$q = ($env:JARVIS_UIA_QUERY + '').Trim().ToLower()
 $out = New-Object System.Collections.Generic.List[string]
 foreach ($el in $found) {{
     if ($out.Count -ge {limit}) {{ break }}
@@ -730,11 +730,14 @@ $out -join "`n"
 """
     try:
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        child_env = os.environ.copy()
+        child_env["JARVIS_UIA_QUERY"] = q_filter
         proc = subprocess.run(
             ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", ps_script],
             capture_output=True,
             text=True,
             timeout=5.0,
+            env=child_env,
             creationflags=creationflags,
         )
         raw = (proc.stdout or "").strip()

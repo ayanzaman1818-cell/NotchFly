@@ -574,20 +574,6 @@ fn get_clipboard_text() -> Option<String> {
     }
 }
 
-fn days_in_month(year: i32, month: i32) -> i32 {
-    match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        _ => {
-            if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 {
-                29
-            } else {
-                28
-            }
-        }
-    }
-}
-
 fn local_clock_strings(use_24h: bool) -> (String, String, String) {
     unsafe {
         let mut st = zeroed();
@@ -631,7 +617,32 @@ fn local_clock_strings(use_24h: bool) -> (String, String, String) {
 }
 
 fn open_url(url: &str) {
-    let wide: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.contains(['\r', '\n', '\0']) {
+        return;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    let is_web = low.starts_with("https://") || low.starts_with("http://");
+    if !is_web {
+        // Only allow opening existing non-executable local files (never ms-msdt:, .exe, .bat, .ps1, .lnk, etc.)
+        let p = std::path::Path::new(trimmed);
+        if !p.is_file() {
+            return;
+        }
+        let ext = p
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        const BLOCKED_EXTS: &[&str] = &[
+            "exe", "bat", "cmd", "ps1", "vbs", "vbe", "js", "jse", "msi", "msp",
+            "scr", "com", "hta", "lnk", "reg", "pif", "cpl", "wsf", "wsh", "jar",
+        ];
+        if BLOCKED_EXTS.contains(&ext.as_str()) {
+            return;
+        }
+    }
+    let wide: Vec<u16> = trimmed.encode_utf16().chain(std::iter::once(0)).collect();
     let op: Vec<u16> = "open".encode_utf16().chain(std::iter::once(0)).collect();
     unsafe {
         ShellExecuteW(null_mut(), op.as_ptr(), wide.as_ptr(), null_mut(), null_mut(), SW_SHOWNORMAL);

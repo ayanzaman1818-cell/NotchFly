@@ -253,14 +253,22 @@ pub fn validate_and_build(id: &str, payload: ActivityPayload, now: Instant) -> R
         })
         .collect();
 
-    // Only allow localhost webhook callbacks (prevents SSRF from untrusted activity payloads!)
+    // Only allow clean localhost webhook callbacks (prevents SSRF, CRLF header injection, and Agent Bridge pivot!)
     let callback_url = payload.callback_url.and_then(|u| {
         let trimmed = u.trim().to_string();
-        if trimmed.starts_with("http://127.0.0.1:") || trimmed.starts_with("http://localhost:") {
-            Some(trimmed)
-        } else {
-            None
+        let rest = trimmed
+            .strip_prefix("http://127.0.0.1:")
+            .or_else(|| trimmed.strip_prefix("http://localhost:"))?;
+        if trimmed.contains(['\r', '\n', ' ', '\t', '@']) {
+            return None;
         }
+        let port_str = rest.split('/').next().unwrap_or("");
+        let port = port_str.parse::<u16>().ok()?;
+        // Never allow callbacks to pivot into the JARVIS Agent Bridge (18765) or self-loop (18766)
+        if port == 0 || port == 18765 || port == ACTIVITIES_PORT {
+            return None;
+        }
+        Some(trimmed)
     });
 
     Ok(PluginActivity {
@@ -519,6 +527,9 @@ impl LiveActivitiesServer {
 }
 
 fn fire_localhost_webhook(url: &str, activity_id: &str, action_id: &str) {
+    if url.contains(['\r', '\n', ' ', '\t', '@']) {
+        return;
+    }
     let stripped = url
         .strip_prefix("http://127.0.0.1:")
         .or_else(|| url.strip_prefix("http://localhost:"));
@@ -528,6 +539,9 @@ fn fire_localhost_webhook(url: &str, activity_id: &str, action_id: &str) {
         None => (rest, "/"),
     };
     let Ok(port) = port_str.parse::<u16>() else { return };
+    if port == 0 || port == 18765 || port == ACTIVITIES_PORT {
+        return;
+    }
     let Ok(addr) = format!("127.0.0.1:{port}").parse::<SocketAddr>() else { return };
     let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(600)) else { return };
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));

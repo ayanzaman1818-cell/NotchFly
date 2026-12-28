@@ -1374,16 +1374,18 @@ async def pc_speak_aloud(ctx: ToolContext, text: str) -> str:
     if os.name != "nt":
         return "PC speaker playback is only supported on Windows."
 
-    safe_speech = clean.replace("'", " ").replace('"', " ")
     ps = (
         "Add-Type -AssemblyName System.Speech; "
         "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
-        f"$s.Speak('{safe_speech}')"
+        "$s.Speak($env:JARVIS_SPEECH_TEXT)"
     )
+    child_env = os.environ.copy()
+    child_env["JARVIS_SPEECH_TEXT"] = clean
     await asyncio.to_thread(
         subprocess.run,
-        ["powershell", "-NoProfile", "-Command", ps],
+        ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
         capture_output=True,
         timeout=25,
+        env=child_env,
     )
     return f"🔊 Spoke aloud on PC speakers: '{clean[:100]}'"
