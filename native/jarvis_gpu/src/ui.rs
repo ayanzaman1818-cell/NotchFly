@@ -95,8 +95,8 @@ pub(crate) enum CompactVisual {
     Tucked,
     PassiveBar,
     Ambient,
-    ActiveCall { has_timer: bool },
-    Timer { has_music: bool },
+    ActiveCall,
+    Timer,
     Music,
     Voice,
     Thinking,
@@ -456,7 +456,6 @@ pub struct NotchUi {
     pub(crate) active_live_slots: [Option<LiveActivitySlot>; 3],
     pub(crate) active_live_count: usize,
     pub(crate) pinned_live_slot: Option<LiveActivitySlot>,
-    pub(crate) secondary_bubble_rects: [Option<Rect>; 2],
     pub(crate) secondary_bubble_spr: Spring,
     pub(crate) music_hover_anim: Spring,
     pub(crate) call_hover_anim: Spring,
@@ -625,7 +624,6 @@ impl NotchUi {
             active_live_slots: [None; 3],
             active_live_count: 0,
             pinned_live_slot: None,
-            secondary_bubble_rects: [None; 2],
             secondary_bubble_spr: Spring::new(0.0, 18.0),
             music_hover_anim: Spring::new(0.0, 16.0),
             call_hover_anim: Spring::new(0.0, 18.0),
@@ -991,20 +989,9 @@ impl NotchUi {
             return false;
         }
         let cx = self.center_x();
-        let in_main = (mx - cx).abs() <= (self.cur_w * 0.5 + self.cur_ear)
+        (mx - cx).abs() <= (self.cur_w * 0.5 + self.cur_ear)
             && my >= -2.0
-            && my <= (self.cur_h + 2.0);
-        if in_main {
-            return true;
-        }
-        if self.mode == PanelMode::Compact && self.secondary_bubble_spr.value > 0.15 {
-            for r in self.secondary_bubble_rects.iter().flatten() {
-                if mx >= r.x - 2.0 && mx <= r.x + r.w + 2.0 && my >= r.y - 2.0 && my <= r.y + r.h + 2.0 {
-                    return true;
-                }
-            }
-        }
-        false
+            && my <= (self.cur_h + 2.0)
     }
 
     pub fn on_scroll(&mut self, delta: i32, mx: f32, my: f32) {
@@ -1833,12 +1820,7 @@ impl NotchUi {
         } else {
             self.cur_h.max(10.0) + 8.0
         };
-        let in_secondary_bubble = self.mode == PanelMode::Compact
-            && self.secondary_bubble_spr.value > 0.15
-            && self.secondary_bubble_rects.iter().flatten().any(|r| {
-                mx >= r.x - 8.0 && mx <= r.x + r.w + 8.0 && my >= -2.0 && my <= r.y + r.h + 10.0
-            });
-        let top_hover = (((mx - cx).abs() <= (self.cur_w * 0.5 + 24.0).max(118.0)) || in_secondary_bubble)
+        let top_hover = (mx - cx).abs() <= (self.cur_w * 0.5 + 24.0).max(118.0)
             && my >= -2.0
             && my <= hover_y_limit;
 
@@ -1943,7 +1925,7 @@ impl NotchUi {
             && self.active_live_count >= 2
             && matches!(
                 compact_visual,
-                CompactVisual::ActiveCall { .. } | CompactVisual::Timer { .. } | CompactVisual::Music
+                CompactVisual::ActiveCall | CompactVisual::Timer | CompactVisual::Music
             );
         let bubble_target = if show_secondary_bubbles { 1.0 } else { 0.0 };
         if anim_on {
@@ -1998,20 +1980,31 @@ impl NotchUi {
                     let h = if self.hovering_pill { pill_h + 4.0 } else { pill_h.max(30.0) };
                     (w * scale_w, h)
                 }
-                CompactVisual::ActiveCall { .. } => {
-                    let (bw, bh) = if self.hovering_pill { (210.0, pill_h + 4.0) } else { (182.0, pill_h.max(30.0)) };
-                    (bw * scale_w, bh)
+                CompactVisual::ActiveCall => {
+                    let call_dur_len = self.call_duration_text().len();
+                    let sec_w = self.inline_secondary_width(LiveActivitySlot::Call, &timer_fmt, call_dur_len);
+                    let extra_hr = if call_dur_len > 5 { 14.0 } else { 0.0 };
+                    let (bw, bh) = if self.hovering_pill { (210.0 + extra_hr, pill_h + 4.0) } else { (182.0 + extra_hr, pill_h.max(30.0)) };
+                    ((bw * scale_w).max(162.0 + extra_hr) + sec_w, bh)
                 }
-                CompactVisual::Timer { has_music } => {
+                CompactVisual::Timer => {
+                    let call_dur_len = self.call_duration_text().len();
+                    let sec_w = self.inline_secondary_width(LiveActivitySlot::Timer, &timer_fmt, call_dur_len);
                     let extra_hr = if timer_fmt.len() > 5 { 18.0 } else { 0.0 };
-                    let extra_m = if has_music { 22.0 } else { 0.0 };
-                    let bw = (if self.hovering_pill { 208.0 } else { 196.0 }) + extra_hr + extra_m;
                     let bh = if self.hovering_pill { pill_h + 4.0 } else { pill_h.max(30.0) };
-                    (bw * scale_w, bh)
+                    if sec_w > 0.0 {
+                        let base = if self.hovering_pill { 92.0 } else { 86.0 };
+                        (((base + extra_hr) * scale_w).max(80.0 + extra_hr) + sec_w, bh)
+                    } else {
+                        let base = if self.hovering_pill { 208.0 } else { 196.0 };
+                        ((base + extra_hr) * scale_w, bh)
+                    }
                 }
                 CompactVisual::Music => {
+                    let call_dur_len = self.call_duration_text().len();
+                    let sec_w = self.inline_secondary_width(LiveActivitySlot::Music, &timer_fmt, call_dur_len);
                     let (bw, bh) = if self.hovering_pill { (284.0, pill_h + 4.0) } else { (256.0, pill_h.max(30.0)) };
-                    (bw * scale_w, bh)
+                    ((bw * scale_w).max(206.0) + sec_w, bh)
                 }
                 CompactVisual::Voice => {
                     // Consistent 252 x pill_h pill matching music notch
@@ -2203,12 +2196,22 @@ impl NotchUi {
 
         // Smooth secondary micro-animation springs (pill hover crossfades, drawers, popovers, gliding tab pills, inertial scroll, switches)
         self.last_anim_on = anim_on;
-        let mh_target = if self.hovering_pill && compact_visual == CompactVisual::Music {
+        let call_dur_len_now = self.call_duration_text().len();
+        let active_sec_w = match compact_visual {
+            CompactVisual::ActiveCall => self.inline_secondary_width(LiveActivitySlot::Call, &timer_fmt, call_dur_len_now),
+            CompactVisual::Timer => self.inline_secondary_width(LiveActivitySlot::Timer, &timer_fmt, call_dur_len_now),
+            CompactVisual::Music => self.inline_secondary_width(LiveActivitySlot::Music, &timer_fmt, call_dur_len_now),
+            _ => 0.0,
+        };
+        let pill_left_now = cx - self.cur_w * 0.5;
+        let primary_right_now = cx + self.cur_w * 0.5 - active_sec_w;
+        let in_primary_seg = self.hovering_pill && mx >= (pill_left_now - 4.0) && mx < primary_right_now;
+        let mh_target = if in_primary_seg && compact_visual == CompactVisual::Music {
             1.0
         } else {
             0.0
         };
-        let ch_target = if self.hovering_pill && matches!(compact_visual, CompactVisual::ActiveCall { .. }) {
+        let ch_target = if in_primary_seg && compact_visual == CompactVisual::ActiveCall {
             1.0
         } else {
             0.0
@@ -2267,7 +2270,8 @@ impl NotchUi {
         self.chat_scroll = self.chat_scroll_spr.value;
 
         // 11. Handle clicks & right-clicks against previous frame's hit zones
-        let suppress_hover = self.morph.is_animating()
+        let suppress_hover = self.mode == PanelMode::Compact
+            || self.morph.is_animating()
             || self.settings_tab_tr.is_animating()
             || self.voice_tab_tr.is_animating()
             || self.tools_tab_tr.is_animating()
@@ -2572,21 +2576,6 @@ impl NotchUi {
             }
 
             gfx.pop_clip();
-
-            // Detached Dynamic Island trailing side bubble(s) when 2+ of (Call, Timer, Music) are live
-            self.draw_secondary_activity_bubbles(
-                gfx,
-                compact_visual,
-                hw,
-                &timer_fmt,
-                timer_frac,
-                t_sec,
-                mx,
-                my,
-                content_alpha,
-            );
-        } else {
-            self.secondary_bubble_rects = [None; 2];
         }
 
         gfx.end_frame(true);
@@ -2774,12 +2763,8 @@ impl NotchUi {
             .or_else(|| self.active_live_slots[0]);
         if let Some(slot) = primary_slot {
             return match slot {
-                LiveActivitySlot::Call => CompactVisual::ActiveCall {
-                    has_timer: false,
-                },
-                LiveActivitySlot::Timer => CompactVisual::Timer {
-                    has_music: false,
-                },
+                LiveActivitySlot::Call => CompactVisual::ActiveCall,
+                LiveActivitySlot::Timer => CompactVisual::Timer,
                 LiveActivitySlot::Music => CompactVisual::Music,
             };
         }
@@ -3551,17 +3536,15 @@ impl NotchUi {
                     );
                 }
             }
-            // Single-Focus Active Call Pill (+ quiet green timer indicator dot if focus timer also runs)
-            CompactVisual::ActiveCall { has_timer } => {
-                let dur_sec = self
-                    .call_started_at
-                    .map(|s| s.elapsed().as_secs_f32())
-                    .unwrap_or(0.0);
-                let dur_txt = fmt_mmss(dur_sec);
+            // Unified Multi-Activity Active Call Pill (inline secondary Timer/Music inside the same notch)
+            CompactVisual::ActiveCall => {
+                let dur_txt = self.call_duration_text();
+                let sec_w = self.inline_secondary_width(LiveActivitySlot::Call, timer_fmt, dur_txt.len());
+                let primary_right = right - sec_w;
 
                 gfx.draw_icon(Icon::Phone, left + 16.0, cy, 11.5, al(COL_GREEN));
                 gfx.draw_text(
-                    Rect::new(left + 27.0, 0.0, 48.0, h),
+                    Rect::new(left + 27.0, 0.0, 64.0, h),
                     &dur_txt,
                     theme_tokens::TYPE_BODY,
                     600,
@@ -3572,7 +3555,7 @@ impl NotchUi {
                     -0.02,
                 );
 
-                let bars_r = right - 12.0;
+                let bars_r = primary_right - 12.0;
                 gfx.draw_waveform(
                     Rect::new(bars_r - 36.0, cy - 6.5, 16.0, 13.0),
                     &self.call_bars[0..3],
@@ -3621,13 +3604,28 @@ impl NotchUi {
                     if ch_t > 0.35 {
                         self.hits.push(HitZone { rect: mb, kind: HitKind::ToggleMuteVoice });
                     }
-                } else if has_timer {
-                    // Quiet secondary indicator dot for active background focus timer
-                    gfx.draw_circle(bars_r - 45.0, cy, 3.0, al(COL_GREEN), 0, 0.0);
+                }
+                if sec_w > 0.0 {
+                    self.draw_inline_secondary_activities(
+                        gfx,
+                        LiveActivitySlot::Call,
+                        primary_right,
+                        h,
+                        cy,
+                        a,
+                        hw,
+                        timer_fmt,
+                        timer_frac,
+                        mx,
+                        my,
+                    );
                 }
             }
-            // Single-Focus Timer Pill (+ quiet music badge when music plays in background)
-            CompactVisual::Timer { has_music } => {
+            // Unified Multi-Activity Timer Pill (inline secondary Call/Music inside the same notch)
+            CompactVisual::Timer => {
+                let call_dur_len = self.call_duration_text().len();
+                let sec_w = self.inline_secondary_width(LiveActivitySlot::Timer, timer_fmt, call_dur_len);
+                let primary_right = right - sec_w;
                 gfx.draw_ring(
                     left + 17.0,
                     cy,
@@ -3638,7 +3636,7 @@ impl NotchUi {
                     al(COL_GREEN),
                 );
                 gfx.draw_text(
-                    Rect::new(left + 30.0, 0.0, 74.0, h),
+                    Rect::new(left + 30.0, 0.0, (primary_right - left - 36.0).max(46.0), h),
                     timer_fmt,
                     13.0,
                     700,
@@ -3648,33 +3646,41 @@ impl NotchUi {
                     FL_DISPLAY | FL_TABULAR,
                     -0.02,
                 );
-                if has_music {
-                    // Subtle secondary background-music badge beside clock
-                    let mc1 = if self.has_alb_palette { self.alb_c1 } else { accent };
-                    let mc2 = if self.has_alb_palette { self.alb_c2 } else { COL_CYAN };
-                    gfx.draw_waveform(
-                        Rect::new(right - 74.0, cy - 5.5, 16.0, 11.0),
-                        &self.vis_bars[0..3],
-                        al(mc1),
-                        al(mc2),
+                if sec_w > 0.0 {
+                    self.draw_inline_secondary_activities(
+                        gfx,
+                        LiveActivitySlot::Timer,
+                        primary_right,
+                        h,
+                        cy,
+                        a,
+                        hw,
+                        timer_fmt,
+                        timer_frac,
+                        mx,
+                        my,
+                    );
+                } else {
+                    gfx.draw_text(
+                        Rect::new(right - 56.0, 0.0, 44.0, h),
+                        &hw.time_short,
+                        theme_tokens::TYPE_CAPTION,
+                        500,
+                        al(COL_SECONDARY),
+                        AlignH::Right,
+                        AlignV::Center,
+                        FL_DISPLAY | FL_TABULAR,
+                        -0.02,
                     );
                 }
-                gfx.draw_text(
-                    Rect::new(right - 56.0, 0.0, 44.0, h),
-                    &hw.time_short,
-                    theme_tokens::TYPE_CAPTION,
-                    500,
-                    al(COL_SECONDARY),
-                    AlignH::Right,
-                    AlignV::Center,
-                    FL_DISPLAY | FL_TABULAR,
-                    -0.02,
-                );
             }
-            // Single-Focus Music Pill (Album Art + Track / Hover Controls + Seek Bar + 6-Bar FFT)
+            // Unified Multi-Activity Music Pill (Album Art + Track / Hover Controls + Seek Bar + 6-Bar FFT + inline Timer/Call)
             CompactVisual::Music => {
+                let call_dur_len = self.call_duration_text().len();
+                let sec_w = self.inline_secondary_width(LiveActivitySlot::Music, timer_fmt, call_dur_len);
+                let primary_right = right - sec_w;
                 let mx_left = left + 12.0;
-                let seg_right = right - 12.0;
+                let seg_right = primary_right - 12.0;
                 let mw = (seg_right - mx_left).max(110.0);
 
                 let art_r = Rect::new(mx_left, cy - 9.0, 18.0, 18.0);
@@ -3754,6 +3760,21 @@ impl NotchUi {
                     al(c1),
                     false,
                 );
+                if sec_w > 0.0 {
+                    self.draw_inline_secondary_activities(
+                        gfx,
+                        LiveActivitySlot::Music,
+                        primary_right,
+                        h,
+                        cy,
+                        a,
+                        hw,
+                        timer_fmt,
+                        timer_frac,
+                        mx,
+                        my,
+                    );
+                }
             }
             // Hands-free / Voice Listening pill (subtle Blue rim glow + pulsing mic icon + compact wave)
             CompactVisual::Voice => {
@@ -4243,130 +4264,184 @@ impl NotchUi {
         }
     }
 
-    /// Detached Dynamic Island trailing side bubble(s) when 2 or 3 of (Call, Timer, Music) are live.
-    /// Clicking any bubble swaps that activity into the primary pill; scrolling cycles all active slots.
+    fn call_duration_text(&self) -> String {
+        let dur_sec = self
+            .call_started_at
+            .map(|s| s.elapsed().as_secs_f32())
+            .unwrap_or(0.0);
+        fmt_mmss(dur_sec)
+    }
+
+    /// Returns the 0..=2 secondary live activities currently active alongside `primary`.
+    pub(crate) fn secondary_live_slots(&self, primary: LiveActivitySlot) -> ([Option<LiveActivitySlot>; 2], usize) {
+        let mut out = [None; 2];
+        let mut n = 0usize;
+        for slot in self.active_live_slots[..self.active_live_count].iter().flatten() {
+            if *slot != primary && n < 2 {
+                out[n] = Some(*slot);
+                n += 1;
+            }
+        }
+        (out, n)
+    }
+
+    pub(crate) fn inline_slot_width(slot: LiveActivitySlot, timer_fmt: &str, call_dur_len: usize) -> f32 {
+        match slot {
+            LiveActivitySlot::Timer => {
+                if timer_fmt.len() > 5 {
+                    78.0
+                } else {
+                    64.0
+                }
+            }
+            LiveActivitySlot::Call => {
+                if call_dur_len > 5 {
+                    76.0
+                } else {
+                    62.0
+                }
+            }
+            LiveActivitySlot::Music => 50.0,
+        }
+    }
+
+    /// Extra horizontal width inside the single continuous notch for inline secondary live activities
+    /// (never scaled by `pill_width_scale`, with generous 12px right-corner clearance).
+    pub(crate) fn inline_secondary_width(&self, primary: LiveActivitySlot, timer_fmt: &str, call_dur_len: usize) -> f32 {
+        let (sec, n) = self.secondary_live_slots(primary);
+        if n == 0 {
+            return 0.0;
+        }
+        let mut total = 0.0f32;
+        for slot in sec[..n].iter().flatten() {
+            total += Self::inline_slot_width(*slot, timer_fmt, call_dur_len);
+        }
+        total + 12.0
+    }
+
+    /// Renders secondary live activities (Timer, Call, Music) cleanly INSIDE the right side of the
+    /// same continuous notch, separated by crisp vertical hairlines. Clicking any segment swaps it
+    /// into the primary slot.
     #[allow(clippy::too_many_arguments)]
-    fn draw_secondary_activity_bubbles(
+    fn draw_inline_secondary_activities(
         &mut self,
         gfx: &mut GpuRenderer,
-        compact_visual: CompactVisual,
+        primary: LiveActivitySlot,
+        start_x: f32,
+        h: f32,
+        cy: f32,
+        a: f32,
         hw: &HardwareSnapshot,
-        _timer_fmt: &str,
+        timer_fmt: &str,
         timer_frac: f32,
-        t_sec: f32,
         mx: f32,
         my: f32,
-        content_alpha: f32,
     ) {
-        self.secondary_bubble_rects = [None; 2];
+        let (sec, n) = self.secondary_live_slots(primary);
+        if n == 0 {
+            return;
+        }
         let p = self.secondary_bubble_spr.value.clamp(0.0, 1.0);
-        if p <= 0.02 || self.mode != PanelMode::Compact || self.active_live_count < 2 {
+        let alpha = (a * p).clamp(0.0, 1.0);
+        if alpha <= 0.02 {
             return;
         }
-        let primary = match compact_visual {
-            CompactVisual::ActiveCall { .. } => LiveActivitySlot::Call,
-            CompactVisual::Timer { .. } => LiveActivitySlot::Timer,
-            CompactVisual::Music => LiveActivitySlot::Music,
-            _ => return,
-        };
+        let al = move |c: u32| with_alpha(c, alpha);
+        let accent = self.prefs.customization.accent_col();
+        let call_dur_txt = self.call_duration_text();
+        let call_dur_len = call_dur_txt.len();
 
-        let mut secondary = [None; 2];
-        let mut sec_n = 0usize;
-        for slot in self.active_live_slots[..self.active_live_count].iter().flatten() {
-            if *slot != primary && sec_n < 2 {
-                secondary[sec_n] = Some(*slot);
-                sec_n += 1;
+        let mut x = start_x;
+        for slot in sec[..n].iter().flatten() {
+            let sw = Self::inline_slot_width(*slot, timer_fmt, call_dur_len);
+            // Crisp vertical hairline divider separating live activities inside the unified notch
+            gfx.draw_rounded_rect(
+                Rect::new(x, cy - 7.0, 1.0, 14.0),
+                0.5,
+                al(rgba(255, 255, 255, 32)),
+                0,
+                0.0,
+            );
+
+            let seg_r = Rect::new(x + 4.0, 4.0, (sw - 6.0).max(24.0), (h - 8.0).max(18.0));
+            if p > 0.45 && seg_r.contains(mx, my) {
+                gfx.draw_rounded_rect(
+                    seg_r,
+                    (seg_r.h * 0.5).min(11.0),
+                    al(rgba(255, 255, 255, 24)),
+                    al(rgba(255, 255, 255, 28)),
+                    0.75,
+                );
             }
-        }
-        if sec_n == 0 {
-            return;
-        }
-
-        let d = (self.cur_h - 2.0).clamp(26.0, 34.0);
-        let by = (self.cur_h - d).max(0.0) * 0.5;
-        let main_right = self.center_x() + self.cur_w * 0.5;
-        let alpha = (p * content_alpha).clamp(0.0, 1.0);
-        let [sr, sg, sb] = self.prefs.customization.surface_rgb;
-        let bg_a = (self.prefs.customization.glass_opacity.clamp(0.75, 1.0) * 255.0 * alpha).round() as u8;
-        let rim_a = (self.prefs.customization.border_opacity.clamp(0.06, 0.30) * 255.0 * alpha).round() as u8;
-        let [ar, ag, ab] = self.prefs.customization.accent_rgb;
-        let accent = rgba(ar, ag, ab, 255);
-
-        for (idx, slot) in secondary[..sec_n].iter().flatten().enumerate() {
-            let target_x = main_right + 7.0 + idx as f32 * (d + 6.0);
-            let start_x = main_right - d * 0.35;
-            let bx = start_x + (target_x - start_x) * p;
-            let br = Rect::new(bx, by, d, d);
-            let bcx = bx + d * 0.5;
-            let bcy = by + d * 0.5;
-            let hovered = p > 0.5 && br.contains(mx, my);
-
-            let scale = 0.72 + 0.28 * p;
-            gfx.push_transform(0.0, 0.0, scale, scale, bcx, bcy);
-
-            // Soft obsidian glass bubble matching main notch
-            let bg_col = if hovered {
-                rgba(sr.saturating_add(16), sg.saturating_add(16), sb.saturating_add(20), bg_a)
-            } else {
-                rgba(sr, sg, sb, bg_a)
-            };
-            let border_col = if hovered {
-                rgba(255, 255, 255, rim_a.saturating_add(36))
-            } else {
-                rgba(255, 255, 255, rim_a)
-            };
-            gfx.draw_rounded_rect(br, d * 0.5, bg_col, border_col, 1.0);
 
             match slot {
-                LiveActivitySlot::Call => {
-                    let pulse = 0.5 + 0.5 * (t_sec * 3.6).sin();
-                    let ring_col = if hw.mic_muted {
-                        with_alpha(COL_RED, (0.35 + 0.25 * pulse) * alpha)
-                    } else {
-                        with_alpha(COL_GREEN, (0.30 + 0.30 * pulse) * alpha)
-                    };
-                    gfx.draw_circle(bcx, bcy, d * 0.39, 0, ring_col, 1.3);
-                    gfx.draw_icon(
-                        if hw.mic_muted { Icon::MicOff } else { Icon::Phone },
-                        bcx,
-                        bcy,
-                        11.0,
-                        with_alpha(if hw.mic_muted { COL_RED } else { COL_GREEN }, alpha),
-                    );
-                }
                 LiveActivitySlot::Timer => {
                     gfx.draw_ring(
-                        bcx,
-                        bcy,
-                        d * 0.34,
-                        2.1,
+                        seg_r.x + 10.5,
+                        cy,
+                        5.4,
+                        1.9,
                         timer_frac.max(0.08),
-                        with_alpha(rgba(255, 255, 255, 48), alpha),
-                        with_alpha(COL_GREEN, alpha),
+                        al(rgba(255, 255, 255, 48)),
+                        al(COL_GREEN),
                     );
-                    gfx.draw_icon(Icon::Timer, bcx, bcy, 9.5, with_alpha(COL_GREEN, alpha));
+                    gfx.draw_text(
+                        Rect::new(seg_r.x + 20.0, 0.0, (seg_r.w - 24.0).max(28.0), h),
+                        timer_fmt,
+                        11.5,
+                        600,
+                        al(rgba(56, 224, 102, 255)),
+                        AlignH::Left,
+                        AlignV::Center,
+                        FL_DISPLAY | FL_TABULAR,
+                        -0.02,
+                    );
+                }
+                LiveActivitySlot::Call => {
+                    let col = if hw.mic_muted { COL_RED } else { COL_GREEN };
+                    gfx.draw_icon(
+                        if hw.mic_muted { Icon::MicOff } else { Icon::Phone },
+                        seg_r.x + 10.0,
+                        cy,
+                        10.0,
+                        al(col),
+                    );
+                    gfx.draw_text(
+                        Rect::new(seg_r.x + 19.0, 0.0, (seg_r.w - 23.0).max(28.0), h),
+                        &call_dur_txt,
+                        11.5,
+                        600,
+                        al(col),
+                        AlignH::Left,
+                        AlignV::Center,
+                        FL_DISPLAY | FL_TABULAR,
+                        -0.02,
+                    );
                 }
                 LiveActivitySlot::Music => {
-                    let art_sz = (d - 8.0).max(16.0);
-                    let art_r = Rect::new(bcx - art_sz * 0.5, bcy - art_sz * 0.5, art_sz, art_sz);
+                    let art_r = Rect::new(seg_r.x + 4.0, cy - 8.5, 17.0, 17.0);
                     let c1 = if self.has_alb_palette { self.alb_c1 } else { accent };
-                    if !gfx.draw_album_art(art_r, art_sz * 0.5, alpha) {
-                        gfx.draw_circle(bcx, bcy, art_sz * 0.5, with_alpha(rgba(30, 30, 38, 255), alpha), 0, 0.0);
-                        gfx.draw_icon(Icon::MusicNote, bcx, bcy, 10.0, with_alpha(c1, alpha));
+                    let c2 = if self.has_alb_palette { self.alb_c2 } else { COL_CYAN };
+                    if !gfx.draw_album_art(art_r, 4.5, alpha) {
+                        gfx.draw_rounded_rect(art_r, 4.5, al(rgba(28, 28, 34, 255)), 0, 0.0);
+                        gfx.draw_icon(Icon::MusicNote, art_r.x + 8.5, art_r.y + 8.5, 9.0, al(c1));
                     }
-                    gfx.draw_circle(bcx, bcy, d * 0.39, 0, with_alpha(c1, 0.55 * alpha), 1.2);
+                    gfx.draw_waveform(
+                        Rect::new(art_r.x + 21.0, cy - 5.5, 16.0, 11.0),
+                        &self.vis_bars[0..3],
+                        al(c1),
+                        al(c2),
+                    );
                 }
             }
 
-            gfx.pop_transform();
-
             if p > 0.45 {
-                self.secondary_bubble_rects[idx] = Some(br);
                 self.hits.push(HitZone {
-                    rect: br,
+                    rect: seg_r,
                     kind: HitKind::FocusLiveSlot(*slot),
                 });
             }
+            x += sw;
         }
     }
 
@@ -6102,5 +6177,52 @@ fn format_num(v: f64) -> String {
         format!("{}", v.round() as i64)
     } else {
         format!("{v:.2}")
+    }
+}
+
+#[cfg(test)]
+mod multi_activity_tests {
+    use super::*;
+
+    #[test]
+    fn inline_slot_widths_widen_for_hour_long_timer_and_call() {
+        assert_eq!(NotchUi::inline_slot_width(LiveActivitySlot::Timer, "14:58", 5), 64.0);
+        assert_eq!(NotchUi::inline_slot_width(LiveActivitySlot::Timer, "1:25:00", 5), 78.0);
+        assert_eq!(NotchUi::inline_slot_width(LiveActivitySlot::Call, "14:58", 5), 62.0);
+        assert_eq!(NotchUi::inline_slot_width(LiveActivitySlot::Call, "14:58", 7), 76.0);
+        assert_eq!(NotchUi::inline_slot_width(LiveActivitySlot::Music, "14:58", 5), 50.0);
+    }
+
+    #[test]
+    fn unified_notch_widths_never_overlap_primary_at_min_scale() {
+        let mut ui = NotchUi::new();
+        ui.active_live_slots = [
+            Some(LiveActivitySlot::Call),
+            Some(LiveActivitySlot::Timer),
+            Some(LiveActivitySlot::Music),
+        ];
+        ui.active_live_count = 3;
+
+        // 3 concurrent activities with >=1h Timer and >=1h Call at scale_w = 0.80
+        let scale_w = 0.80f32;
+        let sec_call = ui.inline_secondary_width(LiveActivitySlot::Call, "1:25:00", 7);
+        assert_eq!(sec_call, 78.0 + 50.0 + 12.0);
+        let call_tw = ((182.0 + 14.0) * scale_w).max(162.0 + 14.0) + sec_call;
+        assert!(call_tw - sec_call >= 176.0, "ActiveCall primary must stay >= 176px for H:MM:SS + waveforms");
+
+        let sec_timer = ui.inline_secondary_width(LiveActivitySlot::Timer, "1:25:00", 7);
+        assert_eq!(sec_timer, 76.0 + 50.0 + 12.0);
+        let timer_tw = ((86.0 + 18.0) * scale_w).max(80.0 + 18.0) + sec_timer;
+        assert!(timer_tw - sec_timer >= 98.0, "Timer primary must stay >= 98px for H:MM:SS");
+
+        let sec_music = ui.inline_secondary_width(LiveActivitySlot::Music, "1:25:00", 7);
+        assert_eq!(sec_music, 76.0 + 78.0 + 12.0);
+        let music_tw = (256.0 * scale_w).max(206.0) + sec_music;
+        assert!(music_tw - sec_music >= 206.0, "Music primary must stay >= 206px");
+
+        // Single activity has zero secondary width
+        ui.active_live_slots = [Some(LiveActivitySlot::Music), None, None];
+        ui.active_live_count = 1;
+        assert_eq!(ui.inline_secondary_width(LiveActivitySlot::Music, "14:58", 5), 0.0);
     }
 }
