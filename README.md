@@ -10,10 +10,7 @@ Pure **Rust + C++20 Direct2D/DirectComposition** — zero Electron, zero WebView
 [![Rust + C++20](https://img.shields.io/badge/Overlay-Rust%20%2B%20C%2B%2B20%20Direct2D-18181B?style=flat-square)](native/jarvis_gpu)
 [![Local LLM](https://img.shields.io/badge/AI-Local%20Qwen3--4B%20%2B%20Gemini-30D158?style=flat-square)](https://huggingface.co/AyanZaman19/jarvis-qwen3-4b-gguf)
 
-<!-- Replace this image with a 15-20s GitHub-hosted MP4 drag-and-dropped into an issue comment for auto-play! -->
-<p align="center">
-  <img src="assets/screenshots/notch-expanded-hud.png" alt="The J.A.R.V.I.S. Notch — Expanded HUD" width="780" />
-</p>
+https://github.com/user-attachments/assets/faec283e-be9a-4a2c-8d59-f3e4ed360dfa
 
 [Quick Install](#-quick-install-30-seconds) · [Why Native Rust + C++20](#-why-not-electron-or-webview2) · [Features](#-features) · [Live Activities API](#-live-activities-plugin-api) · [Build from Source](#-build-from-source)
 
