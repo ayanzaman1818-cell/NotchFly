@@ -10,7 +10,7 @@ Pure **Rust + C++20 Direct2D/DirectComposition** — zero Electron, zero WebView
 [![Rust + C++20](https://img.shields.io/badge/Overlay-Rust%20%2B%20C%2B%2B20%20Direct2D-18181B?style=flat-square)](native/jarvis_gpu)
 [![Local LLM](https://img.shields.io/badge/AI-Local%20Qwen3--4B%20%2B%20Gemini-30D158?style=flat-square)](https://huggingface.co/AyanZaman19/jarvis-qwen3-4b-gguf)
 
-https://github.com/user-attachments/assets/faec283e-be9a-4a2c-8d59-f3e4ed360dfa
+https://github.com/user-attachments/assets/e1e3ee45-f592-4e2a-81d6-e2898004a9ea
 
 [Quick Install](#-quick-install-30-seconds) · [Why Native Rust + C++20](#-why-not-electron-or-webview2) · [Features](#-features) · [Live Activities API](#-live-activities-plugin-api) · [Build from Source](#-build-from-source)
 
