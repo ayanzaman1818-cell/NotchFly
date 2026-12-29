@@ -428,12 +428,16 @@ impl NotchUi {
         gfx.draw_icon(Icon::Mic, mic_r.x + 13.0, mic_r.y + 13.0, 11.5, al(COL_PRIMARY));
         self.hits.push(HitZone { rect: mic_r, kind: HitKind::SwitchMode(PanelMode::Voice) });
 
-        // Model Pill centered
-        let model_lbl = if local_ai.online {
-            local_ai.model_name.as_str()
+        // Model Pill centered (shows active BYOK provider/model or local model)
+        let prov = self.prefs.general.ai_provider;
+        let model_lbl_owned = if prov != crate::prefs::AiProvider::Local && !self.prefs.general.ai_model.trim().is_empty() {
+            format!("{} · {}", prov.short_label(), self.prefs.general.ai_model.trim())
+        } else if local_ai.online {
+            local_ai.model_name.clone()
         } else {
-            "JARVIS Local AI"
+            format!("NotchFly · {}", prov.short_label())
         };
+        let model_lbl = model_lbl_owned.as_str();
         let mp_r = Rect::new(cx - 88.0, pad, 176.0, 26.0);
         gfx.draw_rounded_rect(mp_r, 13.0, al(rgba(255, 255, 255, 12)), 0, 0.0);
         gfx.draw_icon(Icon::Spark4, mp_r.x + 16.0, mp_r.y + 13.0, 11.0, al(accent));
@@ -966,7 +970,7 @@ impl NotchUi {
         gfx.draw_icon(Icon::Search, bar.x + 18.0, bar.y + 21.0, 14.0, al(accent));
 
         let show = if self.spotlight_input.is_empty() {
-            "Math (15% of 4800), commands (mute, pause, timer 10m), or Ask JARVIS..."
+            "Math (15% of 4800), commands (mute, pause, timer 10m), or Ask NotchFly..."
         } else {
             self.spotlight_input.as_str()
         };

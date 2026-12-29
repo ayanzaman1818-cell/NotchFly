@@ -726,7 +726,7 @@ fn handle_v2_http_io<S: Read + Write>(
     if method == "GET" && path == "/manifest.webmanifest" {
         let manifest = r##"{
   "name": "NotchFly Companion",
-  "short_name": "JARVIS",
+  "short_name": "NotchFly",
   "start_url": "/",
   "display": "standalone",
   "background_color": "#0B0B0D",

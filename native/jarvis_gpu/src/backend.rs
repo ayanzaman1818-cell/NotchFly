@@ -361,7 +361,7 @@ impl BackendBridge {
                     .and_then(|v| v.get("reply").and_then(|r| r.as_str()).map(|s| s.to_string()))
                     .unwrap_or_else(|| "Could not inspect screen.".to_string())
             } else {
-                "Local JARVIS Python brain is offline — launch `py main.py` to use Screen Ask.".to_string()
+                "NotchFly Python brain is offline — launch `py main.py` to use Screen Ask.".to_string()
             };
             if let Ok(mut h) = hist.lock() {
                 h.push(ChatMessage {
@@ -446,7 +446,7 @@ impl BackendBridge {
             } else if let Some(local_reply) = crate::local_ai::chat_completion_sync(&q) {
                 local_reply
             } else {
-                "JARVIS Python sidecar & local AI (127.0.0.1:1234 / 8080) are offline — start LM Studio or `py main.py`.".to_string()
+                "NotchFly AI backend & local LLM (127.0.0.1:1234 / 11434 / 8080) are offline — start LM Studio, Ollama, or `py main.py`.".to_string()
             };
             if let Ok(mut h) = hist.lock() {
                 h.push(ChatMessage {
