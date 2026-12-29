@@ -109,10 +109,10 @@ def _start_hot_reload_watcher() -> None:
 
 
 def _launch_native_gpu_notch() -> bool:
-    """Launch the standalone pure Rust + C++20 GPU Notch (`jarvis-gpu.exe`) detached."""
+    """Launch the standalone pure Rust + C++20 GPU Notch (`notchfly.exe`) detached."""
     if os.name != "nt":
         return False
-    exe = config.BASE_DIR / "native" / "target" / "release" / "jarvis-gpu.exe"
+    exe = config.BASE_DIR / "native" / "target" / "release" / "notchfly.exe"
     if not exe.is_file():
         return False
     try:
@@ -130,7 +130,7 @@ def _launch_native_gpu_notch() -> bool:
         log.info("Launched native Rust + C++20 GPU Notch (%s)", exe.name)
         return True
     except Exception:
-        log.warning("Could not launch native jarvis-gpu.exe", exc_info=True)
+        log.warning("Could not launch native notchfly.exe", exc_info=True)
         return False
 
 
@@ -301,9 +301,9 @@ def _run_desktop_only_mode() -> None:
     """Launch the standalone native Rust + C++20 GPU Notch without requiring a Telegram bot token."""
     db.audit("startup", "Jarvis Native GPU Notch started (standalone mode)")
     if _launch_native_gpu_notch():
-        log.info("J.A.R.V.I.S Native GPU Notch (`jarvis-gpu.exe`) launched standalone.")
+        log.info("NotchFly GPU Notch (`notchfly.exe`) launched standalone.")
     else:
-        log.warning("jarvis-gpu.exe not found — build it with: cargo +stable-x86_64-pc-windows-msvc build --release --manifest-path native/Cargo.toml -p jarvis_gpu")
+        log.warning("notchfly.exe not found — build it with: cargo +stable-x86_64-pc-windows-msvc build --release --manifest-path native/Cargo.toml -p jarvis_gpu")
     db.audit("shutdown", "Jarvis launcher exiting")
     logging.shutdown()
     os._exit(0)
