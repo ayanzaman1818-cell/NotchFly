@@ -20,9 +20,10 @@ use crate::local_ai::{self, AgentStreamEvent, LocalAiStatus};
 use crate::morph::{MorphCoordinator, PressTracker, SwitchAnimator, TabRenderState, TabTransition};
 use crate::native_airdrop::QrCard;
 use crate::native_cmds::{try_execute_fast, FastCmdResult, LocalFocusTimer};
-use crate::native_lyrics::SyncedLyrics;
+use crate::native_lyrics::{LyricsOffsetStore, SyncedLyrics};
 use crate::native_media::GsmtcSnapshot;
 use crate::native_weather::{WeatherInfo, WeatherKind};
+use crate::vocal_inflection::{VocalAutoSync, VocalInflection};
 use crate::orb::{OrbAnimator, OrbFrameParams, OrbState};
 use crate::prefs::{NotchPrefs, TaskItem, ThemePreset};
 use crate::spring::Spring;
@@ -293,6 +294,7 @@ pub struct HardwareSnapshot {
     pub weather: WeatherInfo,
     pub media: GsmtcSnapshot,
     pub lyrics: SyncedLyrics,
+    pub vocal: VocalInflection,
     pub voice_recording: bool,
     pub voice_transcribing: bool,
     pub dnd_active: bool,
@@ -431,10 +433,20 @@ pub struct NotchUi {
     pub timer_wheel_spr: [Spring; 3],
     pub(crate) timer_drum_drag: Option<(usize, Rect, f32, i32, bool)>,
     pub lyrics_offset: f32,
+    pub(crate) lyrics_offsets_store: LyricsOffsetStore,
+    pub(crate) lyric_auto_sync: VocalAutoSync,
     pub lyrics_scroll_px: Spring,
     pub(crate) lyrics_last_key: String,
     pub(crate) lyrics_browse_until: Option<Instant>,
     pub(crate) lyrics_max_px: f32,
+    pub(crate) lyric_live_t: f32,
+    pub(crate) lyric_pitch_pos: f32,
+    pub(crate) lyric_pitch_vel: f32,
+    pub(crate) lyric_amp_pos: f32,
+    pub(crate) lyric_amp_vel: f32,
+    pub(crate) lyric_no_vocal_sec: f32,
+    pub(crate) lyric_inflection_mix: f32,
+    pub(crate) lyric_time_sec: f32,
     pub(crate) pending_wav: Option<&'static str>,
 
     // Updates state
@@ -603,10 +615,20 @@ impl NotchUi {
             ],
             timer_drum_drag: None,
             lyrics_offset: 0.0,
+            lyrics_offsets_store: LyricsOffsetStore::load(),
+            lyric_auto_sync: VocalAutoSync::default(),
             lyrics_scroll_px: Spring::new(0.0, 9.2),
             lyrics_last_key: String::new(),
             lyrics_browse_until: None,
             lyrics_max_px: 0.0,
+            lyric_live_t: 0.0,
+            lyric_pitch_pos: 0.0,
+            lyric_pitch_vel: 0.0,
+            lyric_amp_pos: 1.0,
+            lyric_amp_vel: 0.0,
+            lyric_no_vocal_sec: 0.0,
+            lyric_inflection_mix: 1.0,
+            lyric_time_sec: 0.0,
             pending_wav: None,
             update_status: "Up to date".into(),
             latest_version: "v3.0.0".into(),
@@ -2172,7 +2194,97 @@ impl NotchUi {
         } else {
             be.media.pos_sec
         };
-        let live_t = (live_pos + self.lyrics_offset).max(0.0);
+        let lyrics_playing = hw.media.playing || be.media.playing;
+        let lyrics_active_now =
+            self.mode == PanelMode::Lyrics && lyrics_playing && !hw.lyrics.lines.is_empty();
+
+        // Detect track change early so per-track saved offset & auto-sync state are loaded immediately
+        if !hw.lyrics.key.is_empty() && hw.lyrics.key != self.lyrics_last_key {
+            self.lyrics_last_key = hw.lyrics.key.clone();
+            self.lyrics_browse_until = None;
+            if let Some(saved) = self.lyrics_offsets_store.get(&self.lyrics_last_key) {
+                self.lyrics_offset = saved;
+                self.lyric_auto_sync.reset(true);
+            } else {
+                self.lyrics_offset = 0.0;
+                self.lyric_auto_sync.reset(false);
+            }
+            let init_t = (live_pos + self.lyrics_offset).max(0.0);
+            let init_px = hw
+                .lyrics
+                .active_index(init_t)
+                .map(|i| (i as f32) * LYRIC_ROW_H)
+                .unwrap_or(0.0);
+            self.lyrics_scroll_px = Spring::new(init_px, 8.4);
+        }
+
+        // Zero-config vocal-onset auto-sync when no manual offset is saved for this track
+        if lyrics_active_now && self.seek_scrub_frac.is_none() && self.seek_hold.is_none() {
+            let starts: Vec<f32> = hw.lyrics.lines.iter().map(|(t, _)| *t).collect();
+            self.lyric_auto_sync.update(
+                dt,
+                live_pos,
+                hw.vocal.vocal_active,
+                hw.vocal.has_audio,
+                &starts,
+            );
+        }
+
+        let live_t = (live_pos + self.lyrics_offset + self.lyric_auto_sync.offset_sec()).max(0.0);
+        self.lyric_live_t = live_t;
+        self.lyric_time_sec += dt;
+
+        // Critically damped vocal inflection springs for Lyrics tab (stiffness=280, damping=22)
+        let vocal_present = if !lyrics_active_now {
+            false
+        } else if hw.vocal.has_audio {
+            hw.vocal.vocal_active
+        } else {
+            true
+        };
+        if vocal_present {
+            self.lyric_no_vocal_sec = 0.0;
+        } else {
+            self.lyric_no_vocal_sec = (self.lyric_no_vocal_sec + dt).min(30.0);
+        }
+        let target_mix = if lyrics_active_now && self.lyric_no_vocal_sec <= 2.5 {
+            1.0
+        } else {
+            0.0
+        };
+        let mix_alpha = 1.0 - (-7.5 * dt).exp();
+        self.lyric_inflection_mix += (target_mix - self.lyric_inflection_mix) * mix_alpha;
+
+        let target_pitch = if lyrics_active_now && anim_on && vocal_present {
+            hw.vocal.pitch_offset_y.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        let target_amp = if lyrics_active_now && anim_on && vocal_present {
+            hw.vocal.amplitude_scale.clamp(1.0, 1.35)
+        } else {
+            1.0
+        };
+        let substeps = if dt > 0.010 { 2 } else { 1 };
+        let h_dt = dt.clamp(0.0, 0.05) / (substeps as f32);
+        for _ in 0..substeps {
+            let pf = (target_pitch - self.lyric_pitch_pos) * 280.0 - self.lyric_pitch_vel * 22.0;
+            self.lyric_pitch_vel += pf * h_dt;
+            self.lyric_pitch_pos += self.lyric_pitch_vel * h_dt;
+
+            let af = (target_amp - self.lyric_amp_pos) * 240.0 - self.lyric_amp_vel * 24.0;
+            self.lyric_amp_vel += af * h_dt;
+            self.lyric_amp_pos += self.lyric_amp_vel * h_dt;
+        }
+        if (target_pitch - self.lyric_pitch_pos).abs() < 0.0005 && self.lyric_pitch_vel.abs() < 0.0005 {
+            self.lyric_pitch_pos = target_pitch;
+            self.lyric_pitch_vel = 0.0;
+        }
+        if (target_amp - self.lyric_amp_pos).abs() < 0.0005 && self.lyric_amp_vel.abs() < 0.0005 {
+            self.lyric_amp_pos = target_amp;
+            self.lyric_amp_vel = 0.0;
+        }
+
         if !hw.lyrics.lines.is_empty() {
             self.lyrics_max_px = ((hw.lyrics.lines.len().saturating_sub(1)) as f32) * LYRIC_ROW_H;
             let active_idx = hw.lyrics.active_index(live_t).unwrap_or(0);
@@ -3414,12 +3526,19 @@ impl NotchUi {
                 UiAction::None
             }
             HitKind::LyricsOffset(delta) => {
-                self.lyrics_offset = (self.lyrics_offset + delta).clamp(-5.0, 5.0);
+                // Absorb any active auto-sync offset on first manual nudge so adjustments feel seamless
+                let base = self.lyrics_offset + self.lyric_auto_sync.offset_sec();
+                self.lyric_auto_sync.disable_for_track();
+                let next = ((base + delta) * 10.0).round() / 10.0;
+                self.lyrics_offset = next.clamp(-10.0, 10.0);
+                self.lyrics_offsets_store.set(&self.lyrics_last_key, self.lyrics_offset);
                 self.lyrics_browse_until = None;
                 UiAction::None
             }
             HitKind::LyricsResetOffset => {
                 self.lyrics_offset = 0.0;
+                self.lyrics_offsets_store.remove(&self.lyrics_last_key);
+                self.lyric_auto_sync.reset(false);
                 self.lyrics_browse_until = None;
                 UiAction::None
             }

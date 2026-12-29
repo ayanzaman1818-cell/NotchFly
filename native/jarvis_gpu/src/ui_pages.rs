@@ -1087,22 +1087,25 @@ impl NotchUi {
             );
         }
 
-        // Offset controls (-0.5s | +0.0s reset | +0.5s) — borderless tonal pills
+        // Offset controls (-0.1s | +0.0s reset | +0.1s) — saved per track + vocal auto-sync indicator
         let om = Rect::new(right - pad - 156.0, pad + 2.0, 38.0, 22.0);
         let oz = Rect::new(right - pad - 116.0, pad + 2.0, 44.0, 22.0);
         let op = Rect::new(right - pad - 70.0, pad + 2.0, 38.0, 22.0);
         gfx.draw_rounded_rect(om, 7.0, al(rgba(255, 255, 255, if om.contains(mx, my) { 26 } else { 12 })), 0, 0.0);
-        gfx.draw_text(om, "-0.5s", 10.0, 600, al(COL_SECONDARY), AlignH::Center, AlignV::Center, FL_TABULAR, 0.0);
-        self.hits.push(HitZone { rect: om, kind: HitKind::LyricsOffset(-0.5) });
+        gfx.draw_text(om, "-0.1s", 10.0, 600, al(COL_SECONDARY), AlignH::Center, AlignV::Center, FL_TABULAR, 0.0);
+        self.hits.push(HitZone { rect: om, kind: HitKind::LyricsOffset(-0.1) });
 
-        let has_offset = self.lyrics_offset.abs() > 0.05;
+        let eff_offset = self.lyrics_offset + self.lyric_auto_sync.offset_sec();
+        let is_auto = self.lyric_auto_sync.is_locked();
+        let has_offset = eff_offset.abs() > 0.04;
         let oz_hv = oz.contains(mx, my);
+        let badge_col = if is_auto { COL_CYAN } else { accent };
         if has_offset || oz_hv {
             gfx.draw_rounded_rect(
                 oz,
                 7.0,
                 al(if has_offset {
-                    with_alpha(accent, if oz_hv { 0.28 } else { 0.18 })
+                    with_alpha(badge_col, if oz_hv { 0.28 } else { 0.18 })
                 } else {
                     rgba(255, 255, 255, 16)
                 }),
@@ -1112,10 +1115,10 @@ impl NotchUi {
         }
         gfx.draw_text(
             oz,
-            &format!("{:+.1}s", self.lyrics_offset),
+            &format!("{:+.1}s", eff_offset),
             10.0,
             600,
-            al(if has_offset { accent } else { COL_PRIMARY }),
+            al(if has_offset { badge_col } else { COL_PRIMARY }),
             AlignH::Center,
             AlignV::Center,
             FL_TABULAR,
@@ -1124,8 +1127,8 @@ impl NotchUi {
         self.hits.push(HitZone { rect: oz, kind: HitKind::LyricsResetOffset });
 
         gfx.draw_rounded_rect(op, 7.0, al(rgba(255, 255, 255, if op.contains(mx, my) { 26 } else { 12 })), 0, 0.0);
-        gfx.draw_text(op, "+0.5s", 10.0, 600, al(COL_SECONDARY), AlignH::Center, AlignV::Center, FL_TABULAR, 0.0);
-        self.hits.push(HitZone { rect: op, kind: HitKind::LyricsOffset(0.5) });
+        gfx.draw_text(op, "+0.1s", 10.0, 600, al(COL_SECONDARY), AlignH::Center, AlignV::Center, FL_TABULAR, 0.0);
+        self.hits.push(HitZone { rect: op, kind: HitKind::LyricsOffset(0.1) });
 
         self.draw_close_circle(gfx, right - pad - 26.0, pad, a, mx, my);
 
@@ -1168,15 +1171,23 @@ impl NotchUi {
                 accent
             };
 
+            let amp_norm = ((self.lyric_amp_pos - 1.0) / 0.35).clamp(0.0, 1.0) * self.lyric_inflection_mix;
+            let active_synced_idx = if has_synced {
+                hw.lyrics.active_index(self.lyric_live_t)
+            } else {
+                None
+            };
+            let playing_now = hw.media.playing || be.media.playing;
+
             gfx.push_rounded_clip(stage, 12.0);
             gfx.draw_ambient_glow(
                 stage,
                 12.0,
                 cx,
                 stage.y + stage.h * 0.5,
-                165.0,
+                165.0 + 28.0 * amp_norm,
                 glow_col,
-                0.16 * a,
+                (0.16 + 0.12 * amp_norm) * a,
             );
 
             let line_count = if has_synced {
@@ -1263,17 +1274,64 @@ impl NotchUi {
                         0.0,
                     );
                 }
-                gfx.draw_text(
-                    line_r,
-                    txt,
-                    17.0,
-                    wt,
-                    al(with_alpha(COL_PRIMARY, line_alpha)),
-                    AlignH::Center,
-                    AlignV::Center,
-                    FL_DISPLAY,
-                    -0.02,
-                );
+
+                let is_active_line = has_synced
+                    && active_synced_idx == Some(idx as usize)
+                    && focus > 0.35;
+                if let Some((u0, u1, progress)) = is_active_line
+                    .then(|| hw.lyrics.active_syllable_at(idx as usize, self.lyric_live_t))
+                    .flatten()
+                {
+                    // Inflection Lyrics: pitch contour -> ±4px vertical micro-float + vibrato shimmer,
+                    // loudness/belting -> opacity (0.75->1.0), scale (1.0->1.12x) & bloom, plus feathered sweep.
+                    let pitch_float = if anim_on {
+                        (-self.lyric_pitch_pos * 4.0 * self.lyric_inflection_mix).clamp(-4.0, 4.0)
+                    } else {
+                        0.0
+                    };
+                    let vibrato_dy = if anim_on && hw.vocal.vibrato_depth > 0.05 {
+                        hw.vocal.vibrato_phase.sin() * 0.85 * hw.vocal.vibrato_depth * self.lyric_inflection_mix
+                    } else {
+                        0.0
+                    };
+                    let syl_scale = if anim_on {
+                        1.0 + 0.12 * amp_norm
+                    } else {
+                        1.0
+                    };
+                    let fg_alpha = line_alpha * (0.75 + 0.25 * amp_norm);
+                    let base_col = al(rgba(136, 136, 136, (line_alpha * 225.0).round() as u8));
+                    let active_col = al(with_alpha(COL_PRIMARY, fg_alpha));
+                    let bloom_col = al(with_alpha(glow_col, line_alpha));
+                    gfx.draw_inflection_lyric_line(
+                        line_r,
+                        txt,
+                        17.0,
+                        wt,
+                        base_col,
+                        active_col,
+                        bloom_col,
+                        -0.02,
+                        u0,
+                        u1,
+                        progress,
+                        (pitch_float + vibrato_dy).clamp(-4.5, 4.5),
+                        syl_scale,
+                        if anim_on { amp_norm } else { 0.0 },
+                    );
+                } else {
+                    gfx.draw_text(
+                        line_r,
+                        txt,
+                        17.0,
+                        wt,
+                        al(with_alpha(COL_PRIMARY, line_alpha)),
+                        AlignH::Center,
+                        AlignV::Center,
+                        FL_DISPLAY,
+                        -0.02,
+                    );
+                }
                 gfx.pop_transform();
 
                 // Click any synced lyric line to seek straight to that line
@@ -1284,6 +1342,18 @@ impl NotchUi {
                             kind: HitKind::LyricsSeek(ts),
                         });
                     }
+                }
+            }
+
+            // Subtle breathing instrumental-break indicator when >2.5s without vocals while playing
+            if has_synced && playing_now && hw.vocal.has_audio && self.lyric_no_vocal_sec > 2.5 {
+                let fade = ((self.lyric_no_vocal_sec - 2.5) / 0.8).clamp(0.0, 1.0) * a;
+                for d in 0..3 {
+                    let phase = self.lyric_time_sec * 3.2 - (d as f32) * 0.7;
+                    let pulse = if anim_on { 0.35 + 0.65 * (0.5 + 0.5 * phase.sin()) } else { 0.6 };
+                    let dx = cx + ((d as f32) - 1.0) * 10.0;
+                    let dy = stage.y + stage.h - 10.0;
+                    gfx.draw_circle(dx, dy, 2.2 + 0.6 * pulse, with_alpha(glow_col, 0.55 * pulse * fade), 0, 0.0);
                 }
             }
 

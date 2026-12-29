@@ -182,6 +182,27 @@ extern "C" {
         tabular_nums: i32,
         tracking_em: f32,
     );
+    fn jgpu_draw_inflection_lyric_line(
+        ctx: *mut JarvisGpuRenderer,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        utf16: *const u16,
+        len: u32,
+        font_size: f32,
+        weight: i32,
+        base_rgba: u32,
+        active_rgba: u32,
+        glow_rgba: u32,
+        tracking_em: f32,
+        syl_u16_start: u32,
+        syl_u16_end: u32,
+        progress: f32,
+        pitch_float_y: f32,
+        syl_scale: f32,
+        bloom_strength: f32,
+    );
     fn jgpu_upload_album_art(ctx: *mut JarvisGpuRenderer, bytes: *const u8, len: u32) -> i32;
     fn jgpu_get_album_palette(ctx: *mut JarvisGpuRenderer, out_primary: *mut u32, out_secondary: *mut u32) -> i32;
     fn jgpu_draw_album_art(
@@ -784,6 +805,54 @@ impl GpuRenderer {
             tabular_nums,
             tracking_em,
         );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_inflection_lyric_line(
+        &mut self,
+        rect: Rect,
+        text: &str,
+        font_size: f32,
+        weight: i32,
+        base_rgba: u32,
+        active_rgba: u32,
+        glow_rgba: u32,
+        tracking_em: f32,
+        syl_u16_start: u32,
+        syl_u16_end: u32,
+        progress: f32,
+        pitch_float_y: f32,
+        syl_scale: f32,
+        bloom_strength: f32,
+    ) {
+        if text.is_empty() {
+            return;
+        }
+        self.utf16_scratch.clear();
+        self.utf16_scratch.extend(text.encode_utf16());
+        unsafe {
+            jgpu_draw_inflection_lyric_line(
+                self.ptr.as_ptr(),
+                rect.x,
+                rect.y,
+                rect.w,
+                rect.h,
+                self.utf16_scratch.as_ptr(),
+                self.utf16_scratch.len() as u32,
+                font_size,
+                weight,
+                base_rgba,
+                active_rgba,
+                glow_rgba,
+                tracking_em,
+                syl_u16_start,
+                syl_u16_end,
+                progress,
+                pitch_float_y,
+                syl_scale,
+                bloom_strength,
+            );
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

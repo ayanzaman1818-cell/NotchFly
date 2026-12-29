@@ -1,0 +1,45 @@
+[workspace]
+
+[package]
+name = "notch_lyrics"
+version = "0.1.0"
+edition = "2021"
+build = "build.rs"
+description = "Isolated real-time vocal inflection lyrics engine (Rust Core + cxx FFI + C++20 Direct2D Notch UI)"
+
+[lib]
+name = "notch_lyrics"
+path = "src/lib.rs"
+
+[[bin]]
+name = "notch-lyrics"
+path = "src/main.rs"
+
+[dependencies]
+cxx = "1.0"
+biquad = "0.4"
+pitch-detection = "0.3"
+serde_json = "1"
+windows = { version = "0.58", features = [
+    "Foundation",
+    "Foundation_Collections",
+    "Media_Control",
+    "Win32_System_Com",
+] }
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+    "Win32_System_SystemInformation",
+    "Win32_Media_Audio",
+    "Win32_Media_Multimedia",
+] }
+
+[build-dependencies]
+cxx-build = "1.0"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true

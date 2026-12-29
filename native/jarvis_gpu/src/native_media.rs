@@ -19,6 +19,8 @@ use windows::Media::Control::{
 };
 use windows::Storage::Streams::{Buffer, InputStreamOptions};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+use windows_sys::Win32::Foundation::FILETIME;
+use windows_sys::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
 
 #[derive(Clone, Debug)]
 pub struct GsmtcSnapshot {
@@ -26,6 +28,7 @@ pub struct GsmtcSnapshot {
     pub playing: bool,
     pub song: String,
     pub artist: String,
+    pub album: String,
     pub source_app: String,
     pub pos_sec: f32,
     pub dur_sec: f32,
@@ -40,6 +43,7 @@ impl Default for GsmtcSnapshot {
             playing: false,
             song: String::new(),
             artist: String::new(),
+            album: String::new(),
             source_app: String::new(),
             pos_sec: 0.0,
             dur_sec: 0.0,
@@ -52,12 +56,27 @@ impl Default for GsmtcSnapshot {
 impl GsmtcSnapshot {
     /// Smoothly interpolate playback position at 120–240Hz without stalling when Spotify caches Position().
     pub fn live_pos_sec(&self) -> f32 {
-        if self.playing && self.dur_sec > 0.5 {
-            let dt = self.sampled_at.elapsed().as_secs_f32().max(0.0);
-            (self.pos_sec + dt).min(self.dur_sec)
+        if self.playing {
+            let p = self.pos_sec + self.sampled_at.elapsed().as_secs_f32().max(0.0);
+            if self.dur_sec > 0.5 {
+                p.min(self.dur_sec)
+            } else {
+                p
+            }
         } else {
             self.pos_sec
         }
+    }
+}
+
+fn utc_filetime_ticks() -> i64 {
+    unsafe {
+        let mut ft = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        GetSystemTimeAsFileTime(&mut ft);
+        (((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)) as i64
     }
 }
 
@@ -125,11 +144,26 @@ impl NativeMediaWatcher {
                             .map(|st| st == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
                             .unwrap_or(false);
 
-                        let (mut pos_sec, mut dur_sec) = (0.0f32, 0.0f32);
+                        let (mut raw_pos_sec, mut dur_sec) = (0.0f32, 0.0f32);
+                        let mut last_updated_ticks: i64 = 0;
                         if let Ok(tl) = sess.GetTimelineProperties() {
                             if let (Ok(pos), Ok(end)) = (tl.Position(), tl.EndTime()) {
-                                pos_sec = (pos.Duration as f64 / 10_000_000.0).max(0.0) as f32;
+                                raw_pos_sec = (pos.Duration as f64 / 10_000_000.0).max(0.0) as f32;
                                 dur_sec = (end.Duration as f64 / 10_000_000.0).max(0.0) as f32;
+                            }
+                            if let Ok(lu) = tl.LastUpdatedTime() {
+                                last_updated_ticks = lu.UniversalTime;
+                            }
+                        }
+                        let mut adjusted_pos_sec = raw_pos_sec;
+                        if pb_playing && last_updated_ticks > 0 {
+                            let now_ticks = utc_filetime_ticks();
+                            let age_sec = (now_ticks - last_updated_ticks) as f64 / 10_000_000.0;
+                            if age_sec > 0.0 && age_sec < 3600.0 {
+                                adjusted_pos_sec = raw_pos_sec + age_sec as f32;
+                                if dur_sec > 0.5 {
+                                    adjusted_pos_sec = adjusted_pos_sec.min(dur_sec);
+                                }
                             }
                         }
 
@@ -137,33 +171,55 @@ impl NativeMediaWatcher {
                             if let Ok(props) = props_op.get() {
                                 let title = props.Title().map(|s| s.to_string()).unwrap_or_default().trim().to_string();
                                 let artist = props.Artist().map(|s| s.to_string()).unwrap_or_default().trim().to_string();
+                                let album = props.AlbumTitle().map(|s| s.to_string()).unwrap_or_default().trim().to_string();
 
                                 if !title.is_empty() {
                                     let track_key = format!("{artist}::{title}::{app_id}");
                                     let track_changed = track_key != last_track_key;
                                     if track_changed {
                                         last_track_key = track_key;
-                                        anchor_pos = pos_sec;
+                                        anchor_pos = adjusted_pos_sec;
                                         anchor_time = Instant::now();
-                                        last_raw_pos = pos_sec;
+                                        last_raw_pos = raw_pos_sec;
                                         if let Some(img_bytes) = read_thumbnail_bytes(&props) {
                                             cover_seq += 1;
                                             if let Ok(mut cg) = cov_bg.lock() {
                                                 *cg = Some((cover_seq, img_bytes));
                                             }
                                         }
-                                    } else if (pos_sec - last_raw_pos).abs() > 0.25 {
-                                        // Player reported a genuinely new timestamp (seek or periodic sync)
-                                        anchor_pos = pos_sec;
-                                        anchor_time = Instant::now();
-                                        last_raw_pos = pos_sec;
                                     } else if was_playing && !pb_playing {
                                         // Just paused: freeze smoothly at exact interpolated timestamp
-                                        anchor_pos = (anchor_pos + anchor_time.elapsed().as_secs_f32()).min(dur_sec);
+                                        let frozen = anchor_pos + anchor_time.elapsed().as_secs_f32();
+                                        anchor_pos = if dur_sec > 0.5 { frozen.min(dur_sec) } else { frozen };
                                         anchor_time = Instant::now();
+                                        last_raw_pos = raw_pos_sec;
                                     } else if !was_playing && pb_playing {
-                                        // Just resumed: restart monotonic clock from frozen position
+                                        // Just resumed: snap if OS position diverged >50ms, else resume smoothly
+                                        let drift = (adjusted_pos_sec - anchor_pos).abs();
+                                        if drift > 0.050 {
+                                            anchor_pos = adjusted_pos_sec;
+                                        }
                                         anchor_time = Instant::now();
+                                        last_raw_pos = raw_pos_sec;
+                                    } else if pb_playing {
+                                        // Tight 50ms drift guard: ignore sub-50ms jitter, smoothly converge
+                                        // 50ms..450ms drift, and snap instantly on seeks (>450ms).
+                                        let predicted = anchor_pos + anchor_time.elapsed().as_secs_f32();
+                                        let drift = adjusted_pos_sec - predicted;
+                                        if drift.abs() > 0.450 {
+                                            anchor_pos = adjusted_pos_sec;
+                                            anchor_time = Instant::now();
+                                            last_raw_pos = raw_pos_sec;
+                                        } else if drift.abs() > 0.050 && (raw_pos_sec - last_raw_pos).abs() > 0.040 {
+                                            anchor_pos = (predicted + drift * 0.45).max(0.0);
+                                            anchor_time = Instant::now();
+                                            last_raw_pos = raw_pos_sec;
+                                        }
+                                    } else if (raw_pos_sec - last_raw_pos).abs() > 0.050 {
+                                        // Seek while paused
+                                        anchor_pos = adjusted_pos_sec;
+                                        anchor_time = Instant::now();
+                                        last_raw_pos = raw_pos_sec;
                                     }
                                     was_playing = pb_playing;
 
@@ -172,6 +228,7 @@ impl NativeMediaWatcher {
                                         playing: pb_playing,
                                         song: title,
                                         artist,
+                                        album,
                                         source_app: friendly_source(&app_id),
                                         pos_sec: anchor_pos,
                                         dur_sec,
@@ -181,7 +238,7 @@ impl NativeMediaWatcher {
                                     if let Ok(mut g) = st_bg.lock() {
                                         *g = snap;
                                     }
-                                    thread::sleep(Duration::from_millis(250));
+                                    thread::sleep(Duration::from_millis(150));
                                     continue;
                                 }
                             }

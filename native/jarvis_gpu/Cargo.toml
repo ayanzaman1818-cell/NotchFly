@@ -10,6 +10,8 @@ path = "src/main.rs"
 
 [dependencies]
 jarvis_core = { path = "../jarvis_core" }
+biquad = "0.4"
+pitch-detection = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 qrcode = { version = "0.14", default-features = false }

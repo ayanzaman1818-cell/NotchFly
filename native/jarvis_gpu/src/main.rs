@@ -24,6 +24,7 @@ mod native_voice;
 mod native_weather;
 mod notifications;
 mod orb;
+mod vocal_inflection;
 mod prefs;
 mod spring;
 mod theme_tokens;
@@ -1007,6 +1008,7 @@ fn main() {
     let weather_watcher = native_weather::WeatherWatcher::start(ui.prefs.general.city.clone());
     let media_watcher = native_media::NativeMediaWatcher::start();
     let mut lyrics_watcher = native_lyrics::LyricsWatcher::new();
+    let vocal_watcher = vocal_inflection::VocalInflectionWatcher::start();
     let airdrop_server = native_airdrop::AirDropServer::start();
     let activities_server = activities::LiveActivitiesServer::start(ui.prefs.general.live_activities_api);
     let mut voice_engine = native_voice::NativeVoiceEngine::new();
@@ -1700,8 +1702,15 @@ fn main() {
         hw_frame.date_str = date_str;
         hw_frame.weather = weather_watcher.snapshot();
         hw_frame.media = media_watcher.snapshot();
-        lyrics_watcher.update_track(&hw_frame.media.song, &hw_frame.media.artist);
+        lyrics_watcher.update_track(
+            &hw_frame.media.song,
+            &hw_frame.media.artist,
+            &hw_frame.media.album,
+            hw_frame.media.dur_sec,
+        );
         hw_frame.lyrics = lyrics_watcher.snapshot();
+        vocal_watcher.set_enabled(ui.mode == ui::PanelMode::Lyrics && hw_frame.media.playing);
+        hw_frame.vocal = vocal_watcher.snapshot();
         let voice_rec_now = voice_engine.is_recording();
         let voice_trans_now = voice_engine.is_transcribing();
         // If recording stopped without transcribing (e.g. <0.1s tap or Esc cancel), clean up pill & volume immediately

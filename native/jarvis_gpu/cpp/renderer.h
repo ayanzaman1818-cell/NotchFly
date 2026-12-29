@@ -234,6 +234,33 @@ void jgpu_draw_text(
     float tracking_em
 );
 
+// Draw a vocal-inflected lyric line with:
+// - Completed prefix [0..syl_u16_start) in bright active_rgba
+// - Upcoming suffix [syl_u16_end..len) in dimmed base_rgba
+// - Active syllable [syl_u16_start..syl_u16_end) with pitch micro-float, belting scale & bloom,
+//   and a feathered linear-gradient fill sweeping cleanly across `progress` [0..1].
+void jgpu_draw_inflection_lyric_line(
+    JarvisGpuRenderer* ctx,
+    float x,
+    float y,
+    float w,
+    float h,
+    const uint16_t* utf16,
+    uint32_t len,
+    float font_size,
+    int32_t weight,
+    uint32_t base_rgba,
+    uint32_t active_rgba,
+    uint32_t glow_rgba,
+    float tracking_em,
+    uint32_t syl_u16_start,
+    uint32_t syl_u16_end,
+    float progress,
+    float pitch_float_y,
+    float syl_scale,
+    float bloom_strength
+);
+
 // Decode PNG/JPEG bytes via WIC into a GPU ID2D1Bitmap and extract dominant album colors.
 int32_t jgpu_upload_album_art(JarvisGpuRenderer* ctx, const uint8_t* bytes, uint32_t len);
 

@@ -1641,6 +1641,234 @@ void jgpu_draw_text(
     );
 }
 
+void jgpu_draw_inflection_lyric_line(
+    JarvisGpuRenderer* ctx,
+    float x,
+    float y,
+    float w,
+    float h,
+    const uint16_t* utf16,
+    uint32_t len,
+    float font_size,
+    int32_t weight,
+    uint32_t base_rgba,
+    uint32_t active_rgba,
+    uint32_t glow_rgba,
+    float tracking_em,
+    uint32_t syl_u16_start,
+    uint32_t syl_u16_end,
+    float progress,
+    float pitch_float_y,
+    float syl_scale,
+    float bloom_strength
+) {
+    if (!ctx || !ctx->in_frame || !utf16 || len == 0 || w <= 1.0f || h <= 1.0f) return;
+    IDWriteTextFormat* fmt = ctx->get_text_format(font_size, weight, 1, 1, 1); // Center, Center, SF Pro Display
+    if (!fmt) return;
+
+    IDWriteTextLayout* layout = nullptr;
+    ComPtr<IDWriteTextLayout> temp_layout;
+    if (len <= 256) {
+        TextLayoutKey key;
+        key.text.assign(reinterpret_cast<const wchar_t*>(utf16), len);
+        key.w_half = static_cast<uint32_t>(std::max(1.0f, std::round(w * 2.0f)));
+        key.h_half = static_cast<uint32_t>(std::max(1.0f, std::round(h * 2.0f)));
+        key.size_tenths = static_cast<uint32_t>(std::max(1.0f, std::round(font_size * 10.0f)));
+        key.weight = weight;
+        key.align_h = 1;
+        key.align_v = 1;
+        key.display_font = 1;
+        key.tabular_nums = 0;
+        key.tracking_milli = static_cast<int32_t>(std::round(tracking_em * 1000.0f));
+
+        ctx->layout_clock++;
+        auto it = ctx->layout_cache.find(key);
+        if (it != ctx->layout_cache.end()) {
+            it->second.last_used = ctx->layout_clock;
+            layout = it->second.layout.Get();
+        } else {
+            if (ctx->layout_cache.size() >= 256) {
+                auto oldest = ctx->layout_cache.begin();
+                for (auto cur = ctx->layout_cache.begin(); cur != ctx->layout_cache.end(); ++cur) {
+                    if (cur->second.last_used < oldest->second.last_used) oldest = cur;
+                }
+                ctx->layout_cache.erase(oldest);
+            }
+            ComPtr<IDWriteTextLayout> created;
+            if (SUCCEEDED(ctx->dwrite_factory->CreateTextLayout(
+                reinterpret_cast<const WCHAR*>(utf16), len, fmt, w, h, &created
+            ))) {
+                if (std::abs(tracking_em) > 0.001f) {
+                    ComPtr<IDWriteTextLayout1> layout1;
+                    if (SUCCEEDED(created.As(&layout1))) {
+                        DWRITE_TEXT_RANGE range = { 0, len };
+                        layout1->SetCharacterSpacing(0.0f, font_size * tracking_em, 0.0f, range);
+                    }
+                }
+                layout = created.Get();
+                ctx->layout_cache.emplace(std::move(key), TextLayoutEntry{ std::move(created), ctx->layout_clock });
+            }
+        }
+    } else if (SUCCEEDED(ctx->dwrite_factory->CreateTextLayout(
+        reinterpret_cast<const WCHAR*>(utf16), len, fmt, w, h, &temp_layout
+    ))) {
+        layout = temp_layout.Get();
+    }
+    if (!layout) return;
+
+    uint32_t u0 = std::min(syl_u16_start, len);
+    uint32_t u1 = std::clamp(syl_u16_end, u0, len);
+    bool has_syl = (u1 > u0);
+
+    float syl_left = x;
+    float syl_right = x;
+    float syl_top = y;
+    float syl_bottom = y + h;
+
+    if (has_syl) {
+        UINT32 count = 0;
+        UINT32 rlen = u1 - u0;
+        layout->HitTestTextRange(u0, rlen, x, y, nullptr, 0, &count);
+        if (count > 0) {
+            std::vector<DWRITE_HIT_TEST_METRICS> m(count);
+            if (SUCCEEDED(layout->HitTestTextRange(u0, rlen, x, y, m.data(), count, &count)) && count > 0) {
+                syl_left = m[0].left;
+                syl_right = m[0].left + m[0].width;
+                syl_top = m[0].top;
+                syl_bottom = m[0].top + m[0].height;
+                for (UINT32 i = 1; i < count; ++i) {
+                    syl_left = std::min(syl_left, m[i].left);
+                    syl_right = std::max(syl_right, m[i].left + m[i].width);
+                    syl_top = std::min(syl_top, m[i].top);
+                    syl_bottom = std::max(syl_bottom, m[i].top + m[i].height);
+                }
+            } else {
+                has_syl = false;
+            }
+        } else {
+            has_syl = false;
+        }
+    }
+
+    if (!has_syl) {
+        ctx->solid_brush->SetColor(unpack_rgba(active_rgba));
+        ctx->d2d_ctx->DrawTextLayout(
+            D2D1::Point2F(x, y), layout, ctx->solid_brush.Get(), D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT
+        );
+        return;
+    }
+
+    const float pad_v = 10.0f;
+    // Pass 1: Completed prefix [x .. syl_left] in bright active_rgba
+    if (syl_left > x) {
+        ctx->d2d_ctx->PushAxisAlignedClip(
+            D2D1::RectF(x - 4.0f, y - pad_v, syl_left, y + h + pad_v),
+            D2D1_ANTIALIAS_MODE_PER_PRIMITIVE
+        );
+        ctx->solid_brush->SetColor(unpack_rgba(active_rgba));
+        ctx->d2d_ctx->DrawTextLayout(
+            D2D1::Point2F(x, y), layout, ctx->solid_brush.Get(), D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT
+        );
+        ctx->d2d_ctx->PopAxisAlignedClip();
+    }
+
+    // Pass 2: Upcoming suffix [syl_right .. x + w] in dimmed base_rgba
+    if (x + w > syl_right) {
+        ctx->d2d_ctx->PushAxisAlignedClip(
+            D2D1::RectF(syl_right, y - pad_v, x + w + 4.0f, y + h + pad_v),
+            D2D1_ANTIALIAS_MODE_PER_PRIMITIVE
+        );
+        ctx->solid_brush->SetColor(unpack_rgba(base_rgba));
+        ctx->d2d_ctx->DrawTextLayout(
+            D2D1::Point2F(x, y), layout, ctx->solid_brush.Get(), D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT
+        );
+        ctx->d2d_ctx->PopAxisAlignedClip();
+    }
+
+    // Pass 3: Active syllable with pitch micro-float, belting scale/bloom & feathered gradient sweep
+    float sc = std::clamp(syl_scale, 1.0f, 1.15f);
+    float dy = std::clamp(pitch_float_y, -5.0f, 5.0f);
+    float prog = std::clamp(progress, 0.0f, 1.0f);
+    float syl_cx = (syl_left + syl_right) * 0.5f;
+    float syl_cy = (syl_top + syl_bottom) * 0.5f;
+    float syl_w = std::max(syl_right - syl_left, 1.0f);
+    float sweep_x = syl_left + syl_w * prog;
+
+    D2D1_MATRIX_3X2_F prev_xf;
+    ctx->d2d_ctx->GetTransform(&prev_xf);
+    D2D1_MATRIX_3X2_F local_xf =
+        D2D1::Matrix3x2F::Scale(sc, sc, D2D1::Point2F(syl_cx, syl_cy)) *
+        D2D1::Matrix3x2F::Translation(0.0f, dy);
+    ctx->d2d_ctx->SetTransform(local_xf * prev_xf);
+
+    ctx->d2d_ctx->PushAxisAlignedClip(
+        D2D1::RectF(syl_left - 1.5f, y - pad_v, syl_right + 1.5f, y + h + pad_v),
+        D2D1_ANTIALIAS_MODE_PER_PRIMITIVE
+    );
+
+    // 3a. Dimmed base pass for unswept portion
+    ctx->solid_brush->SetColor(unpack_rgba(base_rgba));
+    ctx->d2d_ctx->DrawTextLayout(
+        D2D1::Point2F(x, y), layout, ctx->solid_brush.Get(), D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT
+    );
+
+    // 3b. Soft belting bloom behind swept portion
+    float bloom = std::clamp(bloom_strength, 0.0f, 1.0f);
+    if (bloom > 0.03f && prog > 0.01f && (glow_rgba & 0xFF) > 0) {
+        D2D1_COLOR_F gc = unpack_rgba(glow_rgba);
+        gc.a *= (0.14f + 0.26f * bloom);
+        ctx->solid_brush->SetColor(gc);
+        ctx->d2d_ctx->PushAxisAlignedClip(
+            D2D1::RectF(syl_left - 2.0f, y - pad_v, sweep_x + 4.0f, y + h + pad_v),
+            D2D1_ANTIALIAS_MODE_PER_PRIMITIVE
+        );
+        static constexpr float kBloomOff[4][2] = {
+            {-1.15f, 0.0f}, {1.15f, 0.0f}, {0.0f, -1.15f}, {0.0f, 1.15f}
+        };
+        for (const auto& o : kBloomOff) {
+            ctx->d2d_ctx->DrawTextLayout(
+                D2D1::Point2F(x + o[0], y + o[1]), layout, ctx->solid_brush.Get(), D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT
+            );
+        }
+        ctx->d2d_ctx->PopAxisAlignedClip();
+    }
+
+    // 3c. Masked feathered linear-gradient fill sweep across `progress`
+    D2D1_COLOR_F ac = unpack_rgba(active_rgba);
+    D2D1_GRADIENT_STOP stops[2] = {
+        { 0.0f, ac },
+        { 1.0f, D2D1::ColorF(ac.r, ac.g, ac.b, 0.0f) }
+    };
+    ComPtr<ID2D1GradientStopCollection> gsc;
+    ComPtr<ID2D1LinearGradientBrush> sweep_br;
+    if (SUCCEEDED(ctx->d2d_ctx->CreateGradientStopCollection(stops, 2, &gsc)) &&
+        SUCCEEDED(ctx->d2d_ctx->CreateLinearGradientBrush(
+            D2D1::LinearGradientBrushProperties(
+                D2D1::Point2F(sweep_x - 10.0f, syl_cy),
+                D2D1::Point2F(sweep_x + 2.0f, syl_cy)
+            ),
+            gsc.Get(),
+            &sweep_br
+        ))) {
+        ctx->d2d_ctx->DrawTextLayout(
+            D2D1::Point2F(x, y), layout, sweep_br.Get(), D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT
+        );
+    } else {
+        ctx->d2d_ctx->PushAxisAlignedClip(
+            D2D1::RectF(syl_left - 1.5f, y - pad_v, sweep_x, y + h + pad_v),
+            D2D1_ANTIALIAS_MODE_PER_PRIMITIVE
+        );
+        ctx->solid_brush->SetColor(ac);
+        ctx->d2d_ctx->DrawTextLayout(
+            D2D1::Point2F(x, y), layout, ctx->solid_brush.Get(), D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT
+        );
+        ctx->d2d_ctx->PopAxisAlignedClip();
+    }
+
+    ctx->d2d_ctx->PopAxisAlignedClip();
+    ctx->d2d_ctx->SetTransform(prev_xf);
+}
+
 int32_t jgpu_upload_album_art(JarvisGpuRenderer* ctx, const uint8_t* bytes, uint32_t len) {
     if (!ctx) return 0;
     if (!bytes || len == 0) {
