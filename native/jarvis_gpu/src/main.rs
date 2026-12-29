@@ -590,29 +590,35 @@ fn local_clock_strings(use_24h: bool) -> (String, String, String) {
             (format!("{h12}:{:02} {ampm}", st.wMinute), format!("{h12}:{:02}", st.wMinute))
         };
         let dow = match st.wDayOfWeek {
-            0 => "Sun",
-            1 => "Mon",
-            2 => "Tue",
-            3 => "Wed",
-            4 => "Thu",
-            5 => "Fri",
-            _ => "Sat",
+            0 => "Sunday",
+            1 => "Monday",
+            2 => "Tuesday",
+            3 => "Wednesday",
+            4 => "Thursday",
+            5 => "Friday",
+            _ => "Saturday",
         };
         let mon = match st.wMonth {
-            1 => "Jan",
-            2 => "Feb",
-            3 => "Mar",
-            4 => "Apr",
+            1 => "January",
+            2 => "February",
+            3 => "March",
+            4 => "April",
             5 => "May",
-            6 => "Jun",
-            7 => "Jul",
-            8 => "Aug",
-            9 => "Sep",
-            10 => "Oct",
-            11 => "Nov",
-            _ => "Dec",
+            6 => "June",
+            7 => "July",
+            8 => "August",
+            9 => "September",
+            10 => "October",
+            11 => "November",
+            _ => "December",
         };
-        (time_s, time_short, format!("{dow}, {mon} {}", st.wDay))
+        let ord = match (st.wDay % 10, st.wDay % 100) {
+            (1, d) if d != 11 => "st",
+            (2, d) if d != 12 => "nd",
+            (3, d) if d != 13 => "rd",
+            _ => "th",
+        };
+        (time_s, time_short, format!("{dow}, {}{ord} {mon} {}", st.wDay, st.wYear))
     }
 }
 

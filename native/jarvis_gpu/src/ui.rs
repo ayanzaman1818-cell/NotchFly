@@ -4501,12 +4501,17 @@ impl NotchUi {
         let accent = self.prefs.customization.accent_col();
         let al = move |c: u32| with_alpha(c, a);
 
-        // --- 1. CALMER HEADER BAR: "NotchFly" + Semantic Status | Weather · Clock | [More] [Settings] [Pin] ---
+        // --- 1. CALMER HEADER BAR: Full Date (e.g. "Tuesday, 29th December 2026") | Weather · Clock | [More] [Settings] [Pin] ---
         let hdr_y = 14.0;
+        let listening = self.voice_listening || be.dictate.active || be.voice.recording;
+        let acting = self.agent_steps.iter().any(|s| s.state == AgentStepState::Running);
+        let thinking = self.ai_busy || self.active_run_id.is_some();
+
+        let date_txt = if hw.date_str.is_empty() { "Today" } else { hw.date_str.as_str() };
         gfx.draw_text(
-            Rect::new(left + pad, hdr_y, 82.0, theme_tokens::HEADER_H),
-            "NotchFly",
-            theme_tokens::TYPE_TITLE,
+            Rect::new(left + pad, hdr_y, 260.0, theme_tokens::HEADER_H),
+            date_txt,
+            13.5,
             600,
             al(COL_PRIMARY),
             AlignH::Left,
@@ -4515,23 +4520,22 @@ impl NotchUi {
             -0.02,
         );
 
-        let listening = self.voice_listening || be.dictate.active || be.voice.recording;
-        let acting = self.agent_steps.iter().any(|s| s.state == AgentStepState::Running);
-        let thinking = self.ai_busy || self.active_run_id.is_some();
-        let (st_txt, st_col, st_w) = if listening {
-            ("Listening", accent, 76.0)
+        let active_badge = if listening {
+            Some(("Listening", accent, 76.0))
         } else if acting {
-            ("Acting", COL_GREEN, 64.0)
+            Some(("Acting", COL_GREEN, 64.0))
         } else if thinking {
-            ("Thinking", COL_VIOLET, 74.0)
-        } else if hw.net_online {
-            ("Online", COL_GREEN, 64.0)
+            Some(("Thinking", COL_VIOLET, 74.0))
+        } else if !hw.net_online {
+            Some(("Offline", COL_AMBER, 64.0))
         } else {
-            ("Offline", COL_AMBER, 64.0)
+            None
         };
-        let st_rect = Rect::new(left + pad + 84.0, hdr_y + 4.0, st_w, 20.0);
-        theme_tokens::draw_badge(gfx, st_rect, st_txt, Some(st_col), true, a);
-        self.hits.push(HitZone { rect: st_rect, kind: HitKind::ToggleOnlineVoice });
+        if let Some((st_txt, st_col, st_w)) = active_badge {
+            let st_rect = Rect::new(left + pad + 266.0, hdr_y + 4.0, st_w, 20.0);
+            theme_tokens::draw_badge(gfx, st_rect, st_txt, Some(st_col), true, a);
+            self.hits.push(HitZone { rect: st_rect, kind: HitKind::ToggleOnlineVoice });
+        }
 
         // Only 3 clean header utility pills: [More Tools (tucks Chat/Dropzone/Shelf/Lyrics)] [Settings] [Pin]
         let nav_icons: [(Icon, HitKind, bool); 3] = [
