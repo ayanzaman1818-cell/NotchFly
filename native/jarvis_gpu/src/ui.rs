@@ -5836,7 +5836,7 @@ impl NotchUi {
         } else {
             (
                 "Permission Required",
-                "Jarvis wants to perform a protected action.",
+                "NotchFly wants to perform a protected action.",
                 "",
                 "",
                 "Say \"confirm\" or press Enter / Esc",

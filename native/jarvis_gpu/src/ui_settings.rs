@@ -981,7 +981,7 @@ impl NotchUi {
 
         gfx.draw_text(
             Rect::new(hero.x + 12.0, hero.y + 11.0, 148.0, 20.0),
-            "The J.A.R.V.I.S Notch",
+            "NotchFly",
             13.5,
             600,
             al(COL_PRIMARY),
@@ -992,7 +992,7 @@ impl NotchUi {
         );
         let pill_col = if self.update_available { accent } else { COL_GREEN };
         let pill_txt = if self.update_available { "Update Available" } else { "Up to date" };
-        let pill_r = Rect::new(hero.x + 158.0, hero.y + 12.0, if self.update_available { 98.0 } else { 66.0 }, 18.0);
+        let pill_r = Rect::new(hero.x + 82.0, hero.y + 12.0, if self.update_available { 98.0 } else { 66.0 }, 18.0);
         gfx.draw_rounded_rect(pill_r, 9.0, al(with_alpha(pill_col, 0.16)), 0, 0.0);
         gfx.draw_text(pill_r, pill_txt, 10.0, 600, al(pill_col), AlignH::Center, AlignV::Center, 0, 0.0);
 
@@ -1032,13 +1032,13 @@ impl NotchUi {
         }
 
         // Bottom row inside Hero: Auto-Update toggle + Check every [5m] [30m] [1h] [Manual]
-        let tog_r = Rect::new(hero.x + 12.0, hero.y + 60.0, 316.0, 30.0);
+        let tog_r = Rect::new(hero.x + 12.0, hero.y + 60.0, 300.0, 30.0);
         gfx.draw_rounded_rect(tog_r, 10.0, al(if tog_r.contains(mx, my) { row_hv } else { row_bg }), 0, 0.0);
-        gfx.draw_text(Rect::new(tog_r.x + 10.0, tog_r.y, 240.0, 30.0), "Auto-Update in Background", 11.5, 500, al(COL_PRIMARY), AlignH::Left, AlignV::Center, 0, 0.0);
+        gfx.draw_text(Rect::new(tog_r.x + 10.0, tog_r.y, 230.0, 30.0), "Auto-Update in Background", 11.5, 500, al(COL_PRIMARY), AlignH::Left, AlignV::Center, 0, 0.0);
         self.draw_ios_switch(gfx, 300, tog_r.x + tog_r.w - 37.0, tog_r.y + 7.0, self.prefs.updates.auto_update, a);
         self.hits.push(HitZone { rect: tog_r, kind: HitKind::ToggleAutoUpdate });
 
-        gfx.draw_text(Rect::new(tog_r.x + tog_r.w + 10.0, hero.y + 60.0, 62.0, 30.0), "Check every", 10.5, 500, al(COL_MUTED), AlignH::Left, AlignV::Center, 0, 0.0);
+        gfx.draw_text(Rect::new(tog_r.x + tog_r.w + 10.0, hero.y + 60.0, 72.0, 30.0), "Check every", 10.5, 500, al(COL_MUTED), AlignH::Left, AlignV::Center, 0, 0.0);
         let ivs: [(u32, &str, f32); 4] = [(300, "5m", 34.0), (1800, "30m", 38.0), (3600, "1h", 32.0), (0, "Manual", 48.0)];
         let mut ix = tog_r.x + tog_r.w + 76.0;
         for (sec, lbl, bw) in ivs {
@@ -1078,7 +1078,7 @@ impl NotchUi {
         gfx.draw_elevated_card(notes_card, inner_r, al(card_bg), al(top_hl));
         gfx.draw_text(
             Rect::new(notes_card.x + 12.0, notes_card.y + 12.0, 260.0, 16.0),
-            "THE J.A.R.V.I.S NOTCH V3.0.0 · 2026-12-19",
+            "NOTCHFLY V3.0.0 · 2026-12-19",
             10.0,
             600,
             al(COL_MUTED),
