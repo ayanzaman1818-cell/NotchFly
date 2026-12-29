@@ -664,7 +664,7 @@ fn apply_startup_boot(enable: bool) {
             "add".into(),
             r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run".into(),
             "/v".into(),
-            "JARVISNotch".into(),
+            "NotchFly".into(),
             "/t".into(),
             "REG_SZ".into(),
             "/d".into(),
@@ -676,7 +676,7 @@ fn apply_startup_boot(enable: bool) {
             "delete".into(),
             r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run".into(),
             "/v".into(),
-            "JARVISNotch".into(),
+            "NotchFly".into(),
             "/f".into(),
         ]
     };
