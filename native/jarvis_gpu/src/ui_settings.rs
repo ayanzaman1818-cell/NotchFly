@@ -655,7 +655,7 @@ impl NotchUi {
         }
 
         let c = &self.prefs.customization;
-        let ctogs: [(&str, bool); 13] = [
+        let ctogs: [(&str, bool); 14] = [
             ("24-Hour Clock", c.clock_24h),
             ("Show Weather in HUD", c.show_weather),
             ("Ambient Pill Clock", c.show_ambient_clock),
@@ -669,6 +669,7 @@ impl NotchUi {
             ("Adaptive OKLCH Tint (WCAG)", c.oklch_tint),
             ("Improved Obsidian Glass", c.improved_glass),
             ("Reduced Motion", c.reduced_motion),
+            ("Per-App Context Morph", c.context_morph),
         ];
         let tw = (bot_card.w - 32.0) * 0.5;
         for (i, (lbl, on)) in ctogs.into_iter().enumerate() {

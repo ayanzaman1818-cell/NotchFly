@@ -12,6 +12,7 @@
 #![windows_subsystem = "windows"]
 
 mod activities;
+mod app_context;
 mod backend;
 mod ffi;
 mod local_ai;
@@ -45,7 +46,7 @@ use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use jarvis_core::audio::{is_mic_capture_active, CoreAudioEngine, LoopbackSpectrum};
+use jarvis_core::audio::{detect_active_call_from_mic, CoreAudioEngine, LoopbackSpectrum};
 use jarvis_core::sysinfo::{detect_call_app, play_wav_async, SystemMetrics, SystemMonitor};
 use jarvis_core::{
     get_battery_info, get_lock_keys_mask, get_network_info, is_fullscreen_with_policy,
@@ -819,9 +820,8 @@ fn spawn_hardware_thread(
                 }
                 prev_online = Some(online);
 
-                let mic_hw = is_mic_capture_active();
-                let app = detect_call_app().unwrap_or_default();
-                let call_active = mic_hw && !app.is_empty();
+                let app = detect_active_call_from_mic(detect_call_app).unwrap_or_default();
+                let call_active = !app.is_empty();
 
                 if let Ok(mut g) = hw_shared.lock() {
                     g.metrics = metrics;
@@ -1005,6 +1005,7 @@ fn main() {
     let bridge = BackendBridge::start();
     let local_ai_probe = LocalAiProbe::start();
     let notif_watcher = NativeNotifWatcher::start();
+    let ctx_watcher = app_context::AppContextWatcher::start(hwnd as isize);
     let weather_watcher = native_weather::WeatherWatcher::start(ui.prefs.general.city.clone());
     let media_watcher = native_media::NativeMediaWatcher::start();
     let mut lyrics_watcher = native_lyrics::LyricsWatcher::new();
@@ -1598,6 +1599,7 @@ fn main() {
         // Fullscreen classification & Hide / Passive / OnTop behaviour
         let fs_classified = if use_event_fs {
             if FG_EVENT_DIRTY.swap(false, Ordering::AcqRel) {
+                ctx_watcher.notify();
                 let policy = FullscreenPolicy {
                     allow_apps: ui.prefs.customization.fullscreen_allow_apps.clone(),
                     deny_apps: ui.prefs.customization.fullscreen_deny_apps.clone(),
@@ -1701,6 +1703,7 @@ fn main() {
         hw_frame.time_short = time_short;
         hw_frame.date_str = date_str;
         hw_frame.weather = weather_watcher.snapshot();
+        hw_frame.app_ctx = ctx_watcher.snapshot();
         hw_frame.media = media_watcher.snapshot();
         lyrics_watcher.update_track(
             &hw_frame.media.song,

@@ -198,6 +198,7 @@ pub struct CustomizationPrefs {
     pub oklch_tint: bool,
     pub improved_glass: bool,
     pub reduced_motion: bool,
+    pub context_morph: bool,
 }
 
 impl Default for CustomizationPrefs {
@@ -232,6 +233,7 @@ impl Default for CustomizationPrefs {
             oklch_tint: true,
             improved_glass: true,
             reduced_motion: false,
+            context_morph: true,
         }
     }
 }

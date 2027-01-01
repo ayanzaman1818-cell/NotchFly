@@ -14,6 +14,7 @@ use jarvis_core::sysinfo::{send_media_action, SystemMetrics};
 use jarvis_core::BatteryInfo;
 
 use crate::activities::{ActivitiesSnapshot, ActivityKind};
+use crate::app_context::{AppContextKind, AppContextSnapshot};
 use crate::backend::{BackendBridge, BackendSnapshot};
 use crate::ffi::{rgba, with_alpha, AlignH, AlignV, GpuRenderer, Icon, Rect};
 use crate::local_ai::{self, AgentStreamEvent, LocalAiStatus};
@@ -98,6 +99,7 @@ pub(crate) enum CompactVisual {
     Tucked,
     PassiveBar,
     Ambient,
+    AppContext(AppContextKind),
     ActiveCall,
     Timer,
     Music,
@@ -299,6 +301,7 @@ pub struct HardwareSnapshot {
     pub voice_transcribing: bool,
     pub dnd_active: bool,
     pub activities: ActivitiesSnapshot,
+    pub app_ctx: AppContextSnapshot,
 }
 
 #[derive(Clone, Debug)]
@@ -473,6 +476,7 @@ pub struct NotchUi {
     pub(crate) pinned_live_slot: Option<LiveActivitySlot>,
     pub(crate) secondary_bubble_spr: Spring,
     pub(crate) music_hover_anim: Spring,
+    pub(crate) ctx_hover_anim: Spring,
     pub(crate) call_hover_anim: Spring,
     pub(crate) audio_popover_anim: Spring,
     pub(crate) qr_card_anim: Spring,
@@ -651,6 +655,7 @@ impl NotchUi {
             pinned_live_slot: None,
             secondary_bubble_spr: Spring::new(0.0, 18.0),
             music_hover_anim: Spring::new(0.0, 16.0),
+            ctx_hover_anim: Spring::new(0.0, 16.0),
             call_hover_anim: Spring::new(0.0, 18.0),
             audio_popover_anim: Spring::new(0.0, 20.0),
             qr_card_anim: Spring::new(0.0, 18.0),
@@ -1377,6 +1382,7 @@ impl NotchUi {
                 || self.settings_tab_tr.is_animating()
                 || self.press_tracker.is_animating());
         let ui_spring_anim = self.music_hover_anim.is_animating_eps(0.005)
+            || self.ctx_hover_anim.is_animating_eps(0.005)
             || self.call_hover_anim.is_animating_eps(0.005)
             || self.audio_popover_anim.is_animating_eps(0.005)
             || self.qr_card_anim.is_animating_eps(0.005)
@@ -2015,6 +2021,19 @@ impl NotchUi {
                     let h = if self.hovering_pill { pill_h + 4.0 } else { pill_h.max(30.0) };
                     (w * scale_w, h)
                 }
+                CompactVisual::AppContext(kind) => {
+                    let base = match kind {
+                        AppContextKind::Code => 232.0,
+                        AppContextKind::Game => 242.0,
+                        AppContextKind::Media => 214.0,
+                        AppContextKind::Browser => 212.0,
+                        AppContextKind::Comms => 216.0,
+                        AppContextKind::Desktop => 164.0,
+                    };
+                    let bw = if self.hovering_pill { 276.0 } else { base };
+                    let bh = if self.hovering_pill { pill_h + 4.0 } else { pill_h.max(30.0) };
+                    (bw * scale_w, bh)
+                }
                 CompactVisual::ActiveCall => {
                     let call_dur_len = self.call_duration_text().len();
                     let sec_w = self.inline_secondary_width(LiveActivitySlot::Call, &timer_fmt, call_dur_len);
@@ -2336,6 +2355,11 @@ impl NotchUi {
         } else {
             0.0
         };
+        let ctx_h_target = if self.hovering_pill && matches!(compact_visual, CompactVisual::AppContext(_)) {
+            1.0
+        } else {
+            0.0
+        };
         let ch_target = if in_primary_seg && compact_visual == CompactVisual::ActiveCall {
             1.0
         } else {
@@ -2350,6 +2374,8 @@ impl NotchUi {
         if anim_on {
             self.music_hover_anim.set_target(mh_target, 16.0);
             self.music_hover_anim.step_eps(dt, 0.005);
+            self.ctx_hover_anim.set_target(ctx_h_target, 16.0);
+            self.ctx_hover_anim.step_eps(dt, 0.005);
             self.call_hover_anim.set_target(ch_target, 18.0);
             self.call_hover_anim.step_eps(dt, 0.005);
             self.audio_popover_anim.set_target(pop_target, 20.0);
@@ -2376,6 +2402,7 @@ impl NotchUi {
             self.memo_anim.step_eps(dt, 0.005);
         } else {
             self.music_hover_anim = Spring::new(mh_target, 16.0);
+            self.ctx_hover_anim = Spring::new(ctx_h_target, 16.0);
             self.call_hover_anim = Spring::new(ch_target, 18.0);
             self.audio_popover_anim = Spring::new(pop_target, 20.0);
             self.qr_card_anim = Spring::new(qr_target, 18.0);
@@ -2905,6 +2932,9 @@ impl NotchUi {
         if self.user_minimized || (self.prefs.customization.auto_hide_idle && !self.hovering_pill) {
             return CompactVisual::Tucked;
         }
+        if self.prefs.customization.context_morph && hw.app_ctx.kind != AppContextKind::Desktop {
+            return CompactVisual::AppContext(hw.app_ctx.kind);
+        }
         CompactVisual::Ambient
     }
 
@@ -3340,6 +3370,7 @@ impl NotchUi {
                     10 => c.oklch_tint = !c.oklch_tint,
                     11 => c.improved_glass = !c.improved_glass,
                     12 => c.reduced_motion = !c.reduced_motion,
+                    13 => c.context_morph = !c.context_morph,
                     _ => {}
                 }
                 self.prefs.save();
@@ -3680,6 +3711,156 @@ impl NotchUi {
                         FL_DISPLAY | FL_TABULAR,
                         -0.02,
                     );
+                }
+            }
+            // Per-App Context-Morphing Pill (morphs automatically by foreground app: Code / Media / Browser / Comms / Game)
+            CompactVisual::AppContext(kind) => {
+                let ctx_col = match kind {
+                    AppContextKind::Code => COL_VIOLET,
+                    AppContextKind::Media => if hw.app_ctx.app_label == "Twitch" { rgba(168, 85, 247, 255) } else { COL_RED },
+                    AppContextKind::Browser => COL_CYAN,
+                    AppContextKind::Comms => if hw.mic_muted { COL_RED } else { COL_GREEN },
+                    AppContextKind::Game => COL_AMBER,
+                    AppContextKind::Desktop => COL_GREEN,
+                };
+                let ctx_ico = match kind {
+                    AppContextKind::Code => Icon::Spark4,
+                    AppContextKind::Media => Icon::Play,
+                    AppContextKind::Browser => Icon::Search,
+                    AppContextKind::Comms => if hw.mic_muted { Icon::MicOff } else { Icon::Mic },
+                    AppContextKind::Game => Icon::Shield,
+                    AppContextKind::Desktop => Icon::Spark4,
+                };
+                let h_t = self.ctx_hover_anim.value.clamp(0.0, 1.0);
+
+                // Left context indicator (subtle tinted circle + icon)
+                gfx.draw_circle(left + 17.0, cy, 8.5, al(with_alpha(ctx_col, 0.18)), 0, 0.0);
+                gfx.draw_icon(ctx_ico, left + 17.0, cy, 9.5, al(ctx_col));
+
+                // Unhovered: semantic app + live detail (git branch / CPU+RAM / Mic state / site) + tabular clock
+                if h_t < 0.99 {
+                    let ua = a * (1.0 - h_t);
+                    let ual = move |c: u32| with_alpha(c, ua);
+                    let app_lbl = if hw.app_ctx.app_label.is_empty() {
+                        kind.pill_label()
+                    } else {
+                        hw.app_ctx.app_label.as_str()
+                    };
+                    let detail_str = match kind {
+                        AppContextKind::Game => format!(
+                            "CPU {}% · RAM {}%",
+                            hw.metrics.cpu_pct,
+                            hw.metrics.ram_pct
+                        ),
+                        AppContextKind::Comms => {
+                            if hw.mic_muted {
+                                "Muted".into()
+                            } else {
+                                "Mic Live".into()
+                            }
+                        }
+                        _ => hw.app_ctx.detail.clone(),
+                    };
+                    let line = if detail_str.is_empty() {
+                        app_lbl.to_string()
+                    } else {
+                        format!("{app_lbl} · {detail_str}")
+                    };
+                    let show_clk = self.prefs.customization.show_ambient_clock && kind != AppContextKind::Game;
+                    let txt_w = (w - 32.0 - if show_clk { 50.0 } else { 14.0 }).max(70.0);
+                    gfx.draw_text(
+                        Rect::new(left + 30.0, 0.0, txt_w, h),
+                        &line,
+                        theme_tokens::TYPE_CAPTION,
+                        600,
+                        ual(COL_PRIMARY),
+                        AlignH::Left,
+                        AlignV::Center,
+                        FL_DISPLAY | FL_TABULAR,
+                        -0.01,
+                    );
+                    if show_clk {
+                        gfx.draw_text(
+                            Rect::new(right - 56.0, 0.0, 44.0, h),
+                            &hw.time_short,
+                            theme_tokens::TYPE_CAPTION,
+                            500,
+                            ual(COL_SECONDARY),
+                            AlignH::Right,
+                            AlignV::Center,
+                            FL_DISPLAY | FL_TABULAR,
+                            -0.02,
+                        );
+                    }
+                }
+
+                // Hovered: smooth scale + cross-fade into 3 bespoke 1-click actions for this app!
+                if h_t > 0.01 {
+                    let ba = a * h_t;
+                    let bal = move |c: u32| with_alpha(c, ba);
+                    let actions_start = left + 31.0;
+                    let actions_w = (w - 43.0).max(160.0);
+                    let gap = 5.0;
+                    let bw = (actions_w - gap * 2.0) / 3.0;
+                    let bh = (h - 10.0).clamp(18.0, 24.0);
+                    let by = cy - bh * 0.5;
+                    let bscale = 0.92 + 0.08 * h_t;
+                    gfx.push_transform(0.0, 0.0, bscale, bscale, actions_start + actions_w * 0.5, cy);
+
+                    let btns: [(&str, HitKind); 3] = match kind {
+                        AppContextKind::Code => [
+                            ("Ask AI", HitKind::StartCompactAsk),
+                            ("Screen", HitKind::AskScreen),
+                            ("Focus", HitKind::ToggleFocus),
+                        ],
+                        AppContextKind::Media => [
+                            ("Prev", HitKind::MediaAction("prev_track")),
+                            (if hw.media.playing { "Pause" } else { "Play" }, HitKind::MediaAction("play_pause")),
+                            ("Next", HitKind::MediaAction("next_track")),
+                        ],
+                        AppContextKind::Browser => [
+                            ("Summary", HitKind::AskScreen),
+                            ("Memo", HitKind::ToggleMemo),
+                            ("Drop", HitKind::SwitchMode(PanelMode::Dropzone)),
+                        ],
+                        AppContextKind::Comms => [
+                            (if hw.mic_muted { "Unmute" } else { "Mute" }, HitKind::ToggleMuteVoice),
+                            ("Ask AI", HitKind::StartCompactAsk),
+                            ("Memo", HitKind::ToggleMemo),
+                        ],
+                        AppContextKind::Game | AppContextKind::Desktop => [
+                            (if hw.mic_muted { "Unmute" } else { "Mute" }, HitKind::ToggleMuteVoice),
+                            (if hw.media.playing { "Pause" } else { "Play" }, HitKind::MediaAction("play_pause")),
+                            ("Tuck", HitKind::Minimize),
+                        ],
+                    };
+                    for (i, (lbl, hk)) in btns.into_iter().enumerate() {
+                        let br = Rect::new(actions_start + i as f32 * (bw + gap), by, bw, bh);
+                        let hv = h_t > 0.35 && br.contains(mx, my);
+                        let bg = if i == 0 {
+                            with_alpha(ctx_col, if hv { 0.34 } else { 0.22 })
+                        } else if hv {
+                            rgba(255, 255, 255, 36)
+                        } else {
+                            rgba(255, 255, 255, 16)
+                        };
+                        gfx.draw_rounded_rect(br, (bh * 0.5).min(9.0), bal(bg), 0, 0.0);
+                        gfx.draw_text(
+                            br,
+                            lbl,
+                            10.5,
+                            600,
+                            bal(if i == 0 && !hv { ctx_col } else { COL_PRIMARY }),
+                            AlignH::Center,
+                            AlignV::Center,
+                            0,
+                            0.0,
+                        );
+                        if h_t > 0.35 {
+                            self.hits.push(HitZone { rect: br, kind: hk });
+                        }
+                    }
+                    gfx.pop_transform();
                 }
             }
             // Unified Multi-Activity Active Call Pill (inline secondary Timer/Music inside the same notch)
@@ -4628,9 +4809,9 @@ impl NotchUi {
 
         let date_txt = if hw.date_str.is_empty() { "Today" } else { hw.date_str.as_str() };
         gfx.draw_text(
-            Rect::new(left + pad, hdr_y, 260.0, theme_tokens::HEADER_H),
+            Rect::new(left + pad, hdr_y, 212.0, theme_tokens::HEADER_H),
             date_txt,
-            13.5,
+            13.0,
             600,
             al(COL_PRIMARY),
             AlignH::Left,
@@ -4651,9 +4832,29 @@ impl NotchUi {
             None
         };
         if let Some((st_txt, st_col, st_w)) = active_badge {
-            let st_rect = Rect::new(left + pad + 266.0, hdr_y + 4.0, st_w, 20.0);
+            let st_rect = Rect::new(left + pad + 216.0, hdr_y + 4.0, st_w, 20.0);
             theme_tokens::draw_badge(gfx, st_rect, st_txt, Some(st_col), true, a);
             self.hits.push(HitZone { rect: st_rect, kind: HitKind::ToggleOnlineVoice });
+        } else if self.prefs.customization.context_morph && hw.app_ctx.kind != AppContextKind::Desktop {
+            let (ctx_col, ctx_hk) = match hw.app_ctx.kind {
+                AppContextKind::Code => (COL_VIOLET, HitKind::SwitchMode(PanelMode::Chat)),
+                AppContextKind::Media => (COL_RED, HitKind::AskScreen),
+                AppContextKind::Browser => (COL_CYAN, HitKind::AskScreen),
+                AppContextKind::Comms => (if hw.mic_muted { COL_RED } else { COL_GREEN }, HitKind::ToggleMuteVoice),
+                AppContextKind::Game => (COL_AMBER, HitKind::ToggleMuteVoice),
+                AppContextKind::Desktop => (COL_GREEN, HitKind::StartCompactAsk),
+            };
+            let ctx_lbl = if hw.app_ctx.kind == AppContextKind::Code && !hw.app_ctx.detail.is_empty() {
+                format!("{} · {}", hw.app_ctx.app_label, hw.app_ctx.detail)
+            } else if !hw.app_ctx.app_label.is_empty() {
+                hw.app_ctx.app_label.clone()
+            } else {
+                hw.app_ctx.kind.pill_label().to_string()
+            };
+            let badge_w = (ctx_lbl.len() as f32 * 5.8 + 24.0).clamp(64.0, 126.0);
+            let ctx_rect = Rect::new(left + pad + 216.0, hdr_y + 4.0, badge_w, 20.0);
+            theme_tokens::draw_badge(gfx, ctx_rect, &ctx_lbl, Some(ctx_col), true, a);
+            self.hits.push(HitZone { rect: ctx_rect, kind: ctx_hk });
         }
 
         // Only 3 clean header utility pills: [More Tools (tucks Chat/Dropzone/Shelf/Lyrics)] [Settings] [Pin]
