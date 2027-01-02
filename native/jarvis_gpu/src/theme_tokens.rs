@@ -78,8 +78,10 @@ pub struct MotionTokens {
 }
 
 impl MotionTokens {
-    pub fn resolve(prefs: &CustomizationPrefs, os_animations_enabled: bool) -> Self {
-        let enabled = os_animations_enabled && !prefs.reduced_motion;
+    pub fn resolve(prefs: &CustomizationPrefs, _os_animations_enabled: bool) -> Self {
+        // Respect NotchFly's explicit Reduced Motion toggle (never break NotchFly springs
+        // just because a gamer turned off Windows' global "Adjust for best performance" animations).
+        let enabled = !prefs.reduced_motion;
         if !enabled {
             return Self {
                 animations_enabled: false,
@@ -416,7 +418,7 @@ mod tests {
 
         p.reduced_motion = false;
         let m_os_off = MotionTokens::resolve(&p, false);
-        assert!(!m_os_off.animations_enabled);
+        assert!(m_os_off.animations_enabled);
     }
 
     #[test]

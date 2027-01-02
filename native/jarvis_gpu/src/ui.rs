@@ -1366,7 +1366,7 @@ impl NotchUi {
             || hw.voice_transcribing
             || be.dictate.active
             || be.voice.recording;
-        let anim_on = hw.windows_animations && !self.prefs.customization.reduced_motion;
+        let anim_on = !self.prefs.customization.reduced_motion;
         let orb_visible = self.mode == PanelMode::Voice && self.voice_tab == 1;
         let orb_animating = if self.prefs.customization.orb_v2 {
             self.orb_anim.is_animating(orb_visible, anim_on)
@@ -4105,7 +4105,7 @@ impl NotchUi {
             }
             // Hands-free / Voice Listening pill (subtle Blue rim glow + pulsing mic icon + compact wave)
             CompactVisual::Voice => {
-                let anim_on = hw.windows_animations && !self.prefs.customization.reduced_motion;
+                let anim_on = !self.prefs.customization.reduced_motion;
                 let icon_cx = left + 20.0;
                 let pulse = if anim_on { 1.0 + 0.08 * (t_sec * 4.5).sin() } else { 1.0 };
                 gfx.draw_circle(
@@ -4155,7 +4155,7 @@ impl NotchUi {
             }
             // AI Thinking pill (subtle Indigo rim glow + orbiting ring + "Thinking..." + AI badge)
             CompactVisual::Thinking => {
-                let anim_on = hw.windows_animations && !self.prefs.customization.reduced_motion;
+                let anim_on = !self.prefs.customization.reduced_motion;
                 let icon_cx = left + 20.0;
                 gfx.draw_circle(icon_cx, cy, 9.5, al(with_alpha(COL_VIOLET, 0.20)), 0, 0.0);
                 let pct = if anim_on { 0.35 + 0.45 * (t_sec * 1.4).sin().abs() } else { 0.65 };
