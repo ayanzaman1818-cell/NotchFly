@@ -1,11 +1,7 @@
-﻿<#
-.SYNOPSIS
-    One-command native installer & updater for NotchFly (Windows 10/11).
-    Pure Rust + C++20 Direct2D/DirectComposition — ZERO Python or WebView2 required!
-.DESCRIPTION
-    Run from anywhere in PowerShell:
-      irm https://raw.githubusercontent.com/ayanzaman1818-cell/NotchFly/main/install.ps1 | iex
-#>
+﻿# One-command native installer and updater for NotchFly (Windows 10/11).
+# Pure Rust + C++20 Direct2D/DirectComposition - zero Python or WebView2 required.
+# Run in PowerShell:
+#   irm https://raw.githubusercontent.com/ayanzaman1818-cell/NotchFly/main/install.ps1 | iex
 
 $ErrorActionPreference = "Stop"
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
@@ -43,7 +39,7 @@ try {
         Write-Host "    + Running NotchFly-Setup.exe..." -ForegroundColor Green
         Start-Process -FilePath $TmpSetup -Wait
         Remove-Item $TmpSetup -Force -ErrorAction SilentlyContinue
-        Write-Host "    + Installed & launched NotchFly!" -ForegroundColor Green
+        Write-Host "    + Installed and launched NotchFly!" -ForegroundColor Green
         exit 0
     }
 } catch {}
