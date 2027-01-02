@@ -4,6 +4,7 @@ $ErrorActionPreference = "Stop"
 $RepoOwner   = "ayanzaman1818-cell"
 $RepoName    = "NotchFly"
 $RepoUrl     = "https://github.com/$RepoOwner/$RepoName"
+$RawBase     = "https://raw.githubusercontent.com/$RepoOwner/$RepoName/main"
 $ExeUrl      = "$RepoUrl/releases/latest/download/notchfly.exe"
 $InstallDir  = Join-Path $env:LOCALAPPDATA "NotchFly"
 $FontsDir    = Join-Path $InstallDir "fonts"
@@ -21,7 +22,7 @@ Get-Process -ErrorAction SilentlyContinue | Where-Object {
     $_.ProcessName -notmatch 'powershell|pwsh|cmd|conhost|WindowsTerminal' -and
     (($_.Path -and $_.Path -match 'jarvis|notchfly') -or ($_.MainWindowTitle -and $_.MainWindowTitle -match 'J\.A\.R\.V\.I\.S|JARVIS Notch'))
 } | Stop-Process -Force -ErrorAction SilentlyContinue
-Start-Sleep -Milliseconds 500
+Start-Sleep -Milliseconds 600
 
 # 2. Remove ALL legacy JARVIS Notch startup entries, shortcuts, and old binaries
 $RunKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
@@ -36,7 +37,6 @@ Get-ChildItem -Path $StartupFolder -ErrorAction SilentlyContinue | Where-Object 
     $_.Name -match 'jarvis|notch'
 } | Remove-Item -Force -ErrorAction SilentlyContinue
 
-# Remove old standalone JARVIS install folders so old binaries cannot be launched again
 foreach ($oldDir in @(
     (Join-Path $env:LOCALAPPDATA "JARVIS-Notch-Native"),
     (Join-Path $env:LOCALAPPDATA "JARVIS-Notch"),
@@ -49,12 +49,42 @@ foreach ($oldDir in @(
 
 New-Item -ItemType Directory -Force -Path $FontsDir | Out-Null
 
-# 3. Download latest notchfly.exe (or copy local release build)
+# 3. Install bundled SF Pro Display & SF Pro Text fonts so typography matches identically
+$FontFiles = @(
+    "SF-Pro-Display-Regular.otf",
+    "SF-Pro-Display-Medium.otf",
+    "SF-Pro-Display-Semibold.otf",
+    "SF-Pro-Display-Bold.otf",
+    "SF-Pro-Text-Regular.otf",
+    "SF-Pro-Text-Semibold.otf",
+    "SF-Pro-Text-Bold.otf"
+)
+$LocalFonts = if ($PSScriptRoot) { Join-Path $PSScriptRoot "assets\fonts" } else { "" }
+$DownloadedFonts = 0
+foreach ($f in $FontFiles) {
+    $dst = Join-Path $FontsDir $f
+    if (-not (Test-Path $dst) -or ((Get-Item $dst).Length -lt 100000)) {
+        $srcLocal = if ($LocalFonts) { Join-Path $LocalFonts $f } else { "" }
+        if ($srcLocal -and (Test-Path $srcLocal)) {
+            Copy-Item $srcLocal $dst -Force
+        } else {
+            if ($DownloadedFonts -eq 0) {
+                Write-Host "  [NotchFly] Downloading SF Pro typography pack..." -ForegroundColor Cyan
+            }
+            Invoke-WebRequest -Uri "$RawBase/assets/fonts/$f" -OutFile $dst -UseBasicParsing -TimeoutSec 45
+        }
+        $DownloadedFonts++
+    }
+}
+if ($DownloadedFonts -gt 0) {
+    Write-Host "    + Installed $DownloadedFonts SF Pro font files!" -ForegroundColor Green
+}
+
+# 4. Download latest notchfly.exe (or copy local release build)
 $TargetExe = Join-Path $InstallDir "notchfly.exe"
 $LocalBuilt = if ($PSScriptRoot) { Join-Path $PSScriptRoot "native\target\release\notchfly.exe" } else { "" }
 if ($LocalBuilt -and (Test-Path $LocalBuilt)) {
     Copy-Item $LocalBuilt $TargetExe -Force
-    Copy-Item (Join-Path $PSScriptRoot "assets\fonts\SF-Pro-*.otf") $FontsDir -Force -ErrorAction SilentlyContinue
     Write-Host "    + Installed from local Rust+C++ release build!" -ForegroundColor Green
 } else {
     Write-Host "  [NotchFly] Downloading latest notchfly.exe (v3.2.0)..." -ForegroundColor Cyan
@@ -68,7 +98,7 @@ Start-Sleep -Milliseconds 700
 $running = Get-Process -Name notchfly -ErrorAction SilentlyContinue | Select-Object -First 1
 Write-Host ""
 if ($running) {
-    Write-Host "  NotchFly is live (PID $($running.Id))! Old JARVIS versions removed." -ForegroundColor Green
+    Write-Host "  NotchFly is live (PID $($running.Id)) with SF Pro fonts!" -ForegroundColor Green
 } else {
     Write-Host "  NotchFly installed to $TargetExe. Launch it anytime from there." -ForegroundColor Yellow
 }
