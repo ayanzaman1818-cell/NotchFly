@@ -1110,7 +1110,12 @@ fn main() {
         // Drain Phase 4 release updater toast if ready
         if let Some(u_txt) = update_msg.lock().ok().and_then(|mut g| g.take()) {
             let avail = u_txt.contains("available");
-            ui.on_update_result(if avail { u_txt.clone() } else { "v3.0.0".into() }, avail, u_txt.clone());
+            let tag = u_txt
+                .split_whitespace()
+                .find(|w| w.starts_with('v') || w.starts_with('V'))
+                .map(|w| w.trim_matches(|c: char| c == '(' || c == ')').to_string())
+                .unwrap_or_else(|| updater::CURRENT_VERSION.to_string());
+            ui.on_update_result(tag, avail, u_txt.clone());
             ui.push_toast("NotchFly Updater", u_txt, rgba(48, 209, 88, 255), 4);
         }
 
@@ -1823,6 +1828,18 @@ fn main() {
             }
             UiAction::CheckUpdates => {
                 updater::check_latest_release_async(Arc::clone(&update_msg));
+            }
+            UiAction::InstallUpdate => {
+                if updater::install_update_in_background() {
+                    ui.push_toast(
+                        "Installing Update",
+                        "Downloading NotchFly in background — will relaunch automatically.",
+                        rgba(10, 132, 255, 255),
+                        6,
+                    );
+                } else {
+                    open_url("https://github.com/ayanzaman1818-cell/NotchFly/releases/latest");
+                }
             }
             UiAction::OpenUrl(url) => open_url(url),
             UiAction::UpdateCity(c) => weather_watcher.set_city(c),

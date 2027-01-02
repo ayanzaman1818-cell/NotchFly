@@ -61,7 +61,7 @@ impl NotchUi {
         let ver_r = Rect::new(right - pad - 84.0, hdr_y, 50.0, theme_tokens::HEADER_H);
         gfx.draw_text(
             ver_r,
-            "v3.0.0",
+            crate::updater::CURRENT_VERSION,
             theme_tokens::TYPE_MICRO,
             500,
             al(COL_MUTED),
@@ -997,7 +997,11 @@ impl NotchUi {
         gfx.draw_rounded_rect(pill_r, 9.0, al(with_alpha(pill_col, 0.16)), 0, 0.0);
         gfx.draw_text(pill_r, pill_txt, 10.0, 600, al(pill_col), AlignH::Center, AlignV::Center, 0, 0.0);
 
-        let meta = format!("Installed v3.0.0 · Latest {} · Native Rust + C++20 GPU", self.latest_version);
+        let meta = format!(
+            "Installed {} · Latest {} · Native Rust + C++20 GPU",
+            crate::updater::CURRENT_VERSION,
+            self.latest_version
+        );
         gfx.draw_text(
             Rect::new(hero.x + 12.0, hero.y + 32.0, 360.0, 16.0),
             &meta,
@@ -1079,7 +1083,7 @@ impl NotchUi {
         gfx.draw_elevated_card(notes_card, inner_r, al(card_bg), al(top_hl));
         gfx.draw_text(
             Rect::new(notes_card.x + 12.0, notes_card.y + 12.0, 260.0, 16.0),
-            "NOTCHFLY V3.0.0 · 2026-12-19",
+            "NOTCHFLY V3.2.2 · 2027-01-02",
             10.0,
             600,
             al(COL_MUTED),
@@ -1119,10 +1123,10 @@ impl NotchUi {
             0.06,
         );
         let rels = [
-            ("v3.0.0", "2026-12-19"),
-            ("v2.4.1", "2026-12-11"),
-            ("v2.4.0", "2026-12-10"),
-            ("v2.3.0", "2026-12-05"),
+            ("v3.2.2", "2027-01-02"),
+            ("v3.2.1", "2027-01-02"),
+            ("v3.2.0", "2027-01-02"),
+            ("v3.1.0", "2027-01-01"),
         ];
         for (i, (tag, date)) in rels.iter().enumerate() {
             let rr = Rect::new(hist_card.x + 12.0, hist_card.y + 36.0 + i as f32 * 33.0, hist_card.w - 24.0, 27.0);

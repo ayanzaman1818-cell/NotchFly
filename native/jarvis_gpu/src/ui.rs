@@ -140,6 +140,7 @@ pub enum UiAction {
     ToggleMicMute,
     SeekMedia(f32),
     CheckUpdates,
+    InstallUpdate,
     OpenUrl(&'static str),
     UpdateCity(String),
     ApplyStartupBoot(bool),
@@ -635,7 +636,7 @@ impl NotchUi {
             lyric_time_sec: 0.0,
             pending_wav: None,
             update_status: "Up to date".into(),
-            latest_version: "v3.0.0".into(),
+            latest_version: crate::updater::CURRENT_VERSION.into(),
             update_available: false,
             vis_bars: [0.16; 6],
             vis_vel: [0.0; 6],
@@ -3402,7 +3403,9 @@ impl NotchUi {
                 UiAction::CheckUpdates
             }
             HitKind::InstallUpdateNow => {
-                UiAction::OpenUrl("https://github.com/ayanzaman1818-cell/NotchFly/releases/latest")
+                self.update_status = "Downloading update in background...".into();
+                self.update_available = false;
+                UiAction::InstallUpdate
             }
             HitKind::ToggleAutoUpdate => {
                 self.prefs.updates.auto_update = !self.prefs.updates.auto_update;
